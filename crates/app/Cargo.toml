@@ -1,0 +1,24 @@
+[package]
+name = "app"
+description = "shellingUnicorns : un terminal rapide et léger. Composition root."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "shelling-unicorns"
+path = "src/main.rs"
+
+[dependencies]
+domain.workspace = true
+application.workspace = true
+infrastructure.workspace = true
+presentation.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+
+[lints]
+workspace = true
