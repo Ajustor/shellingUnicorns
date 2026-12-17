@@ -49,12 +49,21 @@ impl Gpu {
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or(GpuError::Unsupported)?;
-        let modes = surface.get_capabilities(&adapter).present_modes;
-        config.present_mode = if modes.contains(&wgpu::PresentMode::Mailbox) {
+        let caps = surface.get_capabilities(&adapter);
+        config.present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
             wgpu::PresentMode::Mailbox
         } else {
             wgpu::PresentMode::Fifo
         };
+        // egui attend un format linéaire (non sRGB) : il fait lui-même la
+        // conversion des couleurs. Sinon, mêmes couleurs délavées.
+        let linear = config.format.remove_srgb_suffix();
+        config.format = match egui_wgpu::preferred_framebuffer_format(&caps.formats) {
+            Ok(format) => format,
+            Err(_) if caps.formats.contains(&linear) => linear,
+            Err(_) => config.format,
+        };
+        log::info!("format de la surface : {:?}", config.format);
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
 
