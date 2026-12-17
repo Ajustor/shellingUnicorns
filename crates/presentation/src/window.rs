@@ -138,6 +138,10 @@ fn frame_interval(window: &Window) -> Duration {
         .and_then(|monitor| monitor.refresh_rate_millihertz())
         .filter(|&mhz| mhz > 0)
         .unwrap_or(DEFAULT_REFRESH_MILLIHERTZ);
+    log::info!(
+        "fréquence de l'écran : {} Hz",
+        f64::from(millihertz) / 1000.0
+    );
     Duration::from_secs_f64(1000.0 / f64::from(millihertz))
 }
 
