@@ -17,12 +17,28 @@ pub enum GpuError {
     Unsupported,
 }
 
+/// Ce que donne la surface quand on lui demande une image.
+pub enum Acquired {
+    /// L'image où dessiner, à présenter ensuite.
+    Frame(wgpu::SurfaceTexture),
+    /// Pas d'image cette fois. `retry` : une nouvelle image devrait réussir
+    /// (surface reconfigurée ou recréée, délai dépassé) ; sinon, on attend un
+    /// événement (fenêtre masquée, surface irrécupérable).
+    Skip { retry: bool },
+}
+
 /// Le device et la surface configurée d'une fenêtre.
 pub struct Gpu {
-    pub surface: wgpu::Surface<'static>,
+    instance: wgpu::Instance,
+    window: Arc<Window>,
+    /// `None` seulement entre la perte de la surface et sa recréation.
+    surface: Option<wgpu::Surface<'static>>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub config: wgpu::SurfaceConfiguration,
+    /// La dernière image était `Suboptimal` : reconfigurer avant la suivante
+    /// (impossible tant que l'image est tenue).
+    needs_reconfigure: bool,
 }
 
 impl Gpu {
@@ -35,7 +51,7 @@ impl Gpu {
                 Box::new(Arc::clone(&window)),
             ));
         let size = window.inner_size();
-        let surface = instance.create_surface(window)?;
+        let surface = instance.create_surface(Arc::clone(&window))?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: false,
@@ -45,6 +61,13 @@ impl Gpu {
         log::info!("adaptateur GPU : {:?}", adapter.get_info());
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+        // Par défaut, wgpu panique sur ces erreurs : on les journalise.
+        device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
+            log::error!("erreur wgpu : {error}");
+        }));
+        device.set_device_lost_callback(|reason, message| {
+            log::error!("device GPU perdu ({reason:?}) : {message}");
+        });
 
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
@@ -56,22 +79,35 @@ impl Gpu {
             wgpu::PresentMode::Fifo
         };
         // egui attend un format linéaire (non sRGB) : il fait lui-même la
-        // conversion des couleurs. Sinon, mêmes couleurs délavées.
-        let linear = config.format.remove_srgb_suffix();
-        config.format = match egui_wgpu::preferred_framebuffer_format(&caps.formats) {
-            Ok(format) => format,
-            Err(_) if caps.formats.contains(&linear) => linear,
-            Err(_) => config.format,
-        };
-        log::info!("format de la surface : {:?}", config.format);
+        // conversion des couleurs. Sinon, couleurs délavées.
+        config.format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+                )
+            })
+            .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
+            .unwrap_or(config.format);
+        log::info!(
+            "surface : format {:?}, présentation {:?}",
+            config.format,
+            config.present_mode
+        );
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
 
         Ok(Self {
-            surface,
+            instance,
+            window,
+            surface: Some(surface),
             device,
             queue,
             config,
+            needs_reconfigure: false,
         })
     }
 
@@ -83,27 +119,63 @@ impl Gpu {
         }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.config);
+        }
+        self.needs_reconfigure = false;
     }
 
-    /// L'image suivante de la surface, ou `None` s'il faut sauter cette
-    /// image (fenêtre masquée, surface à reconfigurer, délai dépassé).
-    pub fn acquire(&mut self) -> Option<wgpu::SurfaceTexture> {
-        match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
+    /// L'image suivante de la surface, ou pourquoi il n'y en a pas.
+    pub fn acquire(&mut self) -> Acquired {
+        let Some(surface) = &self.surface else {
+            // Une recréation précédente a échoué : on retente.
+            return self.recreate_surface();
+        };
+        if self.needs_reconfigure {
+            surface.configure(&self.device, &self.config);
+            self.needs_reconfigure = false;
+        }
+        match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => Acquired::Frame(frame),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                // Utilisable tout de suite ; on reconfigure pour l'image suivante.
-                self.surface.configure(&self.device, &self.config);
-                Some(frame)
+                // Utilisable tout de suite ; on reconfigure avant l'image
+                // suivante, une fois celle-ci rendue.
+                self.needs_reconfigure = true;
+                Acquired::Frame(frame)
             }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                None
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                surface.configure(&self.device, &self.config);
+                Acquired::Skip { retry: true }
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
+            wgpu::CurrentSurfaceTexture::Lost => {
+                // Une surface perdue ne se reconfigure pas : on la recrée.
+                log::warn!("surface perdue, recréation");
+                self.recreate_surface()
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => Acquired::Skip { retry: true },
+            wgpu::CurrentSurfaceTexture::Occluded => Acquired::Skip { retry: false },
             wgpu::CurrentSurfaceTexture::Validation => {
                 log::error!("image de surface refusée par la validation wgpu");
-                None
+                Acquired::Skip { retry: false }
+            }
+        }
+    }
+
+    /// Remplace la surface par une neuve, configurée comme l'ancienne.
+    /// L'ancienne est lâchée d'abord : certains backends n'acceptent qu'une
+    /// surface par fenêtre.
+    fn recreate_surface(&mut self) -> Acquired {
+        self.surface = None;
+        self.needs_reconfigure = false;
+        match self.instance.create_surface(Arc::clone(&self.window)) {
+            Ok(surface) => {
+                surface.configure(&self.device, &self.config);
+                self.surface = Some(surface);
+                Acquired::Skip { retry: true }
+            }
+            Err(error) => {
+                log::error!("impossible de recréer la surface : {error}");
+                Acquired::Skip { retry: false }
             }
         }
     }

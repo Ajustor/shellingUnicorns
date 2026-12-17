@@ -1,5 +1,6 @@
 //! La boucle winit : une fenêtre sans cadre, egui-winit pour les entrées,
-//! egui-wgpu pour le dessin. On redessine seulement quand egui le demande.
+//! egui-wgpu pour le dessin. On redessine seulement quand egui le demande,
+//! au plus une fois par rafraîchissement de l'écran.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,16 +12,20 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{Window, WindowId};
 
-use crate::gpu::Gpu;
+use crate::gpu::{Acquired, Gpu};
 use crate::{chrome, PresentationError};
 
 /// Délai au-delà duquel egui ne demande en fait pas de nouvelle image.
 const NO_REPAINT: Duration = Duration::from_secs(60 * 60);
 
+/// Fréquence supposée quand l'écran ne donne pas la sienne, en millihertz.
+const DEFAULT_REFRESH_MILLIHERTZ: u32 = 60_000;
+
 /// L'application, avant et après la création de la fenêtre.
 #[derive(Default)]
 pub struct App {
     running: Option<Running>,
+    /// Quand dessiner la prochaine image, si elle est différée.
     next_repaint: Option<Instant>,
     /// La première erreur fatale, rendue par `run()` après la boucle.
     pub error: Option<PresentationError>,
@@ -33,12 +38,21 @@ struct Running {
     egui: egui_winit::State,
     renderer: egui_wgpu::Renderer,
     viewport: ViewportInfo,
+    /// Durée d'un rafraîchissement de l'écran : l'écart minimal entre deux
+    /// images.
+    frame_interval: Duration,
+    /// Quand la dernière image a été dessinée.
+    last_frame: Option<Instant>,
+    /// Images dessinées depuis l'ouverture (journal de debug).
+    frames: u64,
 }
 
 /// Ce qu'une image demande à la boucle.
 struct FrameOutcome {
     close: bool,
     repaint_delay: Duration,
+    /// L'image a été sautée et une nouvelle tentative devrait réussir.
+    retry: bool,
 }
 
 impl ApplicationHandler for App {
@@ -62,32 +76,44 @@ impl ApplicationHandler for App {
         let Some(running) = self.running.as_mut() else {
             return;
         };
+        // RedrawRequested ne passe pas par egui-winit : il y répond « à
+        // redessiner », ce qui relancerait une image après chaque image.
+        if matches!(event, WindowEvent::RedrawRequested) {
+            self.next_repaint = None;
+            let outcome = running.frame();
+            if outcome.close {
+                event_loop.exit();
+                return;
+            }
+            if outcome.retry || outcome.repaint_delay.is_zero() {
+                running.request_repaint(&mut self.next_repaint);
+            } else if outcome.repaint_delay < NO_REPAINT {
+                let at = Instant::now() + outcome.repaint_delay;
+                self.next_repaint = Some(self.next_repaint.map_or(at, |next| next.min(at)));
+            }
+            return;
+        }
+
         let response = running.egui.on_window_event(&running.window, &event);
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => {
-                running.gpu.resize(size.width, size.height);
-                running.window.request_redraw();
+            WindowEvent::CloseRequested => {
+                event_loop.exit();
+                return;
             }
-            WindowEvent::RedrawRequested => {
-                let outcome = running.frame();
-                if outcome.close {
-                    event_loop.exit();
-                    return;
-                }
-                self.next_repaint = if outcome.repaint_delay.is_zero() {
-                    running.window.request_redraw();
-                    None
-                } else if outcome.repaint_delay < NO_REPAINT {
-                    Some(Instant::now() + outcome.repaint_delay)
-                } else {
-                    None
-                };
+            WindowEvent::Resized(_) => {
+                // La taille actuelle, pas celle de l'événement : il peut être
+                // en retard sur la fenêtre.
+                let size = running.window.inner_size();
+                running.gpu.resize(size.width, size.height);
+                running.request_repaint(&mut self.next_repaint);
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                running.frame_interval = frame_interval(&running.window);
             }
             _ => {}
         }
         if response.repaint {
-            running.window.request_redraw();
+            running.request_repaint(&mut self.next_repaint);
         }
     }
 
@@ -102,6 +128,17 @@ impl ApplicationHandler for App {
             _ => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
+}
+
+/// La durée d'un rafraîchissement de l'écran de `window`, 60 Hz si
+/// l'écran ne la donne pas.
+fn frame_interval(window: &Window) -> Duration {
+    let millihertz = window
+        .current_monitor()
+        .and_then(|monitor| monitor.refresh_rate_millihertz())
+        .filter(|&mhz| mhz > 0)
+        .unwrap_or(DEFAULT_REFRESH_MILLIHERTZ);
+    Duration::from_secs_f64(1000.0 / f64::from(millihertz))
 }
 
 impl Running {
@@ -138,6 +175,7 @@ impl Running {
         );
         let mut viewport = ViewportInfo::default();
         egui_winit::update_viewport_info(&mut viewport, egui.egui_ctx(), &window, true);
+        let frame_interval = frame_interval(&window);
 
         Ok(Self {
             window,
@@ -145,12 +183,31 @@ impl Running {
             egui,
             renderer,
             viewport,
+            frame_interval,
+            last_frame: None,
+            frames: 0,
         })
+    }
+
+    /// Demande une image, tout de suite si un rafraîchissement de l'écran
+    /// s'est écoulé depuis la dernière, sinon à la fin de ce
+    /// rafraîchissement (`next_repaint`, attendu par `about_to_wait`).
+    fn request_repaint(&self, next_repaint: &mut Option<Instant>) {
+        let earliest = self.last_frame.map(|last| last + self.frame_interval);
+        match earliest {
+            Some(at) if Instant::now() < at => {
+                *next_repaint = Some(next_repaint.map_or(at, |next| next.min(at)));
+            }
+            _ => self.window.request_redraw(),
+        }
     }
 
     /// Fait tourner egui une fois, applique ses commandes de fenêtre
     /// (déplacer, agrandir, fermer, redimensionner) et dessine l'image.
     fn frame(&mut self) -> FrameOutcome {
+        self.last_frame = Some(Instant::now());
+        self.frames += 1;
+        log::debug!("image {}", self.frames);
         let ctx = self.egui.egui_ctx().clone();
         egui_winit::update_viewport_info(&mut self.viewport, &ctx, &self.window, false);
         let mut input = self.egui.take_egui_input(&self.window);
@@ -184,50 +241,36 @@ impl Running {
 
         let pixels_per_point = output.pixels_per_point;
         let primitives = ctx.tessellate(output.shapes, pixels_per_point);
-        self.paint(output.textures_delta, &primitives, pixels_per_point);
+        let retry = self.paint(output.textures_delta, &primitives, pixels_per_point);
 
         FrameOutcome {
             close,
             repaint_delay,
+            retry,
         }
     }
 
-    /// Envoie les textures et les triangles d'egui au GPU et présente l'image.
-    /// Les textures sont envoyées même si l'image est sautée : egui ne les
-    /// renvoie pas (l'atlas de la police n'est transmis qu'une fois).
+    /// Envoie les textures et les triangles d'egui au GPU, puis dessine et
+    /// présente l'image de la surface. Les envois ont lieu même si l'image
+    /// est sautée : egui ne les refait pas (l'atlas de la police n'est
+    /// transmis qu'une fois). L'image de la surface est tenue le moins
+    /// longtemps possible. Rend `true` si l'image sautée est à retenter.
     fn paint(
         &mut self,
         mut textures: egui::TexturesDelta,
         primitives: &[egui::ClippedPrimitive],
         pixels_per_point: f32,
-    ) {
+    ) -> bool {
         for (id, deltas) in textures.set.drain() {
             for delta in deltas {
                 self.renderer
                     .update_texture(&self.gpu.device, &self.gpu.queue, id, &delta);
             }
         }
-        self.draw(primitives, pixels_per_point);
-        // Après la soumission : wgpu garde en vie ce que l'image utilise encore.
-        for id in textures.free.drain() {
-            self.renderer.free_texture(&id);
-        }
-    }
-
-    /// Dessine les triangles d'egui dans l'image suivante de la surface et la
-    /// présente ; ne fait rien si la surface n'en donne pas.
-    fn draw(&mut self, primitives: &[egui::ClippedPrimitive], pixels_per_point: f32) {
-        let Some(frame) = self.gpu.acquire() else {
-            return;
-        };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.gpu.config.width, self.gpu.config.height],
             pixels_per_point,
         };
-
         let mut encoder = self
             .gpu
             .device
@@ -241,7 +284,15 @@ impl Running {
             primitives,
             &screen,
         );
-        {
+
+        let (frame, retry) = match self.gpu.acquire() {
+            Acquired::Frame(frame) => (Some(frame), false),
+            Acquired::Skip { retry } => (None, retry),
+        };
+        if let Some(frame) = &frame {
+            let view = frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
             // Au jalon 3, la grille du terminal sera dessinée dans cette même
             // passe, avant egui.
             let mut pass = encoder
@@ -261,10 +312,19 @@ impl Running {
                 .forget_lifetime();
             self.renderer.render(&mut pass, primitives, &screen);
         }
+        // Soumis même sans image : les tampons d'egui restent à jour.
         self.gpu
             .queue
             .submit(egui_commands.into_iter().chain([encoder.finish()]));
-        self.window.pre_present_notify();
-        self.gpu.queue.present(frame);
+        if let Some(frame) = frame {
+            self.window.pre_present_notify();
+            self.gpu.queue.present(frame);
+        }
+
+        // Après la soumission : wgpu garde en vie ce que l'image utilise encore.
+        for id in textures.free.drain() {
+            self.renderer.free_texture(&id);
+        }
+        retry
     }
 }
