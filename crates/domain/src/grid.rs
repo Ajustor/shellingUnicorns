@@ -65,6 +65,8 @@ mod tests {
     #[case::nan(f32::NAN, f32::NAN, 1, 1)]
     #[case::infini(f32::INFINITY, f32::INFINITY, 1, 1)]
     #[case::plafond(1.0e9, 1.0e9, u16::MAX, u16::MAX)]
+    #[case::juste_sous_le_plafond(65534.0 * 9.0, 18.0, 65534, 1)]
+    #[case::pile_au_plafond(65535.0 * 9.0, 18.0, u16::MAX, 1)]
     fn fit_compte_les_cellules_entieres(
         #[case] width: f32,
         #[case] height: f32,
@@ -86,7 +88,17 @@ mod tests {
     }
 
     #[test]
-    fn la_grille_minimale_fait_une_cellule() {
-        assert_eq!(GridSize::MIN, GridSize { cols: 1, rows: 1 });
+    fn un_quotient_qui_deborde_est_plafonne() {
+        let cell = CellSize {
+            width: 1.0e-30,
+            height: 18.0,
+        };
+        assert_eq!(
+            GridSize::fit(1.0e30, 18.0, cell),
+            GridSize {
+                cols: u16::MAX,
+                rows: 1
+            }
+        );
     }
 }
