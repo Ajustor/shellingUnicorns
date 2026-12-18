@@ -2240,6 +2240,7 @@ dependencies = [
  "etagere",
  "log",
  "pollster",
+ "rstest",
  "swash",
  "thiserror 2.0.21",
  "unicorns-ui",
