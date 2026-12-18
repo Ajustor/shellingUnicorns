@@ -16,7 +16,8 @@ use domain::vt::{
 const MULTI_CLICK: Duration = Duration::from_millis(400);
 
 /// Lignes par cran de molette.
-const LINES_PER_NOTCH: f32 = 3.0;
+const LINES_PER_NOTCH_INT: i32 = 3;
+const LINES_PER_NOTCH: f32 = LINES_PER_NOTCH_INT as f32;
 
 /// Où est la grille, en pixels physiques.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -185,6 +186,8 @@ pub struct Pointer {
     held: Option<Held>,
     /// Le dernier point vu : cellule rapportée, ou point de la sélection.
     last: Option<ViewPoint>,
+    /// Lignes de molette pas encore rapportées (moins d'un cran).
+    wheel_lines: i32,
 }
 
 fn same_cell(a: Option<ViewPoint>, b: ViewPoint) -> bool {
@@ -207,6 +210,7 @@ impl Pointer {
             clicks: ClickCounter::default(),
             held: None,
             last: None,
+            wheel_lines: 0,
         }
     }
 
@@ -328,12 +332,22 @@ impl Pointer {
             WheelRoute::Scroll => vec![Command::Scroll(lines)],
             WheelRoute::Arrows => vec![Command::Arrows { up, count }],
             WheelRoute::Report => {
+                // Un événement par cran, comme xterm : les lignes
+                // s'accumulent (même sens) jusqu'à un cran.
+                if self.wheel_lines.signum() != lines.signum() {
+                    self.wheel_lines = 0;
+                }
+                self.wheel_lines += lines;
+                let notches = self.wheel_lines / LINES_PER_NOTCH_INT;
+                self.wheel_lines -= notches * LINES_PER_NOTCH_INT;
                 let action = if up {
                     MouseAction::WheelUp
                 } else {
                     MouseAction::WheelDown
                 };
-                (0..count).map(|_| report(action, at, mods)).collect()
+                (0..notches.unsigned_abs())
+                    .map(|_| report(action, at, mods))
+                    .collect()
             }
         }
     }
@@ -653,21 +667,23 @@ mod tests {
         assert_eq!(p.wheel(lines, vp(0, 0, Side::Left), mods, modes), expected);
     }
 
+    /// Comme xterm : un événement par cran (3 lignes), pas par ligne
+    /// (vim défile déjà de 3 lignes par événement).
     #[test]
-    fn la_molette_rapportee_un_evenement_par_ligne() {
+    fn la_molette_rapportee_un_evenement_par_cran() {
         let mut p = pointer(false, false);
         let a = vp(4, 5, Side::Left);
-        assert_eq!(
-            p.wheel(2, a, Mods::NONE, CLICK),
-            vec![
-                report(MouseAction::WheelUp, a, Mods::NONE),
-                report(MouseAction::WheelUp, a, Mods::NONE)
-            ]
-        );
-        assert_eq!(
-            p.wheel(-1, a, Mods::NONE, CLICK),
-            vec![report(MouseAction::WheelDown, a, Mods::NONE)]
-        );
+        let up = report(MouseAction::WheelUp, a, Mods::NONE);
+        let down = report(MouseAction::WheelDown, a, Mods::NONE);
+        assert_eq!(p.wheel(6, a, Mods::NONE, CLICK), vec![up, up]);
+        assert_eq!(p.wheel(-3, a, Mods::NONE, CLICK), vec![down]);
+        // Un pavé tactile : les lignes s'accumulent jusqu'à un cran.
+        assert_eq!(p.wheel(1, a, Mods::NONE, CLICK), vec![]);
+        assert_eq!(p.wheel(2, a, Mods::NONE, CLICK), vec![up]);
+        // Un changement de sens repart de zéro.
+        assert_eq!(p.wheel(2, a, Mods::NONE, CLICK), vec![]);
+        assert_eq!(p.wheel(-2, a, Mods::NONE, CLICK), vec![]);
+        assert_eq!(p.wheel(-1, a, Mods::NONE, CLICK), vec![down]);
     }
 
     #[test]
