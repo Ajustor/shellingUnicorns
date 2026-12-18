@@ -3,6 +3,7 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -146,14 +147,19 @@ impl SessionFactory for LocalSessionFactory {
         let master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>> =
             Arc::new(Mutex::new(Some(pair.master)));
         let exit = Arc::new(Mutex::new(None));
+        let closing = Arc::new(AtomicBool::new(false));
         {
             let master = Arc::clone(&master);
             let exit = Arc::clone(&exit);
+            let closing = Arc::clone(&closing);
             let notify = Arc::clone(&notify);
             thread::Builder::new()
                 .name("session-attente".into())
                 .spawn(move || {
                     let status = match child.wait() {
+                        // Fermé par l'utilisateur : « tué » sur tous les systèmes
+                        // (Windows donnerait le code de TerminateProcess).
+                        _ if closing.load(Ordering::SeqCst) => ExitStatus { code: None },
                         Ok(status) if status.signal().is_some() => ExitStatus { code: None },
                         Ok(status) => ExitStatus {
                             code: i32::try_from(status.exit_code()).ok(),
@@ -176,6 +182,7 @@ impl SessionFactory for LocalSessionFactory {
             master,
             killer,
             exit,
+            closing,
             title,
             size,
         }))
@@ -266,6 +273,8 @@ pub struct LocalSession {
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     exit: Arc<Mutex<Option<ExitStatus>>>,
+    /// Mis par `close` avant de tuer : la fin est alors rapportée « tuée ».
+    closing: Arc<AtomicBool>,
     title: Arc<Mutex<Option<String>>>,
     size: GridSize,
 }
@@ -315,6 +324,10 @@ impl TerminalSession for LocalSession {
     }
 
     fn close(&mut self) {
+        if lock(&self.exit).is_some() {
+            return;
+        }
+        self.closing.store(true, Ordering::SeqCst);
         // Sous Windows, `kill` rend une erreur quand il réussit : on l'ignore.
         let _ = self.killer.kill();
     }

@@ -45,7 +45,9 @@ pub trait TerminalSession: Send {
     /// après un [`Notify`].
     fn title(&self) -> Option<String>;
     /// Arrête le processus (fermeture du panneau). Ne bloque pas : la fin
-    /// est signalée comme d'habitude par [`Notify`] et `exit_status`.
+    /// est signalée comme d'habitude par [`Notify`] et `exit_status`. Un
+    /// processus encore en vie est alors rapporté « tué » (`code: None`),
+    /// sur tous les systèmes ; sans effet si le processus a déjà fini.
     fn close(&mut self);
 }
 

@@ -165,6 +165,8 @@ fn fermer_arrete_le_processus() {
     let mut session = open(&interactive(), notify);
     session.close();
     wait_for("fin après fermeture", || session.exit_status().is_some());
+    // Fermé par l'utilisateur : « tué », sur tous les systèmes.
+    assert_eq!(session.exit_status().and_then(|s| s.code), None);
 }
 
 #[test]
