@@ -282,18 +282,32 @@ pub fn encode_mouse(input: &MouseInput, modes: TermModes) -> Option<Vec<u8>> {
 /// contrôle (sauf tabulation et `\r`), encadré si le mode le demande. Un
 /// texte collé ne peut ni sortir du cadre ni lancer de séquence.
 pub fn encode_paste(text: &str, modes: TermModes) -> Vec<u8> {
-    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-    let clean: String = normalized
-        .chars()
-        .filter(|&c| c == '\t' || c == '\r' || !c.is_control())
-        .collect();
-    let mut out = Vec::with_capacity(clean.len() + 12);
+    const START: &[u8] = b"\x1b[200~";
+    const END: &[u8] = b"\x1b[201~";
+    // Une seule passe, sans copie intermédiaire : le texte filtré n'est
+    // jamais plus long que l'original.
+    let mut out = Vec::with_capacity(text.len() + START.len() + END.len());
     if modes.bracketed_paste {
-        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(START);
     }
-    out.extend_from_slice(clean.as_bytes());
+    let mut chars = text.chars().peekable();
+    let mut buf = [0_u8; 4];
+    while let Some(c) = chars.next() {
+        match c {
+            // `\r\n` et `\n` deviennent `\r`.
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push(b'\r');
+            }
+            '\n' => out.push(b'\r'),
+            '\t' => out.push(b'\t'),
+            // C0, DEL et C1 : retirés.
+            c if c.is_control() => {}
+            c => out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()),
+        }
+    }
     if modes.bracketed_paste {
-        out.extend_from_slice(b"\x1b[201~");
+        out.extend_from_slice(END);
     }
     out
 }
@@ -735,5 +749,26 @@ mod mouse_paste_tests {
     ) {
         let m = modes(mouse, false);
         assert_eq!(mouse_reported(m, shift), expected);
+    }
+}
+
+#[cfg(test)]
+mod large_paste_tests {
+    use super::*;
+
+    #[test]
+    fn un_gros_collage_garde_tout_et_un_seul_cadre() {
+        let line = "abcdefghi\r\n\x1b[201~";
+        let text = line.repeat(1 << 16); // ≈ 1,2 Mo
+        let modes = TermModes {
+            bracketed_paste: true,
+            ..TermModes::OFF
+        };
+        let out = encode_paste(&text, modes);
+        // Par ligne : 9 lettres, \r, puis « [201~ » sans ESC.
+        let per_line = 9 + 1 + 5;
+        assert_eq!(out.len(), 6 + per_line * (1 << 16) + 6);
+        assert!(out.starts_with(b"\x1b[200~") && out.ends_with(b"\x1b[201~"));
+        assert_eq!(out.iter().filter(|&&b| b == 0x1b).count(), 2);
     }
 }

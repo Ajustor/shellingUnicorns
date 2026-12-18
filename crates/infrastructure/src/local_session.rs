@@ -396,11 +396,7 @@ pub struct LocalSession {
 
 impl TerminalSession for LocalSession {
     fn write(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
-        if lock(&self.exit).is_some() {
-            return Err(SessionError::Exited);
-        }
-        self.reset_view();
-        self.send(bytes)
+        self.write_owned(bytes.to_vec())
     }
 
     fn send_key(&mut self, input: &KeyInput) -> Result<(), SessionError> {
@@ -445,7 +441,10 @@ impl TerminalSession for LocalSession {
     }
 
     fn paste(&mut self, text: &str) -> Result<(), SessionError> {
-        self.write(&encode_paste(text, self.shared.modes()))
+        // Les octets encodés vont tels quels au fil d'écriture (pas de
+        // seconde copie d'un gros collage).
+        let bytes = encode_paste(text, self.shared.modes());
+        self.write_owned(bytes)
     }
 
     /// Ne touche ni à la vue ni à la sélection (perdre le focus pour aller
@@ -501,11 +500,18 @@ impl TerminalSession for LocalSession {
 }
 
 impl LocalSession {
+    /// La saisie : ramène la vue en bas, efface la sélection, puis envoie.
+    fn write_owned(&mut self, bytes: Vec<u8>) -> Result<(), SessionError> {
+        if lock(&self.exit).is_some() {
+            return Err(SessionError::Exited);
+        }
+        self.reset_view();
+        self.send(bytes)
+    }
+
     /// Envoie au fil d'écriture, sans toucher à la vue.
-    fn send(&self, bytes: &[u8]) -> Result<(), SessionError> {
-        self.input
-            .send(bytes.to_vec())
-            .map_err(|_| SessionError::Exited)
+    fn send(&self, bytes: Vec<u8>) -> Result<(), SessionError> {
+        self.input.send(bytes).map_err(|_| SessionError::Exited)
     }
 
     /// Comme `write`, sans toucher à la vue ni à la sélection.
@@ -513,7 +519,7 @@ impl LocalSession {
         if lock(&self.exit).is_some() {
             return Err(SessionError::Exited);
         }
-        self.send(bytes)
+        self.send(bytes.to_vec())
     }
 
     /// La saisie ramène la vue en bas et efface la sélection. Le verrou
