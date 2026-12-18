@@ -10,7 +10,7 @@ use crate::update::UpdatePolicy;
 
 /// Tailles de police permises, en points.
 pub const FONT_SIZE_RANGE: RangeInclusive<f32> = 6.0..=72.0;
-pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+pub const DEFAULT_FONT_SIZE: f32 = 12.0;
 /// Lignes d'historique permises (au-delà, la mémoire part trop vite).
 pub const MAX_SCROLLBACK: u32 = 100_000;
 pub const DEFAULT_SCROLLBACK: u32 = 10_000;
@@ -206,6 +206,8 @@ mod tests {
         let config = Config::defaults(Platform::Linux);
         assert_eq!(config.font_family, None);
         assert_eq!(config.font_size, DEFAULT_FONT_SIZE);
+        // 12 points : choisi à l'œil contre Windows Terminal.
+        assert_eq!(config.font_size, 12.0);
         assert_eq!(config.scrollback, DEFAULT_SCROLLBACK);
         assert_eq!(config.theme, Theme::unicorns());
         assert_eq!(config.shell, None);
@@ -358,7 +360,7 @@ mod tests {
         assert_eq!(
             messages,
             vec![
-                "font.size : 100 hors de 6 à 72, 13 gardé",
+                "font.size : 100 hors de 6 à 72, 12 gardé",
                 "scrollback : -5 hors de 0 à 100000, 10000 gardé",
                 "theme : thème « solarized » inconnu, « unicorns » gardé",
             ]
