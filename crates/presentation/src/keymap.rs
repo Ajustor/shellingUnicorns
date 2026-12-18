@@ -32,19 +32,28 @@ pub enum Route {
 }
 
 /// Une touche liée à une action ne quitte le shell que si l'action existe
-/// déjà ; sinon (Ctrl+0, Maj+Inser…) elle va au shell comme avant.
-pub fn route(bindings: &KeyBindings, input: &KeyInput) -> Route {
+/// (`implemented`) ; sinon (Ctrl+0, Ctrl+, …) elle va au shell comme
+/// avant. La copie sans sélection laisse aussi la touche au shell :
+/// Ctrl+Maj+C garde son sens pour les programmes qui l'attendent.
+/// `has_selection` n'est demandé que pour la copie.
+pub fn route(
+    bindings: &KeyBindings,
+    input: &KeyInput,
+    implemented: impl Fn(Action) -> bool,
+    has_selection: impl FnOnce() -> bool,
+) -> Route {
     match bindings.lookup(&KeyChord::new(input.mods, input.key)) {
-        Some(action) if implemented(action) => Route::Action(action),
-        Some(action) => {
+        Some(action) if !implemented(action) => {
             log::debug!("raccourci {action} pas encore implémenté : la touche va au shell");
             Route::Shell
         }
+        Some(Action::Copy) if !has_selection() => Route::Shell,
+        Some(action) => Route::Action(action),
         None => Route::Shell,
     }
 }
 
-/// Les actions que l'app sait faire. Le jalon 4 ajoute les siennes ici.
+/// Les actions que l'app sait faire.
 pub fn implemented(action: Action) -> bool {
     match action {
         Action::Copy
@@ -52,11 +61,10 @@ pub fn implemented(action: Action) -> bool {
         | Action::ScrollPageUp
         | Action::ScrollPageDown
         | Action::ScrollToTop
-        | Action::ScrollToBottom
-        | Action::FontLarger
-        | Action::FontSmaller
-        | Action::FontReset
-        | Action::OpenSettings => false,
+        | Action::ScrollToBottom => true,
+        Action::FontLarger | Action::FontSmaller | Action::FontReset | Action::OpenSettings => {
+            false
+        }
     }
 }
 
@@ -492,13 +500,57 @@ mod tests {
     #[case::ctrl_c(DKey::Char('c'), Mods::CTRL)]
     fn sans_action_implementee_la_touche_va_au_shell(#[case] key: DKey, #[case] mods: Mods) {
         let bindings = KeyBindings::defaults(Platform::Windows);
-        assert_eq!(route(&bindings, &shell_key(key, mods)), Route::Shell);
+        assert_eq!(
+            route(&bindings, &shell_key(key, mods), |_| false, || true),
+            Route::Shell
+        );
+    }
+
+    #[rstest]
+    #[case::ctrl_maj_v(DKey::Char('v'), Mods::CTRL_SHIFT, Action::Paste)]
+    #[case::maj_inser(DKey::Named(DNamed::Insert), Mods::SHIFT, Action::Paste)]
+    #[case::maj_page_haut(DKey::Named(DNamed::PageUp), Mods::SHIFT, Action::ScrollPageUp)]
+    #[case::maj_page_bas(DKey::Named(DNamed::PageDown), Mods::SHIFT, Action::ScrollPageDown)]
+    #[case::maj_debut(DKey::Named(DNamed::Home), Mods::SHIFT, Action::ScrollToTop)]
+    #[case::maj_fin(DKey::Named(DNamed::End), Mods::SHIFT, Action::ScrollToBottom)]
+    fn une_action_implementee_quitte_le_shell(
+        #[case] key: DKey,
+        #[case] mods: Mods,
+        #[case] action: Action,
+    ) {
+        let bindings = KeyBindings::defaults(Platform::Windows);
+        // La sélection n'est demandée que pour la copie.
+        let no_question = || panic!("sélection demandée hors de la copie");
+        assert_eq!(
+            route(&bindings, &shell_key(key, mods), |_| true, no_question),
+            Route::Action(action)
+        );
     }
 
     #[test]
-    fn aucune_action_n_est_encore_implementee() {
+    fn copier_sans_selection_laisse_la_touche_au_shell() {
+        let bindings = KeyBindings::defaults(Platform::Windows);
+        let input = shell_key(DKey::Char('c'), Mods::CTRL_SHIFT);
+        assert_eq!(route(&bindings, &input, |_| true, || false), Route::Shell);
+        assert_eq!(
+            route(&bindings, &input, |_| true, || true),
+            Route::Action(Action::Copy)
+        );
+    }
+
+    #[test]
+    fn les_actions_du_jalon_4a_sont_implementees() {
         for action in Action::ALL {
-            assert!(!implemented(action), "{action}");
+            let expected = matches!(
+                action,
+                Action::Copy
+                    | Action::Paste
+                    | Action::ScrollPageUp
+                    | Action::ScrollPageDown
+                    | Action::ScrollToTop
+                    | Action::ScrollToBottom
+            );
+            assert_eq!(implemented(action), expected, "{action}");
         }
     }
 

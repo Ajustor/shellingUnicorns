@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use application::grid::GridBuffer;
-use application::ports::Notify;
+use application::ports::{Clipboard, Notify};
 use domain::grid::{CellSize, GridSize};
-use domain::keys::KeyBindings;
+use domain::keys::{Action, KeyBindings};
+use domain::view::Scroll;
 use egui::{ViewportEvent, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -116,8 +117,10 @@ struct Running {
     pane: Pane,
     /// Le réveil de la boucle par la session (regroupé).
     wake: Arc<Wake>,
-    /// Les raccourcis de l'app (les actions arrivent au jalon 4).
+    /// Les raccourcis de l'app.
     keys: KeyBindings,
+    /// Le presse-papiers du système.
+    clipboard: Box<dyn Clipboard>,
     /// Les modificateurs du dernier `ModifiersChanged`.
     modifiers: ModifiersState,
     /// La session est à relire (sortie, fin, ouverture finie, touche hors
@@ -377,6 +380,7 @@ impl Running {
         let Services {
             sessions,
             shells,
+            clipboard,
             config,
             ..
         } = services;
@@ -460,6 +464,7 @@ impl Running {
             pane,
             wake,
             keys: config.keys,
+            clipboard,
             modifiers: ModifiersState::empty(),
             session_stale: true,
             quads_stale: true,
@@ -512,12 +517,12 @@ impl Running {
         let Some(input) = keymap::to_input(&parts, self.modifiers) else {
             return false;
         };
-        match keymap::route(&self.keys, &input) {
+        let pane = &self.pane;
+        let has_selection = || pane.selection_text().is_some();
+        match keymap::route(&self.keys, &input, keymap::implemented, has_selection) {
             Route::Shell => {}
-            // Aucune action n'est implémentée au jalon 3 : `route` ne rend
-            // jamais ce cas pour l'instant.
             Route::Action(action) => {
-                log::debug!("action {action}");
+                self.action(action);
                 return false;
             }
         }
@@ -530,6 +535,45 @@ impl Running {
         } else {
             self.session_stale = true;
             true
+        }
+    }
+
+    /// Une action de l'app (raccourci). Les changements de vue et de
+    /// sélection reviennent par la notification de la session.
+    fn action(&mut self, action: Action) {
+        log::debug!("action {action}");
+        match action {
+            Action::Copy => {
+                self.copy_selection();
+            }
+            Action::Paste => self.paste_clipboard(),
+            Action::ScrollPageUp => self.pane.scroll(Scroll::PageUp),
+            Action::ScrollPageDown => self.pane.scroll(Scroll::PageDown),
+            Action::ScrollToTop => self.pane.scroll(Scroll::Top),
+            Action::ScrollToBottom => self.pane.scroll(Scroll::Bottom),
+            Action::FontLarger | Action::FontSmaller | Action::FontReset | Action::OpenSettings => {
+            }
+        }
+    }
+
+    /// Copie la sélection dans le presse-papiers ; rend `true` s'il y en
+    /// avait une.
+    fn copy_selection(&mut self) -> bool {
+        let Some(text) = self.pane.selection_text() else {
+            return false;
+        };
+        if let Err(error) = self.clipboard.set_text(&text) {
+            log::warn!("copie : {error}");
+        }
+        true
+    }
+
+    /// Colle le texte du presse-papiers (filtré par la session).
+    fn paste_clipboard(&mut self) {
+        match self.clipboard.text() {
+            Ok(Some(text)) => self.pane.paste(&text),
+            Ok(None) => log::debug!("collage : presse-papiers sans texte"),
+            Err(error) => log::debug!("collage : {error}"),
         }
     }
 

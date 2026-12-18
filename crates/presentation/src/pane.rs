@@ -13,7 +13,8 @@ use application::use_cases::open_session::{OpenError, OpenSession, OpenedSession
 use domain::grid::GridSize;
 use domain::keys::{Key, NamedKey};
 use domain::session::{should_close, CloseOnExit, ExitStatus};
-use domain::vt::KeyInput;
+use domain::view::{Scroll, SelectOp};
+use domain::vt::{KeyInput, MouseInput, TermModes};
 
 /// Le message d'un fil d'ouverture arrêté sans résultat (panique).
 const OPENING_THREAD_STOPPED: &str = "le fil d'ouverture s'est arrêté";
@@ -57,6 +58,7 @@ pub enum PaneEvent {
 enum Queued {
     Key(KeyInput),
     Text(String),
+    Paste(String),
 }
 
 /// Une ouverture en cours : la taille demandée et le résultat à venir.
@@ -246,6 +248,7 @@ impl Pane {
             match queued {
                 Queued::Key(input) => self.key(&input),
                 Queued::Text(text) => self.text(&text),
+                Queued::Paste(text) => self.paste(&text),
             }
         }
     }
@@ -325,6 +328,83 @@ impl Pane {
             }
             PaneState::Opening => self.enqueue(Queued::Text(text.to_string())),
             _ => {}
+        }
+    }
+
+    /// La session en cours, seulement en `Running`.
+    fn running(&mut self) -> Option<&mut Box<dyn TerminalSession>> {
+        if self.state == PaneState::Running {
+            self.session.as_mut()
+        } else {
+            None
+        }
+    }
+
+    /// Les modes du terminal (les défauts hors d'une session en cours).
+    #[allow(dead_code)] // Branché dans la fenêtre au commit suivant.
+    pub fn modes(&self) -> TermModes {
+        match (&self.state, &self.session) {
+            (PaneState::Running, Some(session)) => session.modes(),
+            _ => TermModes::default(),
+        }
+    }
+
+    /// Déplace la vue dans l'historique (session en cours seulement).
+    pub fn scroll(&mut self, scroll: Scroll) {
+        if let Some(session) = self.running() {
+            session.scroll(scroll);
+        }
+    }
+
+    /// Commence, étend ou efface la sélection (session en cours seulement).
+    #[allow(dead_code)] // Branché dans la fenêtre au commit suivant.
+    pub fn select(&mut self, op: SelectOp) {
+        if let Some(session) = self.running() {
+            session.select(op);
+        }
+    }
+
+    /// Le texte sélectionné, s'il y en a un (session en cours seulement).
+    pub fn selection_text(&self) -> Option<String> {
+        match (&self.state, &self.session) {
+            (PaneState::Running, Some(session)) => session.selection_text(),
+            _ => None,
+        }
+    }
+
+    /// Un événement souris pour l'application (session en cours
+    /// seulement : il n'a de sens qu'au moment où il arrive).
+    #[allow(dead_code)] // Branché dans la fenêtre au commit suivant.
+    pub fn mouse(&mut self, input: &MouseInput) {
+        if let Some(session) = self.running() {
+            if let Err(error) = session.send_mouse(input) {
+                log::debug!("souris non envoyée : {error}");
+            }
+        }
+    }
+
+    /// Colle du texte (gardé pendant l'ouverture, comme les touches).
+    pub fn paste(&mut self, text: &str) {
+        match self.state {
+            PaneState::Running => {
+                if let Some(session) = self.session.as_mut() {
+                    if let Err(error) = session.paste(text) {
+                        log::debug!("collage non envoyé : {error}");
+                    }
+                }
+            }
+            PaneState::Opening => self.enqueue(Queued::Paste(text.to_string())),
+            _ => {}
+        }
+    }
+
+    /// La fenêtre prend ou perd le focus (session en cours seulement).
+    #[allow(dead_code)] // Branché dans la fenêtre au commit suivant.
+    pub fn focus_changed(&mut self, focused: bool) {
+        if let Some(session) = self.running() {
+            if let Err(error) = session.focus_changed(focused) {
+                log::debug!("focus non envoyé : {error}");
+            }
         }
     }
 
@@ -875,5 +955,109 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(closed, Some(ExitStatus { code: None }));
+    }
+
+    // --- Jalon 4a : vue, sélection, souris, collage, focus. ---
+
+    use application::fakes::FakeInput;
+    use domain::view::{Scroll, SelectKind, SelectOp, Side, ViewPoint};
+    use domain::vt::{MouseAction, MouseButton, MouseInput, MouseTracking, TermModes};
+
+    fn at(row: u16, col: u16) -> ViewPoint {
+        ViewPoint {
+            row,
+            col,
+            side: Side::Left,
+        }
+    }
+
+    fn click() -> MouseInput {
+        MouseInput {
+            action: MouseAction::Press(MouseButton::Left),
+            row: 0,
+            col: 1,
+            mods: Mods::NONE,
+        }
+    }
+
+    #[test]
+    fn hors_d_une_session_en_cours_rien_ne_passe() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        s.pane.scroll(Scroll::PageUp);
+        s.pane.select(SelectOp::Clear);
+        s.pane.mouse(&click());
+        s.pane.focus_changed(true);
+        s.pane.paste("x");
+        assert_eq!(s.pane.selection_text(), None);
+        assert_eq!(s.pane.modes(), TermModes::default());
+        assert!(s.opened().is_empty());
+    }
+
+    #[test]
+    fn les_passe_plats_vont_a_la_session() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        s.pane.set_size(GridSize { cols: 10, rows: 2 });
+        s.settle();
+        let handle = s.handle();
+        let modes = TermModes {
+            mouse: MouseTracking::Drag,
+            ..TermModes::default()
+        };
+        handle.set_modes(modes);
+        assert_eq!(s.pane.modes(), modes);
+        handle.print("a\nb\nc\nd");
+
+        s.pane.scroll(Scroll::Lines(1));
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        s.pane.refresh(&mut grid);
+        assert_eq!(grid.scroll.offset, 1);
+        assert_eq!(grid.row_text(0), "b");
+
+        s.pane.select(SelectOp::Start {
+            at: at(0, 0),
+            kind: SelectKind::Line,
+        });
+        assert_eq!(s.pane.selection_text().as_deref(), Some("b"));
+        assert_eq!(handle.select_ops().len(), 1);
+
+        s.pane.mouse(&click());
+        s.pane.focus_changed(false);
+        s.pane.paste("collé");
+        assert_eq!(
+            handle.inputs(),
+            [
+                FakeInput::Mouse(click()),
+                FakeInput::Focus(false),
+                FakeInput::Paste("collé".into()),
+            ]
+        );
+        // Le collage a ramené la vue en bas et effacé la sélection.
+        s.pane.refresh(&mut grid);
+        assert_eq!(grid.scroll.offset, 0);
+        assert_eq!(s.pane.selection_text(), None);
+    }
+
+    #[test]
+    fn un_collage_pendant_l_ouverture_attend_dans_l_ordre() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        s.gate.set_closed(true);
+        s.pane.set_size(SIZE);
+        s.pane.key(&char_key('a'));
+        s.pane.paste("bc");
+        s.pane.key(&char_key('d'));
+        // La souris et le focus ne sont pas gardés : ils n'ont de sens
+        // qu'au moment où ils arrivent.
+        s.pane.mouse(&click());
+        s.pane.focus_changed(true);
+        s.gate.set_closed(false);
+        s.settle();
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        s.pane.refresh(&mut grid);
+        assert!(
+            grid.row_text(0).starts_with("abcd"),
+            "{:?}",
+            grid.row_text(0)
+        );
+        assert_eq!(s.handle().inputs(), [FakeInput::Paste("bc".into())]);
     }
 }
