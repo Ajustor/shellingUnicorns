@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 
 use application::errors::SessionError;
 use application::fakes::CountingNotify;
-use application::grid::GridBuffer;
+use application::grid::{CellFlags, GridBuffer};
 use application::ports::{SessionFactory, TerminalSession};
 use domain::grid::GridSize;
 use domain::keys::{Key, Mods, NamedKey};
 use domain::profile::Profile;
-use domain::vt::KeyInput;
+use domain::view::{Scroll, SelectKind, SelectOp, Side, ViewPoint};
+use domain::vt::{KeyInput, MouseTracking};
 use infrastructure::local_session::LocalSessionFactory;
 
 const SIZE: GridSize = GridSize { cols: 80, rows: 24 };
@@ -240,4 +241,224 @@ fn un_code_de_sortie_windows_au_dela_de_i32_max_est_garde() {
         session.exit_status().and_then(|s| s.code),
         Some(0xC000_013A_u32 as i32)
     );
+}
+
+// --- Jalon 4a : historique, sélection, modes et collage. ---
+
+fn grid(session: &dyn TerminalSession) -> GridBuffer {
+    let mut grid = GridBuffer::new(SIZE);
+    session.snapshot_into(&mut grid);
+    grid
+}
+
+fn rows(grid: &GridBuffer) -> Vec<String> {
+    (0..grid.size().rows).map(|r| grid.row_text(r)).collect()
+}
+
+fn at(row: u16, col: u16) -> ViewPoint {
+    ViewPoint {
+        row,
+        col,
+        side: Side::Left,
+    }
+}
+
+/// 200 lignes (`ligne1` … `ligne200`), puis `fin`, puis la fin du processus.
+fn two_hundred_lines() -> Profile {
+    let mut p = if cfg!(windows) {
+        Profile::new("cmd", "cmd.exe")
+    } else {
+        Profile::new("sh", "/bin/sh")
+    };
+    p.args = if cfg!(windows) {
+        vec![
+            "/c".into(),
+            "(for /l %i in (1,1,200) do @echo ligne%i) & echo fin".into(),
+        ]
+    } else {
+        vec![
+            "-c".into(),
+            "i=1; while [ $i -le 200 ]; do echo ligne$i; i=$((i+1)); done; echo fin".into(),
+        ]
+    };
+    p
+}
+
+/// Ouvre les 200 lignes et attend qu'elles soient toutes là (le processus
+/// est fini : plus rien n'arrive ensuite).
+fn history_session() -> Box<dyn TerminalSession> {
+    let session = open(&two_hundred_lines(), Arc::new(CountingNotify::default()));
+    wait_for("fin du processus", || session.exit_status().is_some());
+    wait_for("« fin » à l'écran", || {
+        rows(&grid(session.as_ref())).iter().any(|r| r == "fin")
+    });
+    session
+}
+
+fn row_of(grid: &GridBuffer, text: &str) -> u16 {
+    (0..grid.size().rows)
+        .find(|&r| grid.row_text(r) == text)
+        .unwrap_or_else(|| panic!("« {text} » absent : {:?}", rows(grid)))
+}
+
+#[test]
+fn l_historique_garde_ce_qui_sort_de_l_ecran() {
+    let mut session = history_session();
+    let bottom = grid(session.as_ref());
+    assert_eq!(bottom.scroll.offset, 0);
+    assert!(bottom.scroll.history > 0, "{:?}", bottom.scroll);
+
+    session.scroll(Scroll::Lines(5));
+    let up = grid(session.as_ref());
+    assert_eq!(up.scroll.offset, 5);
+    assert!(!up.cursor.visible || up.cursor.row >= 5);
+    let (before, after) = (rows(&bottom), rows(&up));
+    for r in 0..(usize::from(SIZE.rows) - 5) {
+        assert_eq!(after[r + 5], before[r], "ligne {r} de la vue du bas");
+    }
+
+    session.scroll(Scroll::Bottom);
+    assert_eq!(grid(session.as_ref()).scroll.offset, 0);
+    session.scroll(Scroll::Top);
+    let top = grid(session.as_ref());
+    assert_eq!(top.scroll.offset, top.scroll.history);
+}
+
+#[test]
+fn un_mot_et_une_ligne_se_selectionnent_et_sont_marques() {
+    let mut session = history_session();
+    let g = grid(session.as_ref());
+    let row = row_of(&g, "ligne190");
+    session.select(SelectOp::Start {
+        at: at(row, 2),
+        kind: SelectKind::Word,
+    });
+    assert_eq!(session.selection_text().as_deref(), Some("ligne190"));
+    let g = grid(session.as_ref());
+    let selected = |c| {
+        g.cell(row, c)
+            .expect("cellule")
+            .flags
+            .contains(CellFlags::SELECTED)
+    };
+    assert!((0..8).all(selected));
+    assert!(!selected(8));
+
+    session.select(SelectOp::Start {
+        at: at(row, 0),
+        kind: SelectKind::Line,
+    });
+    assert_eq!(session.selection_text().as_deref(), Some("ligne190"));
+}
+
+#[test]
+fn la_selection_dans_la_vue_remontee() {
+    let mut session = history_session();
+    session.scroll(Scroll::Lines(30));
+    let g = grid(session.as_ref());
+    let expected = g.row_text(3);
+    assert!(expected.starts_with("ligne"), "{expected}");
+    session.select(SelectOp::Start {
+        at: at(3, 0),
+        kind: SelectKind::Line,
+    });
+    assert_eq!(session.selection_text(), Some(expected));
+}
+
+/// Un shell interactif qui a de l'historique.
+fn interactive_with_history() -> Box<dyn TerminalSession> {
+    let mut session = open(&interactive(), Arc::new(CountingNotify::default()));
+    let command: &[u8] = if cfg!(windows) {
+        b"for /l %i in (1,1,60) do @echo ligne%i\r"
+    } else {
+        b"i=1; while [ $i -le 60 ]; do echo ligne$i; i=$((i+1)); done\r"
+    };
+    session.write(command).expect("commande");
+    wait_for("les 60 lignes", || {
+        rows(&grid(session.as_ref())).iter().any(|r| r == "ligne60")
+    });
+    session
+}
+
+#[test]
+fn une_saisie_ramene_en_bas_et_efface_la_selection() {
+    let mut session = interactive_with_history();
+    session.scroll(Scroll::Lines(5));
+    assert!(grid(session.as_ref()).scroll.offset >= 5);
+    session.select(SelectOp::Start {
+        at: at(0, 0),
+        kind: SelectKind::Line,
+    });
+    assert!(session.selection_text().is_some());
+    let x = KeyInput {
+        key: Key::Char('x'),
+        mods: Mods::NONE,
+        text: Some("x".into()),
+    };
+    session.send_key(&x).expect("touche");
+    assert_eq!(grid(session.as_ref()).scroll.offset, 0);
+    assert_eq!(session.selection_text(), None);
+    session.close();
+}
+
+#[test]
+fn redimensionner_efface_la_selection() {
+    let mut session = interactive_with_history();
+    session.select(SelectOp::Start {
+        at: at(0, 0),
+        kind: SelectKind::Line,
+    });
+    assert!(session.selection_text().is_some());
+    session
+        .resize(GridSize { cols: 90, rows: 24 })
+        .expect("taille");
+    assert_eq!(session.selection_text(), None);
+    session.close();
+}
+
+/// Un programme qui active la souris SGR et le collage encadré, puis
+/// renvoie ce qu'il lit (l'écho du terminal le montre aussi).
+fn mouse_and_paste_app() -> Profile {
+    let mut p = if cfg!(windows) {
+        Profile::new("cmd", "cmd.exe")
+    } else {
+        Profile::new("sh", "/bin/sh")
+    };
+    p.args = if cfg!(windows) {
+        vec![
+            "/q".into(),
+            "/k".into(),
+            "echo \u{1b}[?1000h\u{1b}[?1006h\u{1b}[?2004hpret".into(),
+        ]
+    } else {
+        vec![
+            "-c".into(),
+            "printf '\\033[?1000h\\033[?1006h\\033[?2004hpret\\n'; cat".into(),
+        ]
+    };
+    p
+}
+
+/// Sous Windows, ConPTY transmet le collage encadré (2004) demandé par un
+/// programme en mode texte, mais pas le suivi de la souris (1000, 1006) :
+/// celui-ci est vérifié sous Unix ici, et partout par le fil d'analyse
+/// (tests unitaires de `local_session`).
+#[test]
+fn les_modes_demandes_par_le_programme_sont_publies_et_le_collage_arrive() {
+    let mut session = open(&mouse_and_paste_app(), Arc::new(CountingNotify::default()));
+    wait_for("le programme est prêt", || {
+        screen(session.as_ref()).contains("pret")
+    });
+    wait_for("collage encadré", || session.modes().bracketed_paste);
+    if cfg!(unix) {
+        wait_for("souris SGR", || {
+            let m = session.modes();
+            m.mouse == MouseTracking::Click && m.sgr_mouse
+        });
+    }
+    session.paste("colle42\n").expect("collage");
+    wait_for("le texte collé revient", || {
+        screen(session.as_ref()).contains("colle42")
+    });
+    session.close();
 }
