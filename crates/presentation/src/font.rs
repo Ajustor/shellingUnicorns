@@ -852,4 +852,35 @@ mod tests {
             assert!(ink(&bold) > ink(&regular), "gras synthétique");
         }
     }
+
+    /// Deux polices de repli dans le même rastériseur (emoji, lettre,
+    /// emoji) : chacune garde ses caches swash, chaque glyphe sort comme
+    /// d'un rastériseur neuf. Sauté sans Segoe UI Emoji.
+    #[test]
+    fn deux_polices_de_repli_alternees_ne_se_melangent_pas() {
+        let Ok(emoji) = std::fs::read("C:/Windows/Fonts/seguiemj.ttf") else {
+            println!("Segoe UI Emoji absente : test sauté");
+            return;
+        };
+        let emoji: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(emoji);
+        let build = || {
+            let mut fonts = FakeFonts::default();
+            let e = fonts.add_face("Segoe UI Emoji", false, false, false, Arc::clone(&emoji));
+            let c = fonts.add_face("Repli", false, false, true, Arc::new(EMBEDDED));
+            fonts.cover('🦄', &e);
+            fonts.cover('A', &c);
+            let mut r = raster();
+            r.hide(&['A']);
+            r.set_fonts(Arc::new(fonts));
+            r
+        };
+        let mut shared = build();
+        let sequence = [('🦄', 2), ('A', 1), ('🦄', 1), ('A', 2)];
+        for (ch, span) in sequence {
+            let got = shared.rasterize(ch, GlyphStyle::REGULAR, span);
+            let fresh = build().rasterize(ch, GlyphStyle::REGULAR, span);
+            assert!(got.is_some(), "{ch:?}");
+            assert_eq!(got, fresh, "{ch:?} sur {span}");
+        }
+    }
 }

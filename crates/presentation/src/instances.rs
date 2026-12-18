@@ -243,16 +243,19 @@ fn build_instances(
                 1
             };
             let span = f32::from(cells);
+            // Soulignés et barrés : les cellules du caractère seulement (pas
+            // le blanc où une icône déborde, qui a les siens).
+            let width = if cell.flags.contains(CellFlags::WIDE) {
+                m.width * 2.0
+            } else {
+                m.width
+            };
             let (x0, y0) = (cell_x(col), cell_y(row));
             if cell.flags.contains(CellFlags::UNDERLINE) {
-                decorations.push(solid(
-                    [x0, y0 + m.underline],
-                    [m.width * span, m.stroke],
-                    fg,
-                ));
+                decorations.push(solid([x0, y0 + m.underline], [width, m.stroke], fg));
             }
             if cell.flags.contains(CellFlags::STRIKE) {
-                decorations.push(solid([x0, y0 + m.strike], [m.width * span, m.stroke], fg));
+                decorations.push(solid([x0, y0 + m.strike], [width, m.stroke], fg));
             }
             if cell.ch == ' ' || cell.ch == '\0' {
                 continue;
@@ -865,5 +868,23 @@ mod tests {
         g.cursor.shape = CursorShape::Block;
         let out = build(&g);
         assert_eq!(kinds(&out, KIND_COLOR)[0].color, [1.0; 4]);
+    }
+
+    /// Le souligné et le barré d'une icône qui déborde restent à sa
+    /// cellule : la cellule blanche voisine a les siens.
+    #[test]
+    fn le_souligne_d_une_icone_qui_deborde_reste_a_sa_cellule() {
+        let mut g = grid(4, 1, "\u{F07B} a");
+        for flag in [CellFlags::UNDERLINE, CellFlags::STRIKE] {
+            g.cell_mut(0, 0).expect("c").flags.insert(flag);
+        }
+        let (asked, out) = spans(&g);
+        assert_eq!(asked[0], ('\u{F07B}', 2), "l'icône déborde");
+        let lines: Vec<_> = kinds(&out, KIND_SOLID)
+            .into_iter()
+            .filter(|i| i.size[1] == M.stroke)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| l.size[0] == M.width), "{lines:?}");
     }
 }
