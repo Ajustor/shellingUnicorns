@@ -181,3 +181,25 @@ fn un_programme_absent_est_nomme_dans_l_erreur() {
         "{error}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn fermer_tue_aussi_un_programme_qui_ignore_sighup() {
+    let mut profile = Profile::new("sh", "/bin/sh");
+    profile.args = vec!["-c".into(), "trap '' HUP; echo pret; sleep 1000".into()];
+    let mut session = open(&profile, Arc::new(CountingNotify::default()));
+    wait_for("le piège est posé", || {
+        screen(session.as_ref()).contains("pret")
+    });
+    let start = Instant::now();
+    session.close();
+    wait_for("fin malgré SIGHUP ignoré", || {
+        session.exit_status().is_some()
+    });
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(session.exit_status().and_then(|s| s.code), None);
+}

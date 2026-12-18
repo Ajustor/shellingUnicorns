@@ -1242,6 +1242,7 @@ dependencies = [
  "application",
  "domain",
  "log",
+ "nix",
  "portable-pty",
  "rstest",
 ]

@@ -161,6 +161,10 @@ impl SessionFactory for LocalSessionFactory {
             .map_err(|e| spawn_error(e.to_string()))?;
         drop(pair.slave);
         let killer = child.clone_killer();
+        // Sous Unix, l'enfant mène son groupe de processus (setsid) :
+        // la fermeture vise le groupe entier.
+        #[cfg(unix)]
+        let pid = child.process_id();
 
         let title = Arc::new(Mutex::new(None));
         let config = Config {
@@ -227,6 +231,8 @@ impl SessionFactory for LocalSessionFactory {
             shared,
             master,
             killer,
+            #[cfg(unix)]
+            pid,
             exit,
             closing,
             title,
@@ -346,6 +352,8 @@ pub struct LocalSession {
     shared: Arc<ParserShared>,
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    #[cfg(unix)]
+    pid: Option<u32>,
     exit: Arc<Mutex<Option<ExitStatus>>>,
     /// Mis par `close` avant de tuer : la fin est alors rapportée « tuée ».
     closing: Arc<AtomicBool>,
@@ -403,8 +411,7 @@ impl TerminalSession for LocalSession {
             return;
         }
         self.closing.store(true, Ordering::SeqCst);
-        // Sous Windows, `kill` rend une erreur quand il réussit : on l'ignore.
-        let _ = self.killer.kill();
+        self.terminate();
     }
 }
 
@@ -417,6 +424,58 @@ impl LocalSession {
         self.shared.stop.store(true, Ordering::SeqCst);
         // Pleine : le drapeau suffit. Déconnectée : déjà arrêté.
         let _ = self.chunks.try_send(Chunk::Stop);
+    }
+}
+
+/// Délai laissé au groupe pour finir après SIGHUP, avant SIGKILL.
+#[cfg(unix)]
+const HANGUP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl LocalSession {
+    #[cfg(windows)]
+    fn terminate(&mut self) {
+        // `kill` rend une erreur quand il réussit : on l'ignore.
+        let _ = self.killer.kill();
+    }
+
+    /// SIGHUP au groupe, puis SIGKILL s'il vit encore après
+    /// [`HANGUP_GRACE`]. Sans attendre : un fil court s'en charge. Une fois
+    /// l'enfant récolté (`exit` rempli), on ne signale plus rien : son
+    /// numéro a pu être réattribué.
+    #[cfg(unix)]
+    fn terminate(&mut self) {
+        use nix::sys::signal::{killpg, Signal};
+        use nix::unistd::Pid;
+
+        let Some(group) = self
+            .pid
+            .and_then(|pid| i32::try_from(pid).ok())
+            .map(Pid::from_raw)
+        else {
+            let _ = self.killer.kill();
+            return;
+        };
+        // Un groupe déjà parti (ESRCH) n'est pas une erreur ici.
+        let _ = killpg(group, Signal::SIGHUP);
+        let exit = Arc::clone(&self.exit);
+        let spawned = thread::Builder::new()
+            .name("session-fermeture".into())
+            .spawn(move || {
+                let deadline = Instant::now() + HANGUP_GRACE;
+                while Instant::now() < deadline {
+                    if lock(&exit).is_some() {
+                        return;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(50));
+                }
+                if lock(&exit).is_none() {
+                    let _ = killpg(group, Signal::SIGKILL);
+                }
+            });
+        if let Err(error) = spawned {
+            log::error!("fil de fermeture non lancé : {error}");
+            let _ = killpg(group, Signal::SIGKILL);
+        }
     }
 }
 
