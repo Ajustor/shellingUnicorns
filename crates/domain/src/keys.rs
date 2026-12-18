@@ -96,14 +96,32 @@ const NAMES: [(&str, NamedKey); 14] = [
     ("Right", NamedKey::Right),
 ];
 
+/// `c` en minuscule quand sa minuscule est un seul caractère, sinon `c`.
+fn lowercase(c: char) -> char {
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(l), None) => l,
+        _ => c,
+    }
+}
+
+/// La majuscule de `c` pour l'affichage, quand c'est un seul caractère qui
+/// redonne `c` une fois rangé en minuscule (sinon `c` tel quel : « ß »).
+fn display_char(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(u), None) if lowercase(u) == c => u,
+        _ => c,
+    }
+}
+
 impl Key {
+    /// `text` est déjà sans blancs autour : un caractère seul n'est donc
+    /// jamais un blanc, et il ne contient « + » que s'il est « + ».
     fn parse(text: &str) -> Option<Self> {
         let mut chars = text.chars();
         if let (Some(c), None) = (chars.next(), chars.next()) {
-            if c.is_whitespace() {
-                return None;
-            }
-            return Some(Self::Char(c.to_lowercase().next().unwrap_or(c)));
+            return Some(Self::Char(lowercase(c)));
         }
         if text.eq_ignore_ascii_case("esc") {
             return Some(Self::Named(NamedKey::Escape));
@@ -116,9 +134,7 @@ impl Key {
         }
         let number = text.strip_prefix(['F', 'f'])?;
         match number.parse::<u8>() {
-            Ok(n) if (1..=24).contains(&n) && !number.starts_with('+') => {
-                Some(Self::Named(NamedKey::F(n)))
-            }
+            Ok(n) if (1..=24).contains(&n) => Some(Self::Named(NamedKey::F(n))),
             _ => None,
         }
     }
@@ -127,7 +143,8 @@ impl Key {
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Char(c) => write!(f, "{}", c.to_uppercase()),
+            Self::Char(' ') => f.write_str("Space"),
+            Self::Char(c) => write!(f, "{}", display_char(*c)),
             Self::Named(NamedKey::F(n)) => write!(f, "F{n}"),
             Self::Named(named) => {
                 let name = NAMES
@@ -151,6 +168,17 @@ impl KeyChord {
     pub const fn new(mods: Mods, key: Key) -> Self {
         Self { mods, key }
     }
+
+    /// La forme rangée, celle des liaisons : un caractère en minuscule,
+    /// l'espace en `Space`.
+    pub fn normalized(self) -> Self {
+        let key = match self.key {
+            Key::Char(' ') => Key::Named(NamedKey::Space),
+            Key::Char(c) => Key::Char(lowercase(c)),
+            named @ Key::Named(_) => named,
+        };
+        Self { key, ..self }
+    }
 }
 
 /// Un texte qui n'est pas une combinaison.
@@ -164,9 +192,17 @@ impl FromStr for KeyChord {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let bad = || BadChord(text.to_string());
         let trimmed = text.trim();
-        // « Ctrl++ » : la touche est « + ».
-        let (mods_part, key_part) = match trimmed.strip_suffix("++") {
-            Some(rest) => (rest, "+"),
+        // Un « + » final est la touche « + » (« + », « Ctrl++ », « Ctrl + + ») :
+        // ce qui le précède est vide ou finit par le séparateur.
+        let (mods_part, key_part) = match trimmed.strip_suffix('+') {
+            Some(rest) if rest.trim_end().is_empty() => ("", "+"),
+            Some(rest) => {
+                let mods = rest.trim_end().strip_suffix('+').ok_or_else(bad)?;
+                if mods.trim().is_empty() {
+                    return Err(bad());
+                }
+                (mods, "+")
+            }
             None => trimmed.rsplit_once('+').unwrap_or(("", trimmed)),
         };
         let mut mods = Mods::NONE;
@@ -318,11 +354,13 @@ impl KeyBindings {
         }
     }
 
-    /// L'action de `chord`, s'il en a une. Sans action exacte, un caractère
-    /// qui n'est pas une lettre est recherché aussi sans Maj (sur AZERTY,
-    /// `0` et `+` demandent Maj) ; une lettre jamais.
+    /// L'action de `chord` (rangé d'abord, voir [`KeyChord::normalized`]),
+    /// s'il en a une. Sans action exacte, un caractère qui n'est pas une
+    /// lettre est recherché aussi sans Maj (sur AZERTY, `0` et `+` demandent
+    /// Maj) ; une lettre jamais.
     pub fn lookup(&self, chord: &KeyChord) -> Option<Action> {
-        if let Some(action) = self.by_chord.get(chord) {
+        let chord = chord.normalized();
+        if let Some(action) = self.by_chord.get(&chord) {
             return Some(*action);
         }
         match chord.key {
@@ -352,56 +390,61 @@ impl KeyBindings {
         chords
     }
 
-    /// Les défauts de `platform` modifiés par `overrides` (paires action,
-    /// raccourci, dans l'ordre de la configuration), avec les problèmes
-    /// rencontrés. Voir les règles en tête de la Task 4 du plan du jalon 2.
+    /// Les défauts de `platform` modifiés par `overrides` : pour chaque
+    /// action, la liste de ses raccourcis (`keys.copy = "Ctrl+Insert"` ou
+    /// `["Ctrl+Insert", "Ctrl+Shift+C"]`), dans l'ordre du fichier, que
+    /// l'infrastructure doit garder. Rend aussi les problèmes rencontrés.
+    /// Voir les règles en tête de la Task 4 du plan du jalon 2.
     pub fn with_overrides(
         platform: Platform,
-        overrides: &[(String, String)],
+        overrides: &[(String, Vec<String>)],
     ) -> (Self, Vec<BindingIssue>) {
         let mut bindings = Self::defaults(platform);
         let mut issues = Vec::new();
         let mut overridden: Vec<Action> = Vec::new();
         let mut claimed: HashMap<KeyChord, Action> = HashMap::new();
-        for (name, text) in overrides {
+        for (name, texts) in overrides {
             let Some(action) = Action::from_name(name) else {
                 issues.push(BindingIssue::UnknownAction(name.trim().to_string()));
                 continue;
             };
-            let text = text.trim();
-            let chord = if text.is_empty() || text.eq_ignore_ascii_case("none") {
-                None
-            } else {
-                match text.parse::<KeyChord>() {
-                    Ok(chord) => Some(chord),
-                    Err(_) => {
-                        issues.push(BindingIssue::BadChord {
-                            action: action.name().to_string(),
-                            text: text.to_string(),
-                        });
-                        continue;
-                    }
+            // Une liste vide, « none » ou un blanc retirent les raccourcis ;
+            // une entrée illisible ou en conflit ne compte pas.
+            let mut replaces = texts.is_empty();
+            let mut chords = Vec::new();
+            for text in texts {
+                let text = text.trim();
+                if text.is_empty() || text.eq_ignore_ascii_case("none") {
+                    replaces = true;
+                    continue;
                 }
-            };
-            if !overridden.contains(&action) {
-                bindings.by_chord.retain(|_, a| *a != action);
-                overridden.push(action);
-            }
-            let Some(chord) = chord else {
-                continue;
-            };
-            if let Some(&first) = claimed.get(&chord) {
-                if first != action {
-                    issues.push(BindingIssue::Conflict {
+                let Ok(chord) = text.parse::<KeyChord>() else {
+                    issues.push(BindingIssue::BadChord {
+                        action: action.name().to_string(),
+                        text: text.to_string(),
+                    });
+                    continue;
+                };
+                match claimed.get(&chord) {
+                    Some(&first) if first != action => issues.push(BindingIssue::Conflict {
                         chord,
                         first,
                         second: action,
-                    });
+                    }),
+                    _ => {
+                        replaces = true;
+                        chords.push(chord);
+                    }
                 }
-                continue;
             }
-            claimed.insert(chord, action);
-            bindings.by_chord.insert(chord, action);
+            if replaces && !overridden.contains(&action) {
+                bindings.by_chord.retain(|_, a| *a != action);
+                overridden.push(action);
+            }
+            for chord in chords {
+                claimed.insert(chord, action);
+                bindings.by_chord.insert(chord, action);
+            }
         }
         (bindings, issues)
     }
@@ -416,10 +459,15 @@ mod tests {
         text.parse().expect("raccourci de test valide")
     }
 
-    fn overrides(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+    fn overrides(entries: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
         entries
             .iter()
-            .map(|(a, c)| (a.to_string(), c.to_string()))
+            .map(|(a, chords)| {
+                (
+                    a.to_string(),
+                    chords.iter().map(ToString::to_string).collect(),
+                )
+            })
             .collect()
     }
 
@@ -447,6 +495,10 @@ mod tests {
     #[case("F25")]
     #[case("F0")]
     #[case("Ctrl+AB")]
+    #[case("F+4")]
+    #[case("++")]
+    #[case("Ctrl+++")]
+    #[case("Ctrl + ")]
     fn un_mauvais_raccourci_est_refuse(#[case] text: &str) {
         assert_eq!(text.parse::<KeyChord>(), Err(BadChord(text.to_string())));
     }
@@ -461,6 +513,30 @@ mod tests {
     #[case("Shift+Up")]
     fn un_raccourci_s_ecrit_comme_il_se_lit(#[case] text: &str) {
         assert_eq!(chord(text).to_string(), text);
+    }
+
+    #[test]
+    fn action_all_contient_chaque_action_une_fois() {
+        // Ce `match` sans `_` ne compile plus quand une action est ajoutée :
+        // il faut alors l'ajouter ici et dans `Action::ALL`.
+        fn rang(action: Action) -> usize {
+            match action {
+                Action::Copy => 0,
+                Action::Paste => 1,
+                Action::ScrollPageUp => 2,
+                Action::ScrollPageDown => 3,
+                Action::ScrollToTop => 4,
+                Action::ScrollToBottom => 5,
+                Action::FontLarger => 6,
+                Action::FontSmaller => 7,
+                Action::FontReset => 8,
+                Action::OpenSettings => 9,
+            }
+        }
+        assert_eq!(Action::ALL.len(), 10);
+        for (index, action) in Action::ALL.into_iter().enumerate() {
+            assert_eq!(rang(action), index, "{action}");
+        }
     }
 
     #[test]
@@ -491,6 +567,8 @@ mod tests {
     #[case(Platform::Linux, "Ctrl+Shift+C", Some(Action::Copy))]
     #[case(Platform::Linux, "Ctrl+C", None)]
     #[case(Platform::Linux, "Ctrl+Shift+X", None)]
+    #[case(Platform::MacOs, "Cmd+Shift+C", None)]
+    #[case(Platform::MacOs, "Shift+Cmd+V", None)]
     fn les_raccourcis_par_defaut(
         #[case] platform: Platform,
         #[case] text: &str,
@@ -515,8 +593,10 @@ mod tests {
 
     #[test]
     fn un_remplacement_efface_les_raccourcis_par_defaut_de_l_action() {
-        let (bindings, issues) =
-            KeyBindings::with_overrides(Platform::Windows, &overrides(&[("copy", "Ctrl+Insert")]));
+        let (bindings, issues) = KeyBindings::with_overrides(
+            Platform::Windows,
+            &overrides(&[("copy", &["Ctrl+Insert"])]),
+        );
         assert!(issues.is_empty());
         assert_eq!(bindings.lookup(&chord("Ctrl+Shift+C")), None);
         assert_eq!(bindings.lookup(&chord("Ctrl+Insert")), Some(Action::Copy));
@@ -527,10 +607,19 @@ mod tests {
     }
 
     #[test]
+    fn une_lettre_remplacee_ne_se_reessaie_pas_sans_maj() {
+        let (bindings, issues) =
+            KeyBindings::with_overrides(Platform::Linux, &overrides(&[("copy", &["Ctrl+C"])]));
+        assert!(issues.is_empty());
+        assert_eq!(bindings.lookup(&chord("Ctrl+C")), Some(Action::Copy));
+        assert_eq!(bindings.lookup(&chord("Ctrl+Shift+C")), None);
+    }
+
+    #[test]
     fn plusieurs_entrees_d_une_action_s_ajoutent() {
         let (bindings, issues) = KeyBindings::with_overrides(
             Platform::Windows,
-            &overrides(&[("copy", "Ctrl+Insert"), ("copy", "Ctrl+Shift+C")]),
+            &overrides(&[("copy", &["Ctrl+Insert", "Ctrl+Shift+C"])]),
         );
         assert!(issues.is_empty());
         assert_eq!(
@@ -545,7 +634,7 @@ mod tests {
     #[case(" NONE ")]
     fn none_retire_tous_les_raccourcis_de_l_action(#[case] text: &str) {
         let (bindings, issues) =
-            KeyBindings::with_overrides(Platform::Linux, &overrides(&[("paste", text)]));
+            KeyBindings::with_overrides(Platform::Linux, &overrides(&[("paste", &[text])]));
         assert!(issues.is_empty());
         assert!(bindings.chords_for(Action::Paste).is_empty());
     }
@@ -553,7 +642,7 @@ mod tests {
     #[test]
     fn une_action_inconnue_est_signalee_et_ignoree() {
         let (bindings, issues) =
-            KeyBindings::with_overrides(Platform::Linux, &overrides(&[("copier", "Ctrl+C")]));
+            KeyBindings::with_overrides(Platform::Linux, &overrides(&[("copier", &["Ctrl+C"])]));
         assert_eq!(issues, vec![BindingIssue::UnknownAction("copier".into())]);
         assert_eq!(bindings, KeyBindings::defaults(Platform::Linux));
     }
@@ -561,7 +650,7 @@ mod tests {
     #[test]
     fn un_raccourci_illisible_garde_les_defauts_de_l_action() {
         let (bindings, issues) =
-            KeyBindings::with_overrides(Platform::Linux, &overrides(&[("copy", "Hyper+C")]));
+            KeyBindings::with_overrides(Platform::Linux, &overrides(&[("copy", &["Hyper+C"])]));
         assert_eq!(
             issues,
             vec![BindingIssue::BadChord {
@@ -576,7 +665,7 @@ mod tests {
     fn un_raccourci_par_defaut_d_une_autre_action_est_repris_sans_message() {
         let (bindings, issues) = KeyBindings::with_overrides(
             Platform::Windows,
-            &overrides(&[("paste", "Ctrl+Shift+C")]),
+            &overrides(&[("paste", &["Ctrl+Shift+C"])]),
         );
         assert!(issues.is_empty());
         assert_eq!(bindings.lookup(&chord("Ctrl+Shift+C")), Some(Action::Paste));
@@ -586,7 +675,7 @@ mod tests {
     fn deux_entrees_sur_le_meme_raccourci_la_premiere_gagne() {
         let (bindings, issues) = KeyBindings::with_overrides(
             Platform::Windows,
-            &overrides(&[("copy", "Ctrl+Insert"), ("paste", "Ctrl+Insert")]),
+            &overrides(&[("copy", &["Ctrl+Insert"]), ("paste", &["Ctrl+Insert"])]),
         );
         assert_eq!(
             issues,
@@ -597,6 +686,129 @@ mod tests {
             }]
         );
         assert_eq!(bindings.lookup(&chord("Ctrl+Insert")), Some(Action::Copy));
+        // L'entrée en conflit est ignorée comme une illisible : coller garde
+        // ses raccourcis par défaut.
+        assert_eq!(
+            bindings.chords_for(Action::Paste),
+            vec![chord("Ctrl+Shift+V"), chord("Shift+Insert")]
+        );
+    }
+
+    #[test]
+    fn une_entree_valide_apres_un_conflit_efface_les_defauts() {
+        let (bindings, issues) = KeyBindings::with_overrides(
+            Platform::Windows,
+            &overrides(&[
+                ("copy", &["Ctrl+Insert"]),
+                ("paste", &["Ctrl+Insert", "Alt+V"]),
+            ]),
+        );
+        assert_eq!(issues.len(), 1);
+        assert_eq!(bindings.chords_for(Action::Paste), vec![chord("Alt+V")]);
+    }
+
+    #[test]
+    fn une_liste_vide_retire_tous_les_raccourcis_de_l_action() {
+        let (bindings, issues) =
+            KeyBindings::with_overrides(Platform::Linux, &overrides(&[("paste", &[])]));
+        assert!(issues.is_empty());
+        assert!(bindings.chords_for(Action::Paste).is_empty());
+    }
+
+    #[test]
+    fn none_puis_un_raccourci_ne_garde_que_le_raccourci() {
+        let (bindings, issues) = KeyBindings::with_overrides(
+            Platform::Linux,
+            &overrides(&[("paste", &["none", "Alt+V"])]),
+        );
+        assert!(issues.is_empty());
+        assert_eq!(bindings.chords_for(Action::Paste), vec![chord("Alt+V")]);
+    }
+
+    #[test]
+    fn les_actions_suivent_l_ordre_de_la_liste() {
+        // Paste vient en premier : c'est lui qui garde Ctrl+Insert.
+        let (bindings, issues) = KeyBindings::with_overrides(
+            Platform::Linux,
+            &overrides(&[("paste", &["Ctrl+Insert"]), ("copy", &["Ctrl+Insert"])]),
+        );
+        assert_eq!(
+            issues,
+            vec![BindingIssue::Conflict {
+                chord: chord("Ctrl+Insert"),
+                first: Action::Paste,
+                second: Action::Copy
+            }]
+        );
+        assert_eq!(bindings.lookup(&chord("Ctrl+Insert")), Some(Action::Paste));
+        assert_eq!(bindings.lookup(&chord("Ctrl+Shift+C")), Some(Action::Copy));
+    }
+
+    #[rstest]
+    #[case(Mods::CTRL_SHIFT, Key::Char('C'), Some(Action::Copy))]
+    #[case(Mods::CTRL_SHIFT, Key::Char('V'), Some(Action::Paste))]
+    #[case(Mods::CTRL, Key::Char('C'), None)]
+    fn la_recherche_range_les_lettres_en_minuscules(
+        #[case] mods: Mods,
+        #[case] key: Key,
+        #[case] expected: Option<Action>,
+    ) {
+        let bindings = KeyBindings::defaults(Platform::Linux);
+        assert_eq!(bindings.lookup(&KeyChord::new(mods, key)), expected);
+    }
+
+    #[test]
+    fn la_recherche_lit_un_espace_comme_space() {
+        let (bindings, _) =
+            KeyBindings::with_overrides(Platform::Linux, &overrides(&[("copy", &["Ctrl+Space"])]));
+        let espace = KeyChord::new(Mods::CTRL, Key::Char(' '));
+        assert_eq!(bindings.lookup(&espace), Some(Action::Copy));
+    }
+
+    #[rstest]
+    #[case("+", Mods::NONE)]
+    #[case(" + ", Mods::NONE)]
+    #[case("Ctrl + +", Mods::CTRL)]
+    #[case("Ctrl+Shift++", Mods::CTRL_SHIFT)]
+    fn la_touche_plus_se_lit(#[case] text: &str, #[case] mods: Mods) {
+        assert_eq!(
+            text.parse::<KeyChord>(),
+            Ok(KeyChord::new(mods, Key::Char('+')))
+        );
+    }
+
+    #[rstest]
+    #[case(Key::Char(' '), "Space")]
+    #[case(Key::Char('ß'), "ß")]
+    #[case(Key::Char('é'), "É")]
+    #[case(Key::Char('ſ'), "ſ")]
+    fn l_ecriture_d_une_touche_caractere(#[case] key: Key, #[case] text: &str) {
+        assert_eq!(key.to_string(), text);
+    }
+
+    /// Toutes les touches nommées et tous les caractères ASCII imprimables,
+    /// seuls et avec Ctrl.
+    fn toutes_les_touches() -> Vec<Key> {
+        let mut keys: Vec<Key> = NAMES.iter().map(|(_, k)| Key::Named(*k)).collect();
+        keys.extend((1..=24).map(|n| Key::Named(NamedKey::F(n))));
+        keys.extend((' '..='~').map(Key::Char));
+        keys
+    }
+
+    #[test]
+    fn chaque_touche_s_ecrit_comme_elle_se_lit() {
+        for key in toutes_les_touches() {
+            for mods in [Mods::NONE, Mods::CTRL] {
+                let original = KeyChord::new(mods, key);
+                let text = original.to_string();
+                let parsed: KeyChord = text
+                    .parse()
+                    .unwrap_or_else(|e| panic!("{original:?} s'écrit « {text} » : {e}"));
+                // Lu, un caractère est rangé en minuscule et l'espace devient Space.
+                assert_eq!(parsed, original.normalized(), "« {text} »");
+                assert_eq!(parsed.to_string(), text);
+            }
+        }
     }
 
     #[test]

@@ -581,15 +581,15 @@ git commit -m "feat(domain): fin de session (close_on_exit) et choix du profil d
 
 ### Task 4 : Raccourcis clavier (domain/keys.rs)
 
-Une combinaison s'écrit `Ctrl+Shift+C`, `Cmd+,`, `Ctrl++`, `Shift+PageUp`, `Alt+F4`. Les lettres sont rangées en minuscules (la présentation, au jalon 4, normalisera ce que winit envoie). Raccourcis par défaut : Windows et Linux copient avec Ctrl+Shift+C et collent avec Ctrl+Shift+V (Ctrl+C reste au shell) ; macOS avec Cmd+C et Cmd+V. La configuration peut remplacer les raccourcis d'une action (`keys.copy = "Ctrl+Insert"`), les supprimer (`"none"`), et chaque problème est signalé sans empêcher le démarrage.
+Une combinaison s'écrit `Ctrl+Shift+C`, `Cmd+,`, `Ctrl++`, `Shift+PageUp`, `Alt+F4`. Les lettres sont rangées en minuscules (la présentation, au jalon 4, normalisera ce que winit envoie). Raccourcis par défaut : Windows et Linux copient avec Ctrl+Shift+C et collent avec Ctrl+Shift+V (Ctrl+C reste au shell) ; macOS avec Cmd+C et Cmd+V. La configuration peut remplacer les raccourcis d'une action (`keys.copy = "Ctrl+Insert"` ou `keys.copy = ["Ctrl+Insert", "Ctrl+Shift+C"]`, le TOML interdisant deux fois la même clé), les supprimer (`"none"` ou `[]`), et chaque problème est signalé sans empêcher le démarrage. `with_overrides` reçoit donc `&[(String, Vec<String>)]` (action → liste de raccourcis), dans l'ordre du fichier, que l'infrastructure doit garder.
 
-Règles des remplacements, dans l'ordre des entrées :
+Règles des remplacements, dans l'ordre des actions puis des raccourcis de chaque liste :
 1. Une action inconnue est signalée et ignorée.
-2. Un raccourci illisible est signalé ; l'action garde ses raccourcis par défaut.
-3. La première entrée valide d'une action efface ses raccourcis par défaut ; chaque entrée suivante lui ajoute un raccourci.
-4. Un raccourci déjà pris par le défaut d'une autre action lui est repris sans message ; déjà pris par une entrée précédente pour une autre action, il est signalé et la première entrée gagne.
+2. Un raccourci illisible est signalé ; l'action garde ses raccourcis par défaut (sauf si une autre entrée valide de l'action les efface).
+3. Une liste vide, `"none"`, un blanc ou la première entrée valide d'une action efface ses raccourcis par défaut ; chaque entrée valide suivante lui ajoute un raccourci.
+4. Un raccourci déjà pris par le défaut d'une autre action lui est repris sans message. Déjà pris par une entrée précédente pour une autre action, il est signalé (`Conflict`), la première entrée gagne, et l'entrée en conflit est traitée comme une illisible : elle n'efface pas les défauts de la seconde action.
 
-Règle de recherche (`lookup`) : sur un clavier AZERTY, `0`, `+` ou `=` demandent Maj, et la présentation recevra Ctrl+Maj+0. Si la combinaison exacte n'a pas d'action, que Maj est enfoncée et que la touche est un caractère qui n'est pas une lettre, on réessaie sans Maj. Les lettres ne sont jamais concernées : Ctrl+C reste au shell.
+Règle de recherche (`lookup`) : la combinaison est d'abord rangée (caractère en minuscule, espace en `Space`), puis sur un clavier AZERTY, `0`, `+` ou `=` demandent Maj, et la présentation recevra Ctrl+Maj+0. Si la combinaison exacte n'a pas d'action, que Maj est enfoncée et que la touche est un caractère qui n'est pas une lettre, on réessaie sans Maj. Les lettres ne sont jamais concernées : Ctrl+C reste au shell.
 
 **Files:**
 - Create: `crates/domain/src/keys.rs`

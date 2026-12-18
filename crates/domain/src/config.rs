@@ -16,8 +16,9 @@ pub const MAX_SCROLLBACK: u32 = 100_000;
 pub const DEFAULT_SCROLLBACK: u32 = 10_000;
 
 /// Les valeurs telles que lues dans config.toml, toutes facultatives,
-/// au type du TOML. Les raccourcis sont des paires (action, raccourci) dans
-/// l'ordre du fichier.
+/// au type du TOML. Les raccourcis sont, pour chaque action, la liste de ses
+/// raccourcis (une chaîne seule dans le TOML devient une liste d'un
+/// élément), dans l'ordre du fichier.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RawConfig {
     pub font_family: Option<String>,
@@ -29,7 +30,7 @@ pub struct RawConfig {
     pub copy_on_select: Option<bool>,
     pub right_click_paste: Option<bool>,
     pub updates: Option<String>,
-    pub keys: Vec<(String, String)>,
+    pub keys: Vec<(String, Vec<String>)>,
 }
 
 /// La configuration de l'app, chaque valeur valide.
@@ -227,7 +228,7 @@ mod tests {
             copy_on_select: Some(true),
             right_click_paste: Some(true),
             updates: Some("off".into()),
-            keys: vec![("copy".into(), "Ctrl+Insert".into())],
+            keys: vec![("copy".into(), vec!["Ctrl+Insert".into()])],
         });
         assert!(issues.is_empty(), "{issues:?}");
         assert_eq!(config.font_family.as_deref(), Some("Cascadia Code"));
@@ -300,7 +301,7 @@ mod tests {
             theme: Some("solarized".into()),
             close_on_exit: Some("parfois".into()),
             updates: Some("jamais".into()),
-            keys: vec![("copier".into(), "Ctrl+C".into())],
+            keys: vec![("copier".into(), vec!["Ctrl+C".into()])],
             ..RawConfig::default()
         });
         assert_eq!(config, Config::defaults(Platform::Linux));
