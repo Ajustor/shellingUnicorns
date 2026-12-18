@@ -1,0 +1,14 @@
+[package]
+name = "application"
+description = "Cas d'usage et ports de shellingUnicorns. Ne dépend que du domaine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+domain.workspace = true
+
+[lints]
+workspace = true

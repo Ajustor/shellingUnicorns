@@ -1,0 +1,2 @@
+# Le brief n'interdit unwrap() que hors des tests.
+allow-unwrap-in-tests = true

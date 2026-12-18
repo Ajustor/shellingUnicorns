@@ -1,0 +1,15 @@
+[package]
+name = "infrastructure"
+description = "Adaptateurs de shellingUnicorns : PTY, émulation VT, configuration, mises à jour."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+domain.workspace = true
+application.workspace = true
+
+[lints]
+workspace = true

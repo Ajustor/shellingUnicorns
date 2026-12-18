@@ -1,0 +1,192 @@
+//! Le GPU d'une fenêtre : instance, adaptateur, device et surface wgpu.
+
+use std::sync::Arc;
+
+use winit::window::Window;
+
+/// Ce qui empêche d'obtenir un GPU pour la fenêtre.
+#[derive(Debug, thiserror::Error)]
+pub enum GpuError {
+    #[error("impossible de créer la surface de la fenêtre : {0}")]
+    Surface(#[from] wgpu::CreateSurfaceError),
+    #[error("aucun adaptateur GPU compatible : {0}")]
+    Adapter(#[from] wgpu::RequestAdapterError),
+    #[error("impossible d'ouvrir le device GPU : {0}")]
+    Device(#[from] wgpu::RequestDeviceError),
+    #[error("la surface n'est pas prise en charge par l'adaptateur")]
+    Unsupported,
+}
+
+/// Ce que donne la surface quand on lui demande une image.
+pub enum Acquired {
+    /// L'image où dessiner, à présenter ensuite.
+    Frame(wgpu::SurfaceTexture),
+    /// Pas d'image cette fois. `retry` : une nouvelle image devrait réussir
+    /// (surface reconfigurée ou recréée, délai dépassé) ; sinon, on attend un
+    /// événement (fenêtre masquée, surface irrécupérable).
+    Skip { retry: bool },
+}
+
+/// Le device et la surface configurée d'une fenêtre.
+pub struct Gpu {
+    instance: wgpu::Instance,
+    window: Arc<Window>,
+    /// `None` seulement entre la perte de la surface et sa recréation.
+    surface: Option<wgpu::Surface<'static>>,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub config: wgpu::SurfaceConfiguration,
+    /// La dernière image était `Suboptimal` : reconfigurer avant la suivante
+    /// (impossible tant que l'image est tenue).
+    needs_reconfigure: bool,
+}
+
+impl Gpu {
+    /// Ouvre le GPU pour `window` et configure sa surface à la taille de la
+    /// fenêtre. Mode de présentation : `Mailbox` si disponible (latence
+    /// faible sans déchirure), sinon `Fifo` (toujours disponible).
+    pub fn new(window: Arc<Window>) -> Result<Self, GpuError> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
+                Box::new(Arc::clone(&window)),
+            ));
+        let size = window.inner_size();
+        let surface = instance.create_surface(Arc::clone(&window))?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))?;
+        log::info!("adaptateur GPU : {:?}", adapter.get_info());
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+        // Par défaut, wgpu panique sur ces erreurs : on les journalise.
+        device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
+            log::error!("erreur wgpu : {error}");
+        }));
+        // Jalon 4 : recréer le device au lieu de rester figé.
+        device.set_device_lost_callback(|reason, message| {
+            log::error!("device GPU perdu ({reason:?}) : {message}");
+        });
+
+        let mut config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .ok_or(GpuError::Unsupported)?;
+        let caps = surface.get_capabilities(&adapter);
+        config.present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        // egui attend un format linéaire (non sRGB) : il fait lui-même la
+        // conversion des couleurs. Sinon, couleurs délavées.
+        config.format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+                )
+            })
+            .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
+            .unwrap_or(config.format);
+        log::info!(
+            "surface : format {:?}, présentation {:?}",
+            config.format,
+            config.present_mode
+        );
+        config.desired_maximum_frame_latency = 1;
+        surface.configure(&device, &config);
+
+        Ok(Self {
+            instance,
+            window,
+            surface: Some(surface),
+            device,
+            queue,
+            config,
+            needs_reconfigure: false,
+        })
+    }
+
+    /// Reconfigure la surface après un redimensionnement. Une taille nulle
+    /// (fenêtre réduite sous Windows) est ignorée.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.config);
+        }
+        self.needs_reconfigure = false;
+    }
+
+    /// L'image suivante de la surface, ou pourquoi il n'y en a pas.
+    pub fn acquire(&mut self) -> Acquired {
+        let Some(surface) = &self.surface else {
+            // Une recréation précédente a échoué : on retente.
+            return self.recreate_surface();
+        };
+        if self.needs_reconfigure {
+            surface.configure(&self.device, &self.config);
+            self.needs_reconfigure = false;
+        }
+        match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => Acquired::Frame(frame),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                // Utilisable tout de suite ; on reconfigure avant l'image
+                // suivante, une fois celle-ci rendue.
+                self.needs_reconfigure = true;
+                Acquired::Frame(frame)
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                // À la taille réelle de la fenêtre. Réduite ou sans taille
+                // (fenêtre non affichée), on attend : le Resized du retour
+                // redemandera une image.
+                let size = self.window.inner_size();
+                if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
+                    return Acquired::Skip { retry: false };
+                }
+                self.config.width = size.width;
+                self.config.height = size.height;
+                surface.configure(&self.device, &self.config);
+                Acquired::Skip { retry: true }
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                // Une surface perdue ne se reconfigure pas : on la recrée.
+                log::warn!("surface perdue, recréation");
+                self.recreate_surface()
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => Acquired::Skip { retry: true },
+            wgpu::CurrentSurfaceTexture::Occluded => Acquired::Skip { retry: false },
+            wgpu::CurrentSurfaceTexture::Validation => {
+                log::error!("image de surface refusée par la validation wgpu");
+                Acquired::Skip { retry: false }
+            }
+        }
+    }
+
+    /// Remplace la surface par une neuve, configurée comme l'ancienne.
+    /// L'ancienne est lâchée d'abord : certains backends n'acceptent qu'une
+    /// surface par fenêtre.
+    fn recreate_surface(&mut self) -> Acquired {
+        self.surface = None;
+        self.needs_reconfigure = false;
+        match self.instance.create_surface(Arc::clone(&self.window)) {
+            Ok(surface) => {
+                surface.configure(&self.device, &self.config);
+                self.surface = Some(surface);
+                Acquired::Skip { retry: true }
+            }
+            Err(error) => {
+                log::error!("impossible de recréer la surface : {error}");
+                Acquired::Skip { retry: false }
+            }
+        }
+    }
+}
