@@ -1,22 +1,30 @@
 //! Un panneau de terminal : la session, son ouverture à la première taille,
 //! son redimensionnement, la fin de son processus et sa relance.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::Instant;
 
 use application::grid::GridBuffer;
 use application::ports::{Notify, SessionFactory, ShellDetector, TerminalSession};
-use application::use_cases::open_session::OpenSession;
+use application::use_cases::open_session::{OpenError, OpenSession, OpenedSession};
 use domain::grid::GridSize;
 use domain::keys::{Key, NamedKey};
 use domain::session::{should_close, CloseOnExit, ExitStatus};
 use domain::vt::KeyInput;
+
+/// Saisies gardées au plus pendant l'ouverture (au-delà, jetées).
+pub const MAX_QUEUED: usize = 1024;
 
 /// Où en est le panneau.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneState {
     /// Pas encore de taille : rien n'est lancé.
     Waiting,
+    /// Le shell se lance sur un autre fil ; les saisies attendent.
+    Opening,
     Running,
     /// Le processus s'est terminé et le panneau reste ouvert (la dernière
     /// image reste affichée ; Entrée relance).
@@ -32,10 +40,27 @@ pub enum PaneEvent {
     Close,
 }
 
-/// Un panneau : la session et ce qu'il faut pour la (re)lancer.
+/// Une saisie faite pendant l'ouverture.
+enum Queued {
+    Key(KeyInput),
+    Text(String),
+}
+
+/// Une ouverture en cours : la taille demandée et le résultat à venir.
+struct Opening {
+    size: GridSize,
+    result: Receiver<Result<OpenedSession, OpenError>>,
+}
+
+type SharedFactory = Arc<Mutex<Box<dyn SessionFactory>>>;
+
+/// Un panneau : la session et ce qu'il faut pour la (re)lancer. Le shell
+/// est lancé sur un autre fil (la détection et `SessionFactory::open`
+/// prennent des centaines de millisecondes sous Windows) : le fil de
+/// l'interface ne l'attend jamais.
 pub struct Pane {
-    sessions: Box<dyn SessionFactory>,
-    shells: Box<dyn ShellDetector>,
+    sessions: SharedFactory,
+    shells: Arc<dyn ShellDetector>,
     preferred: Option<String>,
     close_on_exit: CloseOnExit,
     notify: Arc<dyn Notify>,
@@ -44,8 +69,9 @@ pub struct Pane {
     session: Option<Box<dyn TerminalSession>>,
     state: PaneState,
     size: Option<GridSize>,
-    /// La détection des shells a déjà été mesurée (journal).
-    detected: bool,
+    opening: Option<Opening>,
+    /// Les saisies faites pendant l'ouverture, envoyées une fois ouvert.
+    queued: VecDeque<Queued>,
     /// Le nom du profil de la dernière session ouverte.
     profile: Option<String>,
     /// Shell préféré introuvable (affiché par la présentation).
@@ -61,15 +87,16 @@ impl Pane {
         notify: Arc<dyn Notify>,
     ) -> Self {
         Self {
-            sessions,
-            shells,
+            sessions: Arc::new(Mutex::new(sessions)),
+            shells: Arc::from(shells),
             preferred,
             close_on_exit,
             notify,
             session: None,
             state: PaneState::Waiting,
             size: None,
-            detected: false,
+            opening: None,
+            queued: VecDeque::new(),
             profile: None,
             missing_preferred: None,
         }
@@ -84,9 +111,15 @@ impl Pane {
         self.profile.as_deref()
     }
 
+    #[cfg(test)]
+    fn queued_len(&self) -> usize {
+        self.queued.len()
+    }
+
     /// La zone a cette taille : ouvre la session la première fois,
-    /// redimensionne ensuite (rien si la taille ne change pas). Une taille
-    /// dégénérée (fenêtre réduite) est ignorée par l'appelant.
+    /// redimensionne ensuite (rien si la taille ne change pas ; pendant
+    /// l'ouverture, appliquée une fois ouvert). Une taille dégénérée
+    /// (fenêtre réduite) est ignorée par l'appelant.
     pub fn set_size(&mut self, size: GridSize) {
         if self.size == Some(size) {
             return;
@@ -101,44 +134,101 @@ impl Pane {
         }
     }
 
-    /// Ouvre une session à la dernière taille connue.
+    /// Lance l'ouverture d'une session à la dernière taille connue, sur un
+    /// autre fil ; le résultat est relu par [`Pane::poll_open`] après le
+    /// réveil (`notify`) que le fil envoie en finissant.
     fn open(&mut self) {
         let Some(size) = self.size else {
             return;
         };
-        if !self.detected {
-            // La détection est gardée en cache par l'adaptateur : seule la
-            // première coûte (objectif : fenêtre et shell en 300 ms).
-            self.detected = true;
-            let start = Instant::now();
-            let count = self.shells.profiles().len();
-            log::debug!(
-                "détection des shells : {count} profil(s) en {:?}",
-                start.elapsed()
-            );
-        }
-        let start = Instant::now();
-        let opened = OpenSession {
-            factory: self.sessions.as_mut(),
-            detector: self.shells.as_ref(),
-        }
-        .execute(self.preferred.as_deref(), size, Arc::clone(&self.notify));
-        match opened {
-            Ok(opened) => {
+        let (sender, result) = mpsc::channel();
+        let sessions = Arc::clone(&self.sessions);
+        let shells = Arc::clone(&self.shells);
+        let preferred = self.preferred.clone();
+        let notify = Arc::clone(&self.notify);
+        let spawned = thread::Builder::new()
+            .name("ouverture du shell".into())
+            .spawn(move || {
+                let start = Instant::now();
+                // Gardée en cache par l'adaptateur : seule la première coûte.
+                let count = shells.profiles().len();
                 log::debug!(
-                    "session « {} » ouverte en {:?}",
-                    opened.profile.name,
+                    "détection des shells : {count} profil(s) en {:?}",
                     start.elapsed()
                 );
-                self.session = Some(opened.session);
-                self.profile = Some(opened.profile.name);
-                self.missing_preferred = opened.missing_preferred;
-                self.state = PaneState::Running;
+                let opened = {
+                    let mut factory = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                    OpenSession {
+                        factory: factory.as_mut(),
+                        detector: shells.as_ref(),
+                    }
+                    .execute(preferred.as_deref(), size, Arc::clone(&notify))
+                };
+                if let Ok(opened) = &opened {
+                    log::debug!(
+                        "session « {} » ouverte en {:?}",
+                        opened.profile.name,
+                        start.elapsed()
+                    );
+                }
+                // Le panneau a pu disparaître : la session est alors lâchée
+                // (et son processus arrêté) ici.
+                if sender.send(opened).is_ok() {
+                    // Après l'envoi : réveillée, la fenêtre trouve le résultat.
+                    notify.notify();
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.state = PaneState::Opening;
+                self.opening = Some(Opening { size, result });
             }
             Err(error) => {
+                log::warn!("fil d'ouverture du shell : {error}");
+                self.state = PaneState::Failed(format!("fil d'ouverture : {error}"));
+            }
+        }
+    }
+
+    /// Reçoit la session ouverte par le fil, si elle est prête : la taille
+    /// demandée entre-temps est appliquée et les saisies en attente sont
+    /// envoyées.
+    pub fn poll_open(&mut self) {
+        let Some(opening) = &self.opening else {
+            return;
+        };
+        let opened = match opening.result.try_recv() {
+            Ok(opened) => opened,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(OpenError::NoShell),
+        };
+        let opened_size = opening.size;
+        self.opening = None;
+        match opened {
+            Ok(opened) => self.opened(opened, opened_size),
+            Err(error) => {
                 log::warn!("ouverture de la session : {error}");
-                self.session = None;
+                self.queued.clear();
                 self.state = PaneState::Failed(error.to_string());
+            }
+        }
+    }
+
+    fn opened(&mut self, opened: OpenedSession, opened_size: GridSize) {
+        let mut session = opened.session;
+        if let Some(size) = self.size.filter(|&size| size != opened_size) {
+            if let Err(error) = session.resize(size) {
+                log::debug!("redimensionnement de la session : {error}");
+            }
+        }
+        self.session = Some(session);
+        self.profile = Some(opened.profile.name);
+        self.missing_preferred = opened.missing_preferred;
+        self.state = PaneState::Running;
+        while let Some(queued) = self.queued.pop_front() {
+            match queued {
+                Queued::Key(input) => self.key(&input),
+                Queued::Text(text) => self.text(&text),
             }
         }
     }
@@ -146,8 +236,9 @@ impl Pane {
     /// Si le processus vient de se terminer, applique `close_on_exit` :
     /// `Close` (une seule fois), ou passe en `Exited`. Ne copie pas la
     /// grille : utilisable quand aucune image ne sera dessinée (fenêtre
-    /// réduite).
+    /// réduite). Reçoit d'abord une ouverture finie.
     pub fn poll_exit(&mut self) -> PaneEvent {
+        self.poll_open();
         if self.state != PaneState::Running {
             return PaneEvent::None;
         }
@@ -166,15 +257,25 @@ impl Pane {
     /// Copie la grille de la session dans `grid` ; si le processus vient de
     /// se terminer, applique `close_on_exit` (voir [`Pane::poll_exit`]).
     pub fn refresh(&mut self, grid: &mut GridBuffer) -> PaneEvent {
+        self.poll_open();
         if let Some(session) = self.session.as_ref() {
             session.snapshot_into(grid);
         }
         self.poll_exit()
     }
 
-    /// Envoie une touche à la session en cours. En `Exited` ou `Failed`,
-    /// Entrée relance la session (même taille) ; les autres touches sont
-    /// ignorées.
+    /// Garde une saisie faite pendant l'ouverture (dans la limite).
+    fn enqueue(&mut self, queued: Queued) {
+        if self.queued.len() < MAX_QUEUED {
+            self.queued.push_back(queued);
+        } else {
+            log::debug!("saisie jetée : le shell n'est pas encore ouvert");
+        }
+    }
+
+    /// Envoie une touche à la session en cours (gardée pendant
+    /// l'ouverture). En `Exited` ou `Failed`, Entrée relance la session
+    /// (même taille) ; les autres touches sont ignorées.
     pub fn key(&mut self, input: &KeyInput) {
         match self.state {
             PaneState::Running => {
@@ -184,6 +285,7 @@ impl Pane {
                     }
                 }
             }
+            PaneState::Opening => self.enqueue(Queued::Key(input.clone())),
             PaneState::Exited(_) | PaneState::Failed(_) => {
                 if input.key == Key::Named(NamedKey::Enter) {
                     self.restart();
@@ -193,15 +295,19 @@ impl Pane {
         }
     }
 
-    /// Texte validé par l'IME (écrit tel quel), seulement en cours.
+    /// Texte validé par l'IME (écrit tel quel ; gardé pendant
+    /// l'ouverture).
     pub fn text(&mut self, text: &str) {
-        if self.state != PaneState::Running {
-            return;
-        }
-        if let Some(session) = self.session.as_mut() {
-            if let Err(error) = session.write(text.as_bytes()) {
-                log::debug!("texte non envoyé : {error}");
+        match self.state {
+            PaneState::Running => {
+                if let Some(session) = self.session.as_mut() {
+                    if let Err(error) = session.write(text.as_bytes()) {
+                        log::debug!("texte non envoyé : {error}");
+                    }
+                }
             }
+            PaneState::Opening => self.enqueue(Queued::Text(text.to_string())),
+            _ => {}
         }
     }
 
@@ -210,7 +316,7 @@ impl Pane {
         self.session.as_ref().and_then(|session| session.title())
     }
 
-    /// Ferme l'ancienne session et en ouvre une nouvelle.
+    /// Ferme l'ancienne session et en lance une nouvelle.
     fn restart(&mut self) {
         if let Some(mut old) = self.session.take() {
             old.close();
@@ -222,7 +328,8 @@ impl Pane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
 
     use application::errors::SessionError;
     use application::fakes::{CountingNotify, FakeSessionFactory, FakeShellDetector};
@@ -231,9 +338,34 @@ mod tests {
 
     const SIZE: GridSize = GridSize { cols: 80, rows: 24 };
 
+    /// Une barrière : fermée, l'ouverture d'une session attend qu'on
+    /// l'ouvre (pour voir le panneau pendant l'ouverture).
+    #[derive(Default)]
+    struct Gate {
+        closed: Mutex<bool>,
+        changed: Condvar,
+    }
+
+    impl Gate {
+        fn set_closed(&self, closed: bool) {
+            *self.closed.lock().expect("barrière") = closed;
+            self.changed.notify_all();
+        }
+
+        fn wait(&self) {
+            let mut closed = self.closed.lock().expect("barrière");
+            while *closed {
+                closed = self.changed.wait(closed).expect("barrière");
+            }
+        }
+    }
+
     /// La fabrique partagée avec le test (une fois dans la `Box` du
-    /// panneau, elle ne se relirait plus).
-    struct Shared(Arc<Mutex<FakeSessionFactory>>);
+    /// panneau, elle ne se relirait plus), derrière une barrière.
+    struct Shared {
+        factory: Arc<Mutex<FakeSessionFactory>>,
+        gate: Arc<Gate>,
+    }
 
     impl SessionFactory for Shared {
         fn open(
@@ -242,17 +374,34 @@ mod tests {
             size: GridSize,
             notify: Arc<dyn Notify>,
         ) -> Result<Box<dyn TerminalSession>, SessionError> {
-            self.0.lock().expect("fabrique").open(profile, size, notify)
+            self.gate.wait();
+            self.factory
+                .lock()
+                .expect("fabrique")
+                .open(profile, size, notify)
         }
     }
 
     struct Setup {
         pane: Pane,
         factory: Arc<Mutex<FakeSessionFactory>>,
+        gate: Arc<Gate>,
         notify: Arc<CountingNotify>,
     }
 
     impl Setup {
+        /// Attend la fin de l'ouverture en cours (le fil d'ouverture).
+        fn settle(&mut self) {
+            for _ in 0..5000 {
+                self.pane.poll_open();
+                if self.pane.state() != &PaneState::Opening {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("l'ouverture ne finit pas");
+        }
+
         fn opened(&self) -> Vec<(String, GridSize)> {
             self.factory.lock().expect("fabrique").opened().to_vec()
         }
@@ -272,13 +421,17 @@ mod tests {
         factory: FakeSessionFactory,
     ) -> Setup {
         let factory = Arc::new(Mutex::new(factory));
+        let gate = Arc::new(Gate::default());
         let notify = Arc::new(CountingNotify::default());
         let shells = FakeShellDetector(vec![
             Profile::new("pwsh", "pwsh.exe"),
             Profile::new("cmd", "cmd.exe"),
         ]);
         let pane = Pane::new(
-            Box::new(Shared(Arc::clone(&factory))),
+            Box::new(Shared {
+                factory: Arc::clone(&factory),
+                gate: Arc::clone(&gate),
+            }),
             Box::new(shells),
             preferred.map(str::to_string),
             close_on_exit,
@@ -287,6 +440,7 @@ mod tests {
         Setup {
             pane,
             factory,
+            gate,
             notify,
         }
     }
@@ -331,6 +485,7 @@ mod tests {
     fn la_premiere_taille_ouvre_le_premier_profil() {
         let mut s = setup(CloseOnExit::OnSuccess);
         s.pane.set_size(SIZE);
+        s.settle();
         assert_eq!(s.opened(), vec![("pwsh".to_string(), SIZE)]);
         assert_eq!(s.pane.state(), &PaneState::Running);
         assert_eq!(s.pane.missing_preferred, None);
@@ -341,7 +496,9 @@ mod tests {
     fn la_meme_taille_ne_fait_rien_une_autre_redimensionne() {
         let mut s = setup(CloseOnExit::OnSuccess);
         s.pane.set_size(SIZE);
+        s.settle();
         s.pane.set_size(SIZE);
+        s.settle();
         assert_eq!(s.opened().len(), 1);
         assert_eq!(s.handle().size(), SIZE);
         let bigger = GridSize {
@@ -349,6 +506,7 @@ mod tests {
             rows: 30,
         };
         s.pane.set_size(bigger);
+        s.settle();
         assert_eq!(s.opened().len(), 1);
         assert_eq!(s.handle().size(), bigger);
     }
@@ -357,6 +515,7 @@ mod tests {
     fn une_touche_arrive_dans_la_grille() {
         let mut s = setup(CloseOnExit::OnSuccess);
         s.pane.set_size(SIZE);
+        s.settle();
         s.pane.key(&char_key('x'));
         s.pane.text("yz");
         let mut grid = GridBuffer::new(GridSize::MIN);
@@ -378,6 +537,7 @@ mod tests {
             FakeSessionFactory::default(),
         );
         s.pane.set_size(SIZE);
+        s.settle();
         assert_eq!(s.opened(), vec![("pwsh".to_string(), SIZE)]);
         assert_eq!(s.pane.missing_preferred.as_deref(), Some("zsh"));
     }
@@ -386,6 +546,7 @@ mod tests {
     fn fin_avec_succes_ferme_le_panneau() {
         let mut s = setup(CloseOnExit::OnSuccess);
         s.pane.set_size(SIZE);
+        s.settle();
         s.handle().exit(0);
         let mut grid = GridBuffer::new(GridSize::MIN);
         assert_eq!(s.pane.refresh(&mut grid), PaneEvent::Close);
@@ -395,6 +556,7 @@ mod tests {
     fn fin_en_erreur_garde_le_panneau_et_entree_relance() {
         let mut s = setup(CloseOnExit::OnSuccess);
         s.pane.set_size(SIZE);
+        s.settle();
         s.pane.key(&char_key('x'));
         let mut grid = GridBuffer::new(GridSize::MIN);
         s.pane.refresh(&mut grid);
@@ -414,6 +576,7 @@ mod tests {
 
         // Entrée relance, à la même taille.
         s.pane.key(&enter());
+        s.settle();
         assert_eq!(
             s.opened(),
             vec![("pwsh".to_string(), SIZE), ("pwsh".to_string(), SIZE)]
@@ -427,6 +590,7 @@ mod tests {
     fn jamais_garde_le_panneau_meme_apres_un_succes() {
         let mut s = setup(CloseOnExit::Never);
         s.pane.set_size(SIZE);
+        s.settle();
         s.handle().exit(0);
         let mut grid = GridBuffer::new(GridSize::MIN);
         assert_eq!(s.pane.refresh(&mut grid), PaneEvent::None);
@@ -437,6 +601,7 @@ mod tests {
     fn toujours_ferme_meme_apres_une_erreur() {
         let mut s = setup(CloseOnExit::Always);
         s.pane.set_size(SIZE);
+        s.settle();
         s.handle().exit(1);
         let mut grid = GridBuffer::new(GridSize::MIN);
         assert_eq!(s.pane.refresh(&mut grid), PaneEvent::Close);
@@ -446,6 +611,7 @@ mod tests {
     fn la_fin_se_voit_sans_copier_la_grille_et_une_seule_fois() {
         let mut s = setup(CloseOnExit::OnSuccess);
         s.pane.set_size(SIZE);
+        s.settle();
         assert_eq!(s.pane.poll_exit(), PaneEvent::None);
         s.handle().exit(0);
         assert_eq!(s.pane.poll_exit(), PaneEvent::Close);
@@ -458,6 +624,7 @@ mod tests {
     fn la_fin_en_erreur_par_poll_exit() {
         let mut s = setup(CloseOnExit::OnSuccess);
         s.pane.set_size(SIZE);
+        s.settle();
         s.handle().exit(3);
         assert_eq!(s.pane.poll_exit(), PaneEvent::None);
         assert_eq!(s.pane.state(), &exited(3));
@@ -474,6 +641,7 @@ mod tests {
         factory.refuse = Some(refused);
         let mut s = setup_with(None, CloseOnExit::OnSuccess, factory);
         s.pane.set_size(SIZE);
+        s.settle();
         assert_eq!(
             s.pane.state(),
             &PaneState::Failed(
@@ -490,6 +658,8 @@ mod tests {
         assert!(s.opened().is_empty());
 
         s.pane.key(&enter());
+
+        s.settle();
         assert_eq!(s.pane.state(), &PaneState::Running);
         assert_eq!(s.opened(), vec![("pwsh".to_string(), SIZE)]);
     }
@@ -498,8 +668,125 @@ mod tests {
     fn le_titre_vient_de_la_session() {
         let mut s = setup(CloseOnExit::OnSuccess);
         s.pane.set_size(SIZE);
+        s.settle();
         assert_eq!(s.pane.title(), None);
         s.handle().set_title("vim notes.md");
         assert_eq!(s.pane.title().as_deref(), Some("vim notes.md"));
+    }
+
+    #[test]
+    fn l_ouverture_ne_bloque_pas_et_les_touches_attendent() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        s.gate.set_closed(true);
+        s.pane.set_size(SIZE);
+        assert_eq!(s.pane.state(), &PaneState::Opening);
+        s.pane.key(&char_key('a'));
+        s.pane.text("bc");
+        s.pane.key(&char_key('d'));
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        assert_eq!(s.pane.refresh(&mut grid), PaneEvent::None);
+        assert_eq!(s.pane.state(), &PaneState::Opening);
+        assert!(s.opened().is_empty());
+
+        s.gate.set_closed(false);
+        s.settle();
+        assert_eq!(s.pane.state(), &PaneState::Running);
+        s.pane.refresh(&mut grid);
+        assert!(
+            grid.row_text(0).starts_with("abcd"),
+            "{:?}",
+            grid.row_text(0)
+        );
+    }
+
+    #[test]
+    fn la_fin_de_l_ouverture_reveille_la_fenetre() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        s.gate.set_closed(true);
+        s.pane.set_size(SIZE);
+        assert_eq!(s.notify.count(), 0);
+        s.gate.set_closed(false);
+        for _ in 0..5000 {
+            if s.notify.count() > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(s.notify.count() > 0);
+        s.settle();
+        assert_eq!(s.pane.state(), &PaneState::Running);
+    }
+
+    #[test]
+    fn une_taille_changee_pendant_l_ouverture_est_appliquee_ensuite() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        s.gate.set_closed(true);
+        s.pane.set_size(SIZE);
+        let bigger = GridSize {
+            cols: 120,
+            rows: 40,
+        };
+        s.pane.set_size(bigger);
+        s.gate.set_closed(false);
+        s.settle();
+        assert_eq!(s.opened(), vec![("pwsh".to_string(), SIZE)]);
+        assert_eq!(s.handle().size(), bigger);
+    }
+
+    #[test]
+    fn la_relance_passe_aussi_par_le_fil() {
+        let mut s = setup(CloseOnExit::Never);
+        s.pane.set_size(SIZE);
+        s.settle();
+        s.handle().exit(0);
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        s.pane.refresh(&mut grid);
+        assert_eq!(s.pane.state(), &exited(0));
+
+        s.gate.set_closed(true);
+        s.pane.key(&enter());
+        assert_eq!(s.pane.state(), &PaneState::Opening);
+        // Une seconde Entrée pendant l'ouverture va à la file, pas à une
+        // seconde relance.
+        s.pane.key(&enter());
+        s.gate.set_closed(false);
+        s.settle();
+        assert_eq!(s.pane.state(), &PaneState::Running);
+        assert_eq!(s.opened().len(), 2);
+    }
+
+    #[test]
+    fn un_echec_jette_les_touches_en_attente() {
+        let mut factory = FakeSessionFactory::default();
+        factory.refuse = Some(SessionError::Exited);
+        let mut s = setup_with(None, CloseOnExit::OnSuccess, factory);
+        s.gate.set_closed(true);
+        s.pane.set_size(SIZE);
+        s.pane.key(&char_key('z'));
+        s.gate.set_closed(false);
+        s.settle();
+        assert!(matches!(s.pane.state(), PaneState::Failed(_)));
+
+        s.factory.lock().expect("fabrique").refuse = None;
+        s.pane.key(&enter());
+        s.settle();
+        assert_eq!(s.pane.state(), &PaneState::Running);
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        s.pane.refresh(&mut grid);
+        assert!(!grid.row_text(0).contains('z'));
+    }
+
+    #[test]
+    fn la_file_d_attente_est_bornee() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        s.gate.set_closed(true);
+        s.pane.set_size(SIZE);
+        for _ in 0..MAX_QUEUED + 10 {
+            s.pane.key(&char_key('q'));
+        }
+        assert_eq!(s.pane.queued_len(), MAX_QUEUED);
+        s.gate.set_closed(false);
+        s.settle();
+        assert_eq!(s.pane.queued_len(), 0);
     }
 }

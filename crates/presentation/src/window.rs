@@ -455,9 +455,11 @@ impl Running {
                 return false;
             }
         }
-        let running = *self.pane.state() == PaneState::Running;
+        // En cours ou en ouverture, la session dira elle-même quand
+        // redessiner ; sinon (relance, nouvel échec) c'est à nous.
+        let live = matches!(self.pane.state(), PaneState::Running | PaneState::Opening);
         self.pane.key(&input);
-        if running {
+        if live {
             false
         } else {
             self.stale = true;

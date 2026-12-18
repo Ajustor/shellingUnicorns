@@ -76,7 +76,7 @@ fn warning_text(state: &PaneState, windows: bool) -> Option<String> {
         PaneState::Failed(message) => Some(format!(
             "Impossible de lancer le shell : {message}. Entrée pour réessayer."
         )),
-        PaneState::Waiting | PaneState::Running => None,
+        PaneState::Waiting | PaneState::Opening | PaneState::Running => None,
     }
 }
 
