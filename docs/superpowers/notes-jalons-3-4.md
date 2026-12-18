@@ -174,3 +174,26 @@ Relevé à la revue du 3c et de l'optimisation du démarrage.
 - Fenêtre créée invisible et montrée après la première image : à vérifier
   sur de vraies machines sous Wayland, X11 et macOS (premier `present`
   d'une fenêtre cachée, activation au premier plan).
+
+## Historique, sélection et souris (jalon 4a)
+
+Relevé en faisant le 4a ; reste à faire.
+
+- Défilement automatique quand on tire une sélection au-delà du haut ou
+  du bas de la grille (aujourd'hui, le point est borné à la vue).
+- Sélection primaire de Linux (copie à la sélection, collage au clic du
+  milieu) ; le clic du milieu n'est pas utilisé hors souris suivie.
+- Avertissement avant un collage multiligne (le collage encadré protège
+  déjà les shells qui le demandent).
+- Barre de défilement graphique (seule l'étiquette « ↑ n / total » existe).
+- ConPTY : un programme en mode texte (cmd, `echo`) qui demande le suivi de
+  la souris (`?1000h`) n'est pas relayé par ConPTY ; le collage encadré
+  (`?2004h`) l'est, et ConPTY demande lui-même le focus (`?1004h`). Les
+  programmes qui lisent la souris par l'API console (ou via WSL) restent à
+  vérifier à la main.
+- Le pointeur tenu (appui sur la grille) n'est relâché que par le relâché
+  du même bouton : si la fenêtre perd le focus pendant un tirer, le
+  prochain clic le libère (pas d'annulation explicite).
+- Sous X11, le presse-papiers (`SystemClipboard`) sert le texte copié tant
+  qu'il existe : il vit autant que la fenêtre ; un gestionnaire de
+  presse-papiers le garde après la fermeture.
