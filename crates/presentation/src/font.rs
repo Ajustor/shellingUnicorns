@@ -63,16 +63,24 @@ pub struct Rasterizer {
 }
 
 impl Rasterizer {
-    /// La police `data` à `px` pixels par em.
-    pub fn new(data: &'static [u8], px: f32) -> Result<Self, FontError> {
+    /// La police `data` à environ `requested` pixels par em : la taille est
+    /// ajustée pour que l'avance tombe sur un nombre entier de pixels (la
+    /// cellule fait alors exactement l'avance, sans joint entre deux
+    /// caractères de cadre voisins, à toute échelle d'écran).
+    pub fn new(data: &'static [u8], requested: f32) -> Result<Self, FontError> {
         let font = FontRef::from_index(data, 0).ok_or(FontError)?;
-        let scaled = font.metrics(&[]).scale(px);
-        let advance = font
+        let units_per_em = f32::from(font.metrics(&[]).units_per_em);
+        let advance_units = font
             .glyph_metrics(&[])
-            .scale(px)
             .advance_width(font.charmap().map('M'));
+        if !(units_per_em > 0.0 && advance_units > 0.0) {
+            return Err(FontError);
+        }
+        let width = (advance_units * requested / units_per_em).round().max(1.0);
+        let px = width * units_per_em / advance_units;
+        let scaled = font.metrics(&[]).scale(px);
         let metrics = CellMetrics {
-            width: advance.round().max(1.0),
+            width,
             height: (scaled.ascent + scaled.descent + scaled.leading)
                 .ceil()
                 .max(1.0),
@@ -89,6 +97,11 @@ impl Rasterizer {
 
     pub fn metrics(&self) -> CellMetrics {
         self.metrics
+    }
+
+    /// La taille de rastérisation, en pixels par em.
+    pub fn px(&self) -> f32 {
+        self.px
     }
 
     /// Le masque de `ch`, ou `None` s'il n'y a rien à dessiner (espace,
@@ -229,6 +242,37 @@ mod tests {
             .expect("H italique");
         assert!(ink(&bold) > ink(&regular));
         assert!(italic.width > regular.width);
+    }
+
+    /// L'avance de `M` à `px` pixels par em.
+    fn advance_at(px: f32) -> f32 {
+        let font = FontRef::from_index(EMBEDDED, 0).expect("police");
+        font.glyph_metrics(&[])
+            .scale(px)
+            .advance_width(font.charmap().map('M'))
+    }
+
+    #[rstest::rstest]
+    fn l_avance_tombe_sur_un_pixel_entier_a_chaque_echelle(
+        #[values(1.0, 1.25, 1.5, 1.75, 2.0)] scale: f32,
+    ) {
+        let requested = 13.0 * 4.0 / 3.0 * scale;
+        let r = Rasterizer::new(EMBEDDED, requested).expect("police");
+        let m = r.metrics();
+        // La cellule fait exactement l'avance : pas de joint entre deux
+        // caractères de cadre voisins.
+        assert!(
+            (advance_at(r.px()) - m.width).abs() < 0.01,
+            "{} px : avance {} ≠ {}",
+            r.px(),
+            advance_at(r.px()),
+            m.width
+        );
+        // Et la taille demandée est approchée à moins d'un pixel d'avance.
+        assert!(
+            (advance_at(requested) - m.width).abs() <= 1.0,
+            "{requested} px → {m:?}"
+        );
     }
 
     #[test]

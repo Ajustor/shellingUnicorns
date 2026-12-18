@@ -221,6 +221,11 @@ impl Running {
         let monitor = window.current_monitor();
         let frame_interval = frame_interval(monitor.as_ref());
         let rasterizer = Rasterizer::new(EMBEDDED, font_pixels(window.scale_factor()))?;
+        log::info!(
+            "police : {} px, cellule {:?}",
+            rasterizer.px(),
+            rasterizer.metrics()
+        );
         let atlas_max = ATLAS_MAX_SIZE.min(gpu.device.limits().max_texture_dimension_2d);
         let atlas = GlyphAtlas::new(ATLAS_SIZE, atlas_max);
         let grid_renderer = GridRenderer::new(&gpu.device, gpu.config.format, atlas.size());

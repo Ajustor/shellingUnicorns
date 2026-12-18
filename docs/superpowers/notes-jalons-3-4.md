@@ -79,6 +79,11 @@ Relevé à la revue du 3b.
   GPU), il refuse les nouveaux glyphes (non dessinés, un avertissement par
   atlas). Ajouter une éviction LRU (par image d'utilisation) pour que les
   glyphes rares laissent la place.
+- Caractères de cadre et blocs (U+2500–259F) et triangles Powerline :
+  les dessiner nous-mêmes (rectangles et triangles à la taille exacte de
+  la cellule) au lieu de la police. L'avance entière (taille de police
+  ajustée au 3b) supprime les joints horizontaux, pas les verticaux : la
+  hauteur de cellule est arrondie au-dessus de celle du glyphe.
 
 ## Branchement (jalon 3c)
 
