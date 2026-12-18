@@ -265,6 +265,11 @@ mod tests {
     }
 
     fn build(grid: &GridBuffer) -> Vec<Instance> {
+        build_with_atlas(grid).0
+    }
+
+    /// Les quads, et l'atlas où leurs glyphes sont rangés.
+    fn build_with_atlas(grid: &GridBuffer) -> (Vec<Instance>, GlyphAtlas) {
         let mut atlas = GlyphAtlas::new(512, 512);
         let mut out = Vec::new();
         let frame = Frame {
@@ -273,7 +278,7 @@ mod tests {
             palette: &TermPalette::new(&Theme::unicorns()),
         };
         build_instances(grid, &frame, &mut atlas, &mut fake, &mut out).expect("l'atlas suffit");
-        out
+        (out, atlas)
     }
 
     fn kinds(out: &[Instance], kind: u32) -> Vec<&Instance> {
@@ -315,17 +320,19 @@ mod tests {
 
     #[test]
     fn un_glyphe_qui_deborde_est_coupe_au_bord_de_sa_cellule() {
-        let out = build(&grid(3, 1, " ─"));
+        let (out, mut atlas) = build_with_atlas(&grid(3, 1, " ─"));
         let g = kinds(&out, KIND_GLYPH)[0];
         assert_eq!(g.pos[0], 15.0);
         assert_eq!(g.size[0], 10.0);
-        // L'UV avance d'autant qu'on a coupé à gauche.
-        let first_x = out
-            .iter()
-            .find(|i| i.kind == KIND_GLYPH)
-            .map(|i| i.uv[0])
-            .unwrap_or_default();
-        assert!(first_x >= 2.0);
+        // L'UV avance d'autant qu'on a coupé à gauche (2 px), pas en haut.
+        let key = GlyphKey {
+            ch: '─',
+            style: GlyphStyle::REGULAR,
+        };
+        let Lookup::Found(Some(slot)) = atlas.get_or_insert(key, || panic!("déjà rangé")) else {
+            panic!("─ est dans l'atlas");
+        };
+        assert_eq!(g.uv, [slot.x as f32 + 2.0, slot.y as f32]);
     }
 
     #[test]

@@ -239,6 +239,10 @@ mod tests {
             }
         }
         assert_eq!(slots.len(), 4);
+        assert!(
+            slots.iter().all(|s| s.x >= 1 && s.y >= 1),
+            "marge au bord de la texture"
+        );
         for (i, a) in slots.iter().enumerate() {
             for b in &slots[i + 1..] {
                 let apart = a.x + a.width <= b.x
@@ -246,6 +250,13 @@ mod tests {
                     || a.y + a.height <= b.y
                     || b.y + b.height <= a.y;
                 assert!(apart, "{a:?} / {b:?}");
+                // Au moins un pixel vide entre deux voisins : l'échantillonnage
+                // ne déborde pas sur le glyphe d'à côté.
+                let gap = a.x + a.width < b.x
+                    || b.x + b.width < a.x
+                    || a.y + a.height < b.y
+                    || b.y + b.height < a.y;
+                assert!(gap, "collés : {a:?} / {b:?}");
             }
         }
     }
