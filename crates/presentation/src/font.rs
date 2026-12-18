@@ -33,6 +33,9 @@ pub struct GlyphStyle {
 }
 
 impl GlyphStyle {
+    /// Ni gras ni italique (les cellules construisent leur style attribut
+    /// par attribut : seuls les tests s'en servent).
+    #[cfg(test)]
     pub const REGULAR: Self = Self {
         bold: false,
         italic: false,

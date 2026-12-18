@@ -5,6 +5,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use application::grid::GridBuffer;
+use domain::grid::{CellSize, GridSize};
+use domain::theme::Theme;
 use egui::{ViewportEvent, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -13,14 +16,32 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowId};
 
+use crate::atlas::GlyphAtlas;
+use crate::font::{Rasterizer, EMBEDDED};
 use crate::gpu::{Acquired, Gpu};
-use crate::{chrome, PresentationError};
+use crate::grid_renderer::GridRenderer;
+use crate::instances::{build_instances, Frame, Instance};
+use crate::palette::TermPalette;
+use crate::{chrome, demo, PresentationError};
 
 /// Délai au-delà duquel egui ne demande en fait pas de nouvelle image.
 const NO_REPAINT: Duration = Duration::from_secs(60 * 60);
 
 /// Fréquence supposée quand l'écran ne donne pas la sienne, en millihertz.
 const DEFAULT_REFRESH_MILLIHERTZ: u32 = 60_000;
+
+/// Taille de la police du terminal, en points.
+const FONT_POINTS: f32 = 13.0;
+
+/// Côté de l'atlas des glyphes au départ et au plus, en pixels.
+const ATLAS_SIZE: u32 = 1024;
+const ATLAS_MAX_SIZE: u32 = 2048;
+
+/// La taille de la police en pixels physiques : points × 4/3 (convention
+/// 96 ppp des terminaux) × facteur d'échelle de l'écran.
+fn font_pixels(scale_factor: f64) -> f32 {
+    FONT_POINTS * 4.0 / 3.0 * scale_factor as f32
+}
 
 /// L'application, avant et après la création de la fenêtre.
 #[derive(Default)]
@@ -48,6 +69,15 @@ struct Running {
     last_frame: Option<Instant>,
     /// Images dessinées depuis l'ouverture (journal de debug).
     frames: u64,
+    /// La police à la taille de l'écran actuel.
+    rasterizer: Rasterizer,
+    atlas: GlyphAtlas,
+    palette: TermPalette,
+    grid_renderer: GridRenderer,
+    /// La grille affichée (démonstration jusqu'au jalon 3c).
+    grid: GridBuffer,
+    /// Les quads de la dernière image, réutilisés d'une image à l'autre.
+    instances: Vec<Instance>,
 }
 
 /// Ce qu'une image demande à la boucle.
@@ -110,7 +140,11 @@ impl ApplicationHandler for App {
                 running.gpu.resize(size.width, size.height);
                 running.request_repaint(&mut self.next_repaint);
             }
-            WindowEvent::ScaleFactorChanged { .. } => running.refresh_monitor(true),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                running.refresh_monitor(true);
+                running.rescale(scale_factor);
+                running.request_repaint(&mut self.next_repaint);
+            }
             // Changer d'écran peut changer la fréquence sans changer l'échelle.
             WindowEvent::Moved(_) => running.refresh_monitor(false),
             _ => {}
@@ -183,6 +217,8 @@ impl Running {
         egui_winit::update_viewport_info(&mut viewport, egui.egui_ctx(), &window, true);
         let monitor = window.current_monitor();
         let frame_interval = frame_interval(monitor.as_ref());
+        let rasterizer = Rasterizer::new(EMBEDDED, font_pixels(window.scale_factor()))?;
+        let grid_renderer = GridRenderer::new(&gpu.device, gpu.config.format, ATLAS_SIZE);
 
         Ok(Self {
             window,
@@ -194,7 +230,25 @@ impl Running {
             monitor,
             last_frame: None,
             frames: 0,
+            rasterizer,
+            atlas: GlyphAtlas::new(ATLAS_SIZE, ATLAS_MAX_SIZE),
+            palette: TermPalette::new(&Theme::unicorns()),
+            grid_renderer,
+            grid: GridBuffer::new(GridSize::MIN),
+            instances: Vec::new(),
         })
+    }
+
+    /// Recharge la police à la nouvelle échelle de l'écran. L'atlas repart
+    /// de zéro : ses glyphes ont été rastérisés à l'ancienne taille.
+    fn rescale(&mut self, scale_factor: f64) {
+        match Rasterizer::new(EMBEDDED, font_pixels(scale_factor)) {
+            Ok(rasterizer) => {
+                self.rasterizer = rasterizer;
+                self.atlas = GlyphAtlas::new(ATLAS_SIZE, ATLAS_MAX_SIZE);
+            }
+            Err(error) => log::error!("police à l'échelle {scale_factor} : {error}"),
+        }
     }
 
     /// Relit la fréquence de l'écran de la fenêtre : toujours si `force`,
@@ -233,7 +287,8 @@ impl Running {
             .viewports
             .insert(ViewportId::ROOT, self.viewport.clone());
 
-        let output = ctx.run_ui(input, chrome::ui);
+        let mut grid_area = egui::Rect::NOTHING;
+        let output = ctx.run_ui(input, |ui| grid_area = chrome::ui(ui));
         self.egui
             .handle_platform_output(&self.window, output.platform_output);
 
@@ -259,6 +314,9 @@ impl Running {
 
         let pixels_per_point = output.pixels_per_point;
         let primitives = ctx.tessellate(output.shapes, pixels_per_point);
+        // Même si l'image est sautée ensuite : les masques téléversés ne le
+        // sont qu'une fois.
+        self.prepare_grid(grid_area, pixels_per_point);
         let retry = self.paint(output.textures_delta, &primitives, pixels_per_point);
 
         FrameOutcome {
@@ -266,6 +324,69 @@ impl Running {
             repaint_delay,
             retry,
         }
+    }
+
+    /// Remplit la zone `area` (en points) de cellules : les quads de la
+    /// grille, les nouveaux glyphes et les uniformes partent au GPU.
+    fn prepare_grid(&mut self, area: egui::Rect, pixels_per_point: f32) {
+        // En pixels physiques entiers : l'échantillonnage au plus proche et
+        // les décalages entiers des glyphes en dépendent.
+        let origin = [
+            (area.min.x * pixels_per_point).round(),
+            (area.min.y * pixels_per_point).round(),
+        ];
+        let width = (area.max.x * pixels_per_point).round() - origin[0];
+        let height = (area.max.y * pixels_per_point).round() - origin[1];
+        let metrics = self.rasterizer.metrics();
+        let size = GridSize::fit(
+            width,
+            height,
+            CellSize {
+                width: metrics.width,
+                height: metrics.height,
+            },
+        );
+        if size != self.grid.size() {
+            self.grid = demo::grid(size);
+        }
+        let frame = Frame {
+            origin,
+            metrics,
+            palette: &self.palette,
+        };
+        let rasterizer = &mut self.rasterizer;
+        let mut raster = |ch, style| rasterizer.rasterize(ch, style);
+        // L'atlas a grandi ou s'est vidé : une seconde passe range tout.
+        let built = build_instances(
+            &self.grid,
+            &frame,
+            &mut self.atlas,
+            &mut raster,
+            &mut self.instances,
+        )
+        .or_else(|_| {
+            build_instances(
+                &self.grid,
+                &frame,
+                &mut self.atlas,
+                &mut raster,
+                &mut self.instances,
+            )
+        });
+        if built.is_err() {
+            // Les quads restants pointent vers des emplacements périmés.
+            log::warn!("atlas des glyphes trop petit pour la grille");
+            self.instances.clear();
+        }
+        let uploads = self.atlas.take_uploads();
+        self.grid_renderer.prepare(
+            &self.gpu.device,
+            &self.gpu.queue,
+            [self.gpu.config.width, self.gpu.config.height],
+            self.atlas.size(),
+            &uploads,
+            &self.instances,
+        );
     }
 
     /// Envoie les textures et les triangles d'egui au GPU, puis dessine et
@@ -311,8 +432,9 @@ impl Running {
             let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            // Au jalon 3, la grille du terminal sera dessinée dans cette même
-            // passe, avant egui.
+            // La grille d'abord, egui par-dessus (sa zone centrale est
+            // transparente).
+            let [r, g, b, a] = self.palette.background().map(f64::from);
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("egui"),
@@ -321,13 +443,14 @@ impl Running {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
                     ..Default::default()
                 })
                 .forget_lifetime();
+            self.grid_renderer.paint(&mut pass);
             self.renderer.render(&mut pass, primitives, &screen);
         }
         // Soumis même sans image : les tampons d'egui restent à jour.

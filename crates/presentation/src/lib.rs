@@ -2,37 +2,19 @@
 //! unicorns-ui. Pas d'eframe : on garde la main sur la boucle et le GPU
 //! (voir docs/BRIEF.md, « Choix techniques »).
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "branché à la grille en tâche 6 du jalon 3b")
-)]
 mod atlas;
 mod chrome;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "branché à la grille en tâche 6 du jalon 3b")
-)]
+mod demo;
 mod font;
 mod gpu;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "branché à la grille en tâche 6 du jalon 3b")
-)]
 mod grid_renderer;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "branché à la grille en tâche 6 du jalon 3b")
-)]
 mod instances;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "branché à la grille en tâche 6 du jalon 3b")
-)]
 mod palette;
 mod window;
 
 use winit::event_loop::{ControlFlow, EventLoop};
 
+pub use font::FontError;
 pub use gpu::GpuError;
 
 /// Ce qui empêche la fenêtre de s'ouvrir ou de tourner.
@@ -44,6 +26,8 @@ pub enum PresentationError {
     Window(#[from] winit::error::OsError),
     #[error(transparent)]
     Gpu(#[from] GpuError),
+    #[error(transparent)]
+    Font(#[from] FontError),
 }
 
 /// Ouvre la fenêtre et rend la main quand elle est fermée.
