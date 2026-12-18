@@ -18,6 +18,11 @@ mod gpu;
     not(test),
     expect(dead_code, reason = "branché à la grille en tâche 6 du jalon 3b")
 )]
+mod instances;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "branché à la grille en tâche 6 du jalon 3b")
+)]
 mod palette;
 mod window;
 

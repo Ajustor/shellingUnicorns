@@ -1,0 +1,392 @@
+//! Un GridBuffer → les quads à dessiner (fonds, glyphes, décorations,
+//! curseur), en pixels physiques.
+
+use application::grid::{CellFlags, CursorShape, GridBuffer};
+use bytemuck::{Pod, Zeroable};
+
+use crate::atlas::{GlyphAtlas, GlyphKey, Lookup};
+use crate::font::{CellMetrics, GlyphStyle, RasterGlyph};
+use crate::palette::TermPalette;
+
+/// Un rectangle plein.
+pub const KIND_SOLID: u32 = 0;
+/// Un glyphe : l'opacité vient de l'atlas.
+pub const KIND_GLYPH: u32 = 1;
+
+/// Un quad, tel que le shader le lit (40 + 4 octets, sans bourrage).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct Instance {
+    /// Coin haut gauche, pixels physiques.
+    pub pos: [f32; 2],
+    pub size: [f32; 2],
+    /// Coin haut gauche dans l'atlas, en pixels (glyphes seulement).
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub kind: u32,
+}
+
+/// Ce qui ne change pas pendant une image.
+pub struct Frame<'a> {
+    /// Coin haut gauche de la zone de la grille, pixels physiques.
+    pub origin: [f32; 2],
+    pub metrics: CellMetrics,
+    pub palette: &'a TermPalette,
+}
+
+/// L'atlas a dû grandir ou se vider pendant la construction : les
+/// instances sont périmées, recommencer (une fois suffit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtlasChanged;
+
+fn solid(pos: [f32; 2], size: [f32; 2], color: [f32; 4]) -> Instance {
+    Instance {
+        pos,
+        size,
+        uv: [0.0; 2],
+        color,
+        kind: KIND_SOLID,
+    }
+}
+
+/// Construit les quads de `grid` dans `out` (vidé d'abord), dans l'ordre de
+/// dessin : fond de la zone, fonds des cellules (fusionnés par suites),
+/// curseur bloc, glyphes, soulignés et barrés, curseurs barre et souligné.
+pub fn build_instances(
+    grid: &GridBuffer,
+    frame: &Frame<'_>,
+    atlas: &mut GlyphAtlas,
+    raster: &mut dyn FnMut(char, GlyphStyle) -> Option<RasterGlyph>,
+    out: &mut Vec<Instance>,
+) -> Result<(), AtlasChanged> {
+    out.clear();
+    let m = frame.metrics;
+    let size = grid.size();
+    let [ox, oy] = frame.origin;
+    let cell_x = |col: u16| ox + f32::from(col) * m.width;
+    let cell_y = |row: u16| oy + f32::from(row) * m.height;
+
+    out.push(solid(
+        frame.origin,
+        [
+            f32::from(size.cols) * m.width,
+            f32::from(size.rows) * m.height,
+        ],
+        frame.palette.background(),
+    ));
+
+    // Fonds, fusionnés par suites.
+    for row in 0..size.rows {
+        let Some(cells) = grid.row(row) else { continue };
+        let mut run: Option<(u16, [f32; 4])> = None;
+        for (col, cell) in (0..size.cols).zip(cells) {
+            let bg = frame.palette.cell_colors(cell).1;
+            match (run, bg) {
+                (Some((_, color)), Some(b)) if color == b => {}
+                _ => {
+                    if let Some((start, color)) = run.take() {
+                        out.push(solid(
+                            [cell_x(start), cell_y(row)],
+                            [cell_x(col) - cell_x(start), m.height],
+                            color,
+                        ));
+                    }
+                    run = bg.map(|b| (col, b));
+                }
+            }
+        }
+        if let Some((start, color)) = run {
+            out.push(solid(
+                [cell_x(start), cell_y(row)],
+                [cell_x(size.cols) - cell_x(start), m.height],
+                color,
+            ));
+        }
+    }
+
+    let cursor = grid.cursor;
+    let block = cursor.visible && cursor.shape == CursorShape::Block;
+    if block {
+        let wide = grid
+            .cell(cursor.row, cursor.col)
+            .is_some_and(|c| c.flags.contains(CellFlags::WIDE));
+        let span = if wide { 2.0 } else { 1.0 };
+        out.push(solid(
+            [cell_x(cursor.col), cell_y(cursor.row)],
+            [m.width * span, m.height],
+            frame.palette.cursor(),
+        ));
+    }
+
+    // Glyphes, puis décorations.
+    let mut decorations = Vec::new();
+    for row in 0..size.rows {
+        let Some(cells) = grid.row(row) else { continue };
+        for (col, cell) in (0..size.cols).zip(cells) {
+            if cell.flags.contains(CellFlags::WIDE_SPACER) {
+                continue;
+            }
+            let (mut fg, _) = frame.palette.cell_colors(cell);
+            if block && cursor.row == row && cursor.col == col {
+                fg = frame.palette.background();
+            }
+            let span = if cell.flags.contains(CellFlags::WIDE) {
+                2.0
+            } else {
+                1.0
+            };
+            let (x0, y0) = (cell_x(col), cell_y(row));
+            if cell.flags.contains(CellFlags::UNDERLINE) {
+                decorations.push(solid(
+                    [x0, y0 + m.baseline + m.stroke],
+                    [m.width * span, m.stroke],
+                    fg,
+                ));
+            }
+            if cell.flags.contains(CellFlags::STRIKE) {
+                decorations.push(solid(
+                    [x0, y0 + (m.baseline * 0.65).round()],
+                    [m.width * span, m.stroke],
+                    fg,
+                ));
+            }
+            if cell.ch == ' ' || cell.ch == '\0' {
+                continue;
+            }
+            let style = GlyphStyle {
+                bold: cell.flags.contains(CellFlags::BOLD),
+                italic: cell.flags.contains(CellFlags::ITALIC),
+            };
+            let key = GlyphKey { ch: cell.ch, style };
+            let slot = match atlas.get_or_insert(key, || raster(cell.ch, style)) {
+                Lookup::Found(Some(slot)) => slot,
+                Lookup::Found(None) => continue,
+                Lookup::Grown | Lookup::Cleared => return Err(AtlasChanged),
+            };
+            // Le glyphe, découpé au rectangle de sa cellule.
+            let gx = x0 + slot.left as f32;
+            let gy = y0 + m.baseline - slot.top as f32;
+            let left = gx.max(x0);
+            let top = gy.max(y0);
+            let right = (gx + slot.width as f32).min(x0 + m.width * span);
+            let bottom = (gy + slot.height as f32).min(y0 + m.height);
+            if right <= left || bottom <= top {
+                continue;
+            }
+            out.push(Instance {
+                pos: [left, top],
+                size: [right - left, bottom - top],
+                uv: [slot.x as f32 + (left - gx), slot.y as f32 + (top - gy)],
+                color: fg,
+                kind: KIND_GLYPH,
+            });
+        }
+    }
+    out.append(&mut decorations);
+
+    if cursor.visible && !block {
+        let (x, y) = (cell_x(cursor.col), cell_y(cursor.row));
+        let thickness = (m.width / 8.0).round().clamp(1.0, 2.0);
+        out.push(match cursor.shape {
+            CursorShape::Underline => solid(
+                [x, y + m.height - thickness],
+                [m.width, thickness],
+                frame.palette.cursor(),
+            ),
+            CursorShape::Bar | CursorShape::Block => {
+                solid([x, y], [thickness, m.height], frame.palette.cursor())
+            }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atlas::GlyphAtlas;
+    use crate::font::{CellMetrics, GlyphStyle, RasterGlyph};
+    use crate::palette::TermPalette;
+    use application::grid::{CellColor, CellFlags, CursorShape, GridBuffer};
+    use domain::grid::GridSize;
+    use domain::theme::Theme;
+
+    const M: CellMetrics = CellMetrics {
+        width: 10.0,
+        height: 20.0,
+        baseline: 15.0,
+        stroke: 1.0,
+    };
+    const ORIGIN: [f32; 2] = [5.0, 40.0];
+
+    /// Chaque caractère visible : un masque 8×12, 1 px à droite, 12 px
+    /// au-dessus de la ligne de base ; `─` déborde (13 px de large, 2 px à
+    /// gauche).
+    fn fake(ch: char, _style: GlyphStyle) -> Option<RasterGlyph> {
+        match ch {
+            ' ' => None,
+            '─' => Some(RasterGlyph {
+                left: -2,
+                top: 6,
+                width: 13,
+                height: 2,
+                data: vec![255; 26],
+            }),
+            _ => Some(RasterGlyph {
+                left: 1,
+                top: 12,
+                width: 8,
+                height: 12,
+                data: vec![255; 96],
+            }),
+        }
+    }
+
+    fn build(grid: &GridBuffer) -> Vec<Instance> {
+        let mut atlas = GlyphAtlas::new(512, 512);
+        let mut out = Vec::new();
+        let frame = Frame {
+            origin: ORIGIN,
+            metrics: M,
+            palette: &TermPalette::new(&Theme::unicorns()),
+        };
+        build_instances(grid, &frame, &mut atlas, &mut fake, &mut out).expect("l'atlas suffit");
+        out
+    }
+
+    fn kinds(out: &[Instance], kind: u32) -> Vec<&Instance> {
+        out.iter().filter(|i| i.kind == kind).collect()
+    }
+
+    fn grid(cols: u16, rows: u16, text: &str) -> GridBuffer {
+        let mut g = GridBuffer::new(GridSize { cols, rows });
+        for (col, ch) in text.chars().enumerate() {
+            g.cell_mut(0, u16::try_from(col).expect("col"))
+                .expect("cellule")
+                .ch = ch;
+        }
+        g.cursor.visible = false;
+        g
+    }
+
+    #[test]
+    fn le_premier_quad_couvre_toute_la_zone_avec_le_fond() {
+        let out = build(&grid(4, 2, ""));
+        assert_eq!(out[0].kind, KIND_SOLID);
+        assert_eq!(out[0].pos, ORIGIN);
+        assert_eq!(out[0].size, [40.0, 40.0]);
+        assert_eq!(
+            out[0].color,
+            TermPalette::new(&Theme::unicorns()).background()
+        );
+    }
+
+    #[test]
+    fn un_glyphe_par_caractere_visible_a_sa_place() {
+        let out = build(&grid(4, 1, "a b"));
+        let glyphs = kinds(&out, KIND_GLYPH);
+        assert_eq!(glyphs.len(), 2);
+        // Colonne 2 : x = 5 + 2·10 + 1 ; y = 40 + 15 − 12.
+        assert_eq!(glyphs[1].pos, [26.0, 43.0]);
+        assert_eq!(glyphs[1].size, [8.0, 12.0]);
+    }
+
+    #[test]
+    fn un_glyphe_qui_deborde_est_coupe_au_bord_de_sa_cellule() {
+        let out = build(&grid(3, 1, " ─"));
+        let g = kinds(&out, KIND_GLYPH)[0];
+        assert_eq!(g.pos[0], 15.0);
+        assert_eq!(g.size[0], 10.0);
+        // L'UV avance d'autant qu'on a coupé à gauche.
+        let first_x = out
+            .iter()
+            .find(|i| i.kind == KIND_GLYPH)
+            .map(|i| i.uv[0])
+            .unwrap_or_default();
+        assert!(first_x >= 2.0);
+    }
+
+    #[test]
+    fn un_caractere_large_a_deux_cellules_pour_deborder() {
+        let mut g = grid(4, 1, "漢 ");
+        g.cell_mut(0, 0).expect("c").flags.insert(CellFlags::WIDE);
+        g.cell_mut(0, 1)
+            .expect("c")
+            .flags
+            .insert(CellFlags::WIDE_SPACER);
+        g.cell_mut(0, 1).expect("c").ch = 'x';
+        let out = build(&g);
+        assert_eq!(
+            kinds(&out, KIND_GLYPH).len(),
+            1,
+            "la moitié droite ne dessine rien"
+        );
+    }
+
+    #[test]
+    fn les_fonds_identiques_d_une_ligne_sont_fusionnes() {
+        let mut g = grid(6, 1, "");
+        for col in 1..4 {
+            g.cell_mut(0, col).expect("c").bg = CellColor::Indexed(1);
+        }
+        g.cell_mut(0, 5).expect("c").bg = CellColor::Indexed(2);
+        let out = build(&g);
+        let solids = kinds(&out, KIND_SOLID);
+        // Le fond de la zone, puis deux suites.
+        assert_eq!(solids.len(), 3);
+        assert_eq!(solids[1].pos, [15.0, 40.0]);
+        assert_eq!(solids[1].size, [30.0, 20.0]);
+    }
+
+    #[test]
+    fn souligne_et_barre_ajoutent_un_trait() {
+        let mut g = grid(2, 1, "ab");
+        g.cell_mut(0, 0)
+            .expect("c")
+            .flags
+            .insert(CellFlags::UNDERLINE);
+        g.cell_mut(0, 1).expect("c").flags.insert(CellFlags::STRIKE);
+        let out = build(&g);
+        let solids = kinds(&out, KIND_SOLID);
+        assert_eq!(solids.len(), 3);
+        assert!(solids
+            .iter()
+            .all(|s| s.size[1] <= 2.0 || s.size == [20.0, 20.0]));
+    }
+
+    #[test]
+    fn le_curseur_bloc_inverse_le_glyphe_dessous() {
+        let mut g = grid(3, 1, "abc");
+        g.cursor.visible = true;
+        g.cursor.col = 1;
+        g.cursor.shape = CursorShape::Block;
+        let out = build(&g);
+        let palette = TermPalette::new(&Theme::unicorns());
+        let cursor = out
+            .iter()
+            .find(|i| i.kind == KIND_SOLID && i.color == palette.cursor())
+            .expect("curseur");
+        assert_eq!(cursor.pos, [15.0, 40.0]);
+        assert_eq!(cursor.size, [10.0, 20.0]);
+        let under = kinds(&out, KIND_GLYPH)[1];
+        assert_eq!(under.color, palette.background());
+    }
+
+    #[test]
+    fn le_curseur_barre_est_fin_et_dessine_apres_le_texte() {
+        let mut g = grid(3, 1, "abc");
+        g.cursor.visible = true;
+        g.cursor.shape = CursorShape::Bar;
+        let out = build(&g);
+        let last = out.last().expect("instances");
+        assert_eq!(last.kind, KIND_SOLID);
+        assert!(last.size[0] <= 2.0 && last.size[1] == 20.0);
+    }
+
+    #[test]
+    fn un_curseur_cache_n_est_pas_dessine() {
+        let palette = TermPalette::new(&Theme::unicorns());
+        let out = build(&grid(3, 1, "abc"));
+        assert!(out.iter().all(|i| i.color != palette.cursor()));
+    }
+}
