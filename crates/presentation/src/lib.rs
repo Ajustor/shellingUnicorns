@@ -30,14 +30,18 @@ pub enum PresentationError {
     Font(#[from] FontError),
 }
 
+/// Ce que la composition donne à la fenêtre : les ports et la configuration.
+pub struct Services {
+    pub sessions: Box<dyn application::ports::SessionFactory>,
+    pub shells: Box<dyn application::ports::ShellDetector>,
+    pub config: domain::config::Config,
+}
+
 /// Ouvre la fenêtre et rend la main quand elle est fermée.
-pub fn run() -> Result<(), PresentationError> {
-    let event_loop = EventLoop::new()?;
+pub fn run(services: Services) -> Result<(), PresentationError> {
+    let event_loop = EventLoop::<window::UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = window::App::default();
+    let mut app = window::App::new(services, event_loop.create_proxy());
     event_loop.run_app(&mut app)?;
-    match app.error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    app.error.map_or(Ok(()), Err)
 }

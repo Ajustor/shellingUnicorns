@@ -4,9 +4,33 @@
 // Pas de console noire derrière la fenêtre sous Windows, en release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use domain::config::Config;
+use domain::keys::Platform;
+use infrastructure::local_session::LocalSessionFactory;
+use infrastructure::shell_detector::SystemShellDetector;
+
+fn platform() -> Platform {
+    if cfg!(target_os = "macos") {
+        Platform::MacOs
+    } else if cfg!(windows) {
+        Platform::Windows
+    } else {
+        Platform::Linux
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     log::info!("shellingUnicorns {}", env!("CARGO_PKG_VERSION"));
-    presentation::run()?;
+    // La configuration TOML arrive au jalon 4 : les défauts d'ici là.
+    let config = Config::defaults(platform());
+    let services = presentation::Services {
+        sessions: Box::new(LocalSessionFactory {
+            scrollback: usize::try_from(config.scrollback).unwrap_or(usize::MAX),
+        }),
+        shells: Box::new(SystemShellDetector::default()),
+        config,
+    };
+    presentation::run(services)?;
     Ok(())
 }

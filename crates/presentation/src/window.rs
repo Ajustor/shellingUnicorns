@@ -12,7 +12,7 @@ use egui::{ViewportEvent, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowId};
 
@@ -22,7 +22,7 @@ use crate::gpu::{Acquired, Gpu};
 use crate::grid_renderer::GridRenderer;
 use crate::instances::{Frame, Quads};
 use crate::palette::TermPalette;
-use crate::{chrome, demo, PresentationError};
+use crate::{chrome, demo, PresentationError, Services};
 
 /// Délai au-delà duquel egui ne demande en fait pas de nouvelle image.
 const NO_REPAINT: Duration = Duration::from_secs(60 * 60);
@@ -44,14 +44,41 @@ fn font_pixels(scale_factor: f64) -> f32 {
     FONT_POINTS * 4.0 / 3.0 * scale_factor as f32
 }
 
+/// Ce que les sessions envoient à la boucle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserEvent {
+    /// Une session a changé (sortie, titre, fin du processus).
+    // Envoyé par le réveil des sessions, branché à la Task 5 du jalon 3c.
+    #[allow(dead_code)]
+    SessionChanged,
+}
+
 /// L'application, avant et après la création de la fenêtre.
-#[derive(Default)]
 pub struct App {
+    /// Les ports et la configuration, gardés jusqu'à l'ouverture de la
+    /// fenêtre.
+    // Lus quand le panneau est branché (Task 5 du jalon 3c).
+    #[allow(dead_code)]
+    services: Option<Services>,
+    #[allow(dead_code)]
+    proxy: EventLoopProxy<UserEvent>,
     running: Option<Running>,
     /// Quand dessiner la prochaine image, si elle est différée.
     next_repaint: Option<Instant>,
     /// La première erreur fatale, rendue par `run()` après la boucle.
     pub error: Option<PresentationError>,
+}
+
+impl App {
+    pub fn new(services: Services, proxy: EventLoopProxy<UserEvent>) -> Self {
+        Self {
+            services: Some(services),
+            proxy,
+            running: None,
+            next_repaint: None,
+            error: None,
+        }
+    }
 }
 
 /// La fenêtre ouverte et tout ce qui la dessine.
@@ -91,7 +118,7 @@ struct FrameOutcome {
     retry: bool,
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.running.is_some() {
             return;

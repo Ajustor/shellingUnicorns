@@ -25,6 +25,8 @@ log.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
+# Les faux des ports, pour les tests du panneau.
+application = { workspace = true, features = ["fakes"] }
 
 [lints]
 workspace = true
