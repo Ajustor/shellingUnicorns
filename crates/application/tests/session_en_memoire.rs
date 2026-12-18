@@ -1,0 +1,75 @@
+//! Fin du jalon 2 : ouvrir une session (fausse, en mémoire), y écrire,
+//! lire sa grille, la redimensionner, la voir se terminer.
+
+use std::sync::Arc;
+
+use application::fakes::{CountingNotify, FakeSessionFactory, FakeShellDetector};
+use application::grid::GridBuffer;
+use application::use_cases::open_session::OpenSession;
+use domain::grid::GridSize;
+use domain::profile::Profile;
+use domain::session::{should_close, CloseOnExit};
+
+#[test]
+fn une_session_en_memoire_de_bout_en_bout() {
+    let size = GridSize { cols: 20, rows: 3 };
+    let mut factory = FakeSessionFactory::default();
+    let detector = FakeShellDetector(vec![
+        Profile::new("pwsh", "pwsh.exe"),
+        Profile::new("cmd", "cmd.exe"),
+    ]);
+    let notify = Arc::new(CountingNotify::default());
+
+    let opened = match (OpenSession {
+        factory: &mut factory,
+        detector: &detector,
+    })
+    .execute(None, size, notify.clone())
+    {
+        Ok(opened) => opened,
+        Err(error) => panic!("la session devait s'ouvrir : {error}"),
+    };
+    assert_eq!(opened.profile.name, "pwsh");
+    let mut session = opened.session;
+
+    // Ce qu'on écrit revient dans la grille, et la présentation est prévenue.
+    session
+        .write(b"echo licorne\r\n")
+        .expect("la session accepte la saisie");
+    assert_eq!(notify.count(), 1);
+    let mut grid = GridBuffer::new(GridSize { cols: 1, rows: 1 });
+    session.snapshot_into(&mut grid);
+    assert_eq!(grid.size(), size);
+    assert_eq!(grid.row_text(0), "echo licorne");
+    assert_eq!((grid.cursor.row, grid.cursor.col), (1, 0));
+
+    // Quand les lignes débordent, on voit les dernières.
+    session
+        .write(b"un\ndeux\ntrois")
+        .expect("la session accepte la saisie");
+    session.snapshot_into(&mut grid);
+    assert_eq!(
+        [grid.row_text(0), grid.row_text(1), grid.row_text(2)],
+        ["un".to_string(), "deux".to_string(), "trois".to_string()]
+    );
+
+    // Redimensionner prévient la session ; l'instantané suit.
+    let larger = GridSize { cols: 40, rows: 5 };
+    session.resize(larger).expect("redimensionnement accepté");
+    session.snapshot_into(&mut grid);
+    assert_eq!(grid.size(), larger);
+    let handle = factory.last_handle().expect("une session ouverte");
+    assert_eq!(handle.size(), larger);
+
+    // Le titre demandé par le programme remonte.
+    handle.set_title("~/licornes");
+    assert_eq!(session.title().as_deref(), Some("~/licornes"));
+
+    // Le processus se termine : plus de saisie, et le panneau se ferme
+    // selon la règle.
+    assert_eq!(session.exit_status(), None);
+    handle.exit(0);
+    let status = session.exit_status().expect("un code de sortie");
+    assert!(should_close(CloseOnExit::OnSuccess, status));
+    assert!(session.write(b"x").is_err());
+}
