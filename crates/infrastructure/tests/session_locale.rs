@@ -334,6 +334,7 @@ fn un_mot_et_une_ligne_se_selectionnent_et_sont_marques() {
         kind: SelectKind::Word,
     });
     assert_eq!(session.selection_text().as_deref(), Some("ligne190"));
+    assert!(session.has_selection());
     let g = grid(session.as_ref());
     let selected = |c| {
         g.cell(row, c)

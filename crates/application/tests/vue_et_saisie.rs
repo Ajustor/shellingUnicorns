@@ -271,3 +271,18 @@ fn la_souris_et_le_focus_ne_touchent_pas_a_la_selection() {
     assert!(s.session.selection_text().is_some());
     assert_eq!(grid(s.session.as_ref()).scroll.offset, 1);
 }
+
+#[test]
+fn la_selection_existe_sans_lire_son_texte() {
+    let mut s = setup();
+    assert!(!s.session.has_selection());
+    s.session.select(SelectOp::Start {
+        at: at(1, 0),
+        kind: SelectKind::Simple,
+    });
+    assert!(!s.session.has_selection(), "un clic seul : vide");
+    s.session.select(SelectOp::Extend(at(1, 1)));
+    assert!(s.session.has_selection());
+    s.session.send_key(&key('x')).expect("touche");
+    assert!(!s.session.has_selection());
+}

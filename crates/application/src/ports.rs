@@ -55,6 +55,8 @@ pub trait TerminalSession: Send {
     /// ligne retirés), ou `None` si rien n'est sélectionné (une sélection
     /// vide n'en est pas une).
     fn selection_text(&self) -> Option<String>;
+    /// Une sélection non vide existe (sans en construire le texte).
+    fn has_selection(&self) -> bool;
     /// Un événement souris pour l'application, encodé selon les modes ;
     /// rien si les modes ne le demandent pas. Ne bloque jamais.
     fn send_mouse(&mut self, input: &MouseInput) -> Result<(), SessionError>;

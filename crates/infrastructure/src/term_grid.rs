@@ -237,6 +237,13 @@ pub(crate) fn select<L>(term: &mut Term<L>, op: SelectOp) {
     }
 }
 
+/// Une sélection non vide existe (son étendue se calcule, sans le texte).
+pub(crate) fn has_selection<L>(term: &Term<L>) -> bool {
+    term.selection
+        .as_ref()
+        .is_some_and(|selection| selection.to_range(term).is_some())
+}
+
 /// Le texte sélectionné, lignes jointes par `\n`, sans blancs de fin de
 /// ligne (alacritty en garde quand des cellules colorées les portent) ni
 /// retour final (alacritty en ajoute un aux sélections de lignes). `None`
@@ -608,6 +615,7 @@ mod tests {
             },
         );
         assert_eq!(selection_text(&t).as_deref(), Some("deux"));
+        assert!(has_selection(&t));
         let grid = grid_of(&t);
         let selected = |c| {
             grid.cell(0, c)
@@ -643,6 +651,7 @@ mod tests {
             },
         );
         assert_eq!(selection_text(&t), None);
+        assert!(!has_selection(&t));
         assert!(!grid_of(&t)
             .cells()
             .iter()

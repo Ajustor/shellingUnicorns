@@ -358,6 +358,12 @@ impl TerminalSession for FakeSession {
         lock(&self.screen).selected_text()
     }
 
+    fn has_selection(&self) -> bool {
+        lock(&self.screen)
+            .selection
+            .is_some_and(|s| s.ordered().is_some())
+    }
+
     fn send_mouse(&mut self, input: &MouseInput) -> Result<(), SessionError> {
         self.record(FakeInput::Mouse(*input))
     }

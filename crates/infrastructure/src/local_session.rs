@@ -27,7 +27,8 @@ use domain::vt::{
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
 use crate::term_grid::{
-    modes, pack_modes, scroll, select, selection_text, snapshot, unpack_modes, TermDims,
+    has_selection, modes, pack_modes, scroll, select, selection_text, snapshot, unpack_modes,
+    TermDims,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -429,6 +430,10 @@ impl TerminalSession for LocalSession {
 
     fn selection_text(&self) -> Option<String> {
         selection_text(&self.term.lock())
+    }
+
+    fn has_selection(&self) -> bool {
+        has_selection(&self.term.lock())
     }
 
     /// Ne touche ni à la vue ni à la sélection.
