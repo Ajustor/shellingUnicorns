@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use application::grid::GridBuffer;
 use application::ports::{Clipboard, Notify};
+use domain::config::FONT_SIZE_RANGE;
 use domain::grid::{CellSize, GridSize};
 use domain::keys::{Action, Key, KeyBindings, Mods, NamedKey};
 use domain::view::{Scroll, SelectOp};
@@ -30,7 +31,8 @@ use crate::grid_renderer::GridRenderer;
 use crate::instances::{Frame, Quads};
 use crate::keymap::{self, KeyParts, Route};
 use crate::mouse::{
-    on_resize_edge, Command, GridGeometry, Pointer, PointerSettings, WheelAccumulator, WheelDelta,
+    on_resize_edge, route_wheel, Command, GridGeometry, NotchAccumulator, Pointer, PointerSettings,
+    WheelAccumulator, WheelDelta, WheelOutcome,
 };
 use crate::palette::TermPalette;
 use crate::pane::{Pane, PaneEvent, PaneState};
@@ -53,6 +55,19 @@ const ATLAS_MAX_SIZE: u32 = 2048;
 /// × 4/3 (convention 96 ppp des terminaux) × facteur d'échelle de l'écran.
 fn font_pixels(points: f32, scale_factor: f64) -> f32 {
     points * 4.0 / 3.0 * scale_factor as f32
+}
+
+/// La taille de la police après `action` : un point de plus ou de moins,
+/// dans les bornes de la configuration, ou `default` (celle de la
+/// configuration). Les autres actions la laissent.
+fn next_font_size(current: f32, action: Action, default: f32) -> f32 {
+    let (min, max) = (*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end());
+    match action {
+        Action::FontLarger => (current + 1.0).clamp(min, max),
+        Action::FontSmaller => (current - 1.0).clamp(min, max),
+        Action::FontReset => default.clamp(min, max),
+        _ => current,
+    }
 }
 
 /// Ce que les sessions envoient à la boucle.
@@ -103,8 +118,10 @@ struct Running {
     last_frame: Option<Instant>,
     /// Images dessinées depuis l'ouverture (journal de debug).
     frames: u64,
-    /// La taille de la police, en points (configuration).
+    /// La taille de la police, en points (Ctrl+= / Ctrl+- la changent).
     font_points: f32,
+    /// La taille de la configuration (Ctrl+0 y revient).
+    default_font_points: f32,
     /// La police à la taille de l'écran actuel.
     rasterizer: Rasterizer,
     atlas: GlyphAtlas,
@@ -127,6 +144,8 @@ struct Running {
     /// L'aiguillage de la souris sur la grille.
     pointer: Pointer,
     wheel: WheelAccumulator,
+    /// Les crans de Ctrl+molette (taille de la police).
+    font_notches: NotchAccumulator,
     /// La dernière position du pointeur (pixels physiques).
     cursor_px: Option<[f32; 2]>,
     /// Les pixels par point de la dernière image.
@@ -495,6 +514,7 @@ impl Running {
             last_frame: None,
             frames: 0,
             font_points,
+            default_font_points: font_points,
             rasterizer,
             atlas,
             atlas_max,
@@ -511,6 +531,7 @@ impl Running {
                 right_click_paste: config.right_click_paste,
             }),
             wheel: WheelAccumulator::default(),
+            font_notches: NotchAccumulator::default(),
             cursor_px: None,
             pixels_per_point,
             modifiers: ModifiersState::empty(),
@@ -532,12 +553,30 @@ impl Running {
         match Rasterizer::new(EMBEDDED, font_pixels(self.font_points, scale_factor)) {
             Ok(rasterizer) => {
                 self.rasterizer = rasterizer;
+                // Un nouvel atlas : ni les glyphes, ni les « rien à
+                // dessiner », ni les refus ne valent à la nouvelle taille.
                 self.atlas = GlyphAtlas::new(ATLAS_SIZE, self.atlas_max);
-                // Les quads pointent dans l'ancien atlas.
+                // Les quads pointent dans l'ancien atlas ; la taille de la
+                // grille (et du PTY) suit à la prochaine image.
                 self.quads_stale = true;
             }
             Err(error) => log::error!("police à l'échelle {scale_factor} : {error}"),
         }
+    }
+
+    /// Change la taille de la police (en points) : même chemin qu'un
+    /// changement d'échelle de l'écran. Rend `true` si elle a changé.
+    fn set_font_points(&mut self, points: f32) -> bool {
+        if points == self.font_points {
+            return false;
+        }
+        self.font_points = points;
+        self.rescale(self.window.scale_factor());
+        log::info!(
+            "police : {points} pt, cellule {:?}",
+            self.rasterizer.metrics()
+        );
+        true
     }
 
     /// Relit la fréquence de l'écran de la fenêtre : toujours si `force`,
@@ -682,12 +721,33 @@ impl Running {
             MouseScrollDelta::LineDelta(_, y) => WheelDelta::Lines(y),
             MouseScrollDelta::PixelDelta(p) => WheelDelta::Pixels(p.y as f32),
         };
-        let lines = self.wheel.lines(delta, geometry.cell[1]);
         let mods = keymap::mods(self.modifiers);
-        let commands = self
-            .pointer
-            .wheel(lines, geometry.cell_at(pos), mods, self.pane.modes());
-        self.run_mouse(commands);
+        let outcome = route_wheel(
+            delta,
+            mods,
+            cfg!(target_os = "macos"),
+            geometry.cell_at(pos),
+            self.pane.modes(),
+            geometry.cell[1],
+            (&mut self.pointer, &mut self.wheel, &mut self.font_notches),
+        );
+        match outcome {
+            WheelOutcome::Grid(commands) => self.run_mouse(commands),
+            WheelOutcome::FontSteps(steps) => {
+                let action = if steps > 0 {
+                    Action::FontLarger
+                } else {
+                    Action::FontSmaller
+                };
+                let mut points = self.font_points;
+                for _ in 0..steps.unsigned_abs() {
+                    points = next_font_size(points, action, self.default_font_points);
+                }
+                if self.set_font_points(points) {
+                    self.window.request_redraw();
+                }
+            }
+        }
         true
     }
 
@@ -735,8 +795,13 @@ impl Running {
             Action::ScrollPageDown => self.pane.scroll(Scroll::PageDown),
             Action::ScrollToTop => self.pane.scroll(Scroll::Top),
             Action::ScrollToBottom => self.pane.scroll(Scroll::Bottom),
-            Action::FontLarger | Action::FontSmaller | Action::FontReset | Action::OpenSettings => {
+            Action::FontLarger | Action::FontSmaller | Action::FontReset => {
+                let points = next_font_size(self.font_points, action, self.default_font_points);
+                if self.set_font_points(points) {
+                    self.window.request_redraw();
+                }
             }
+            Action::OpenSettings => {}
         }
     }
 
@@ -1066,6 +1131,23 @@ mod tests {
         assert_eq!(font_pixels(12.0, 1.0), 16.0);
         assert_eq!(font_pixels(12.0, 1.5), 24.0);
         assert_eq!(font_pixels(13.5, 2.0), 36.0);
+    }
+
+    #[rstest::rstest]
+    #[case(12.0, Action::FontLarger, 13.0)]
+    #[case(12.0, Action::FontSmaller, 11.0)]
+    #[case(72.0, Action::FontLarger, 72.0)]
+    #[case(71.5, Action::FontLarger, 72.0)]
+    #[case(6.0, Action::FontSmaller, 6.0)]
+    #[case(6.5, Action::FontSmaller, 6.0)]
+    #[case(30.0, Action::FontReset, 14.0)]
+    #[case(30.0, Action::Copy, 30.0)]
+    fn la_taille_suivante_de_la_police(
+        #[case] current: f32,
+        #[case] action: Action,
+        #[case] expected: f32,
+    ) {
+        assert_eq!(next_font_size(current, action, 14.0), expected);
     }
 
     #[test]

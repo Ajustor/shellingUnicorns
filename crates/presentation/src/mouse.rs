@@ -143,6 +143,71 @@ impl WheelAccumulator {
     }
 }
 
+/// Où va la molette : la taille de la police (Ctrl, Cmd sous macOS) ou la
+/// grille (défilement, flèches, application).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelTarget {
+    FontSize,
+    Grid,
+}
+
+pub fn wheel_target(mods: Mods, macos: bool) -> WheelTarget {
+    let zoom = if macos { mods.logo } else { mods.ctrl };
+    if zoom {
+        WheelTarget::FontSize
+    } else {
+        WheelTarget::Grid
+    }
+}
+
+/// Transforme la molette en crans entiers (taille de la police : un cran,
+/// un point) ; au pavé tactile, un cran vaut `LINES_PER_NOTCH` lignes.
+#[derive(Debug, Default)]
+pub struct NotchAccumulator {
+    lines: WheelAccumulator,
+}
+
+impl NotchAccumulator {
+    pub fn notches(&mut self, delta: WheelDelta, cell_height: f32) -> i32 {
+        // Des « lignes » d'un cran de haut : le reste attend.
+        let delta = match delta {
+            WheelDelta::Lines(notches) => WheelDelta::Lines(notches / LINES_PER_NOTCH),
+            WheelDelta::Pixels(px) => WheelDelta::Pixels(px / LINES_PER_NOTCH),
+        };
+        self.lines.lines(delta, cell_height)
+    }
+}
+
+/// Ce qu'un mouvement de molette sur la grille demande.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WheelOutcome {
+    /// Changer la taille de la police de tant de points (positif : plus
+    /// grand).
+    FontSteps(i32),
+    /// Les commandes de la grille.
+    Grid(Vec<Command>),
+}
+
+/// L'aiguillage complet de la molette : Ctrl (Cmd) d'abord, avant même le
+/// mode souris de l'application ; sinon le pointeur.
+pub fn route_wheel(
+    delta: WheelDelta,
+    mods: Mods,
+    macos: bool,
+    at: ViewPoint,
+    modes: TermModes,
+    cell_height: f32,
+    (pointer, wheel, notches): (&mut Pointer, &mut WheelAccumulator, &mut NotchAccumulator),
+) -> WheelOutcome {
+    match wheel_target(mods, macos) {
+        WheelTarget::FontSize => WheelOutcome::FontSteps(notches.notches(delta, cell_height)),
+        WheelTarget::Grid => {
+            let lines = wheel.lines(delta, cell_height);
+            WheelOutcome::Grid(pointer.wheel(lines, at, mods, modes))
+        }
+    }
+}
+
 /// Les réglages de la souris (configuration).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PointerSettings {
@@ -810,5 +875,78 @@ mod tests {
         assert_eq!(wheel.lines(WheelDelta::Pixels(10.0), 16.0), 0);
         assert_eq!(wheel.lines(WheelDelta::Pixels(-10.0), 16.0), 0);
         assert_eq!(wheel.lines(WheelDelta::Pixels(-6.0), 16.0), -1);
+    }
+
+    #[rstest]
+    #[case::ctrl(Mods::CTRL, false, WheelTarget::FontSize)]
+    #[case::ctrl_maj(Mods::CTRL_SHIFT, false, WheelTarget::FontSize)]
+    #[case::rien(Mods::NONE, false, WheelTarget::Grid)]
+    #[case::maj(Mods::SHIFT, false, WheelTarget::Grid)]
+    #[case::cmd_macos(Mods { logo: true, ..Mods::NONE }, true, WheelTarget::FontSize)]
+    #[case::ctrl_macos(Mods::CTRL, true, WheelTarget::Grid)]
+    #[case::logo_ailleurs(Mods { logo: true, ..Mods::NONE }, false, WheelTarget::Grid)]
+    fn ctrl_molette_change_la_taille_de_la_police(
+        #[case] mods: Mods,
+        #[case] macos: bool,
+        #[case] target: WheelTarget,
+    ) {
+        assert_eq!(wheel_target(mods, macos), target);
+    }
+
+    /// Avec Ctrl, la molette ne va ni à l'application (souris suivie) ni à
+    /// l'historique : l'aiguillage ne voit jamais l'événement.
+    #[test]
+    fn ctrl_molette_ne_part_pas_a_l_application() {
+        let modes = TermModes {
+            mouse: MouseTracking::Click,
+            ..TermModes::default()
+        };
+        let mut pointer = Pointer::new(PointerSettings::default());
+        let mut wheel = WheelAccumulator::default();
+        let mut notches = NotchAccumulator::default();
+        let commands = route_wheel(
+            WheelDelta::Lines(1.0),
+            Mods::CTRL,
+            false,
+            vp(0, 0, Side::Left),
+            modes,
+            16.0,
+            (&mut pointer, &mut wheel, &mut notches),
+        );
+        assert_eq!(commands, WheelOutcome::FontSteps(1));
+        let commands = route_wheel(
+            WheelDelta::Lines(-2.0),
+            Mods::CTRL,
+            false,
+            vp(0, 0, Side::Left),
+            modes,
+            16.0,
+            (&mut pointer, &mut wheel, &mut notches),
+        );
+        assert_eq!(commands, WheelOutcome::FontSteps(-2));
+        // Sans Ctrl : à l'application.
+        let commands = route_wheel(
+            WheelDelta::Lines(1.0),
+            Mods::NONE,
+            false,
+            vp(0, 0, Side::Left),
+            modes,
+            16.0,
+            (&mut pointer, &mut wheel, &mut notches),
+        );
+        assert!(
+            matches!(commands, WheelOutcome::Grid(ref c) if matches!(c[..], [Command::Report(_)]))
+        );
+    }
+
+    #[test]
+    fn un_cran_est_un_point_meme_au_pave_tactile() {
+        let mut notches = NotchAccumulator::default();
+        // Un cran = 3 lignes de 16 px au pavé tactile.
+        assert_eq!(notches.notches(WheelDelta::Pixels(20.0), 16.0), 0);
+        assert_eq!(notches.notches(WheelDelta::Pixels(30.0), 16.0), 1);
+        assert_eq!(notches.notches(WheelDelta::Lines(0.5), 16.0), 0);
+        assert_eq!(notches.notches(WheelDelta::Lines(0.5), 16.0), 1);
+        assert_eq!(notches.notches(WheelDelta::Lines(-1.0), 16.0), -1);
     }
 }
