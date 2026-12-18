@@ -29,6 +29,7 @@ use crate::instances::{Frame, Quads};
 use crate::keymap::{self, KeyParts};
 use crate::palette::TermPalette;
 use crate::pane::{Pane, PaneEvent, PaneState};
+use crate::timing::Steps;
 use crate::wake::Wake;
 use crate::{chrome, PresentationError, Services};
 
@@ -130,6 +131,13 @@ struct Running {
     ime_area: Option<([i32; 2], [u32; 2])>,
     /// Le titre donné à la fenêtre.
     title: String,
+    /// Les étapes du démarrage (journal `debug`).
+    steps: Steps,
+    /// Une image avec du texte du shell a été dessinée (fin de la mesure
+    /// du démarrage).
+    text_shown: bool,
+    /// La grille de cette image a du texte pour la première fois.
+    text_pending: bool,
 }
 
 /// Ce qu'une image demande à la boucle.
@@ -292,6 +300,8 @@ impl Running {
         services: Services,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Result<Self, PresentationError> {
+        let mut steps = Steps::new(services.started);
+        steps.mark("boucle prête");
         let attributes = Window::default_attributes()
             .with_title("shellingUnicorns")
             .with_decorations(false)
@@ -301,7 +311,8 @@ impl Running {
         // Directement, pas par egui-winit : il ne la change que quand un
         // champ de texte d'egui prend ou perd le focus (aucun ici).
         window.set_ime_allowed(true);
-        let gpu = Gpu::new(Arc::clone(&window))?;
+        steps.mark("fenêtre créée");
+        let gpu = Gpu::new(Arc::clone(&window), &mut steps)?;
 
         let ctx = egui::Context::default();
         // Ctrl +/− sont des raccourcis du terminal (taille de la police au
@@ -312,6 +323,7 @@ impl Running {
             &unicorns_ui::Palettes::family(),
             egui::ThemePreference::System,
         );
+        steps.mark("egui + unicorns_ui::install");
         let max_texture_side = gpu.device.limits().max_texture_dimension_2d as usize;
         let egui = egui_winit::State::new(
             ctx,
@@ -321,16 +333,20 @@ impl Running {
             window.theme(),
             Some(max_texture_side),
         );
+        steps.mark("egui_winit::State");
         let renderer = egui_wgpu::Renderer::new(
             &gpu.device,
             gpu.config.format,
             egui_wgpu::RendererOptions::default(),
         );
+        steps.mark("egui_wgpu::Renderer");
         let mut viewport = ViewportInfo::default();
         egui_winit::update_viewport_info(&mut viewport, egui.egui_ctx(), &window, true);
         let monitor = window.current_monitor();
         let frame_interval = frame_interval(monitor.as_ref());
+        steps.mark("écran");
         let rasterizer = Rasterizer::new(EMBEDDED, font_pixels(window.scale_factor()))?;
+        steps.mark("police");
         log::info!(
             "police : {} px, cellule {:?}",
             rasterizer.px(),
@@ -339,6 +355,7 @@ impl Running {
         let atlas_max = ATLAS_MAX_SIZE.min(gpu.device.limits().max_texture_dimension_2d);
         let atlas = GlyphAtlas::new(ATLAS_SIZE, atlas_max);
         let grid_renderer = GridRenderer::new(&gpu.device, gpu.config.format, atlas.size());
+        steps.mark("GridRenderer");
 
         let wake = Arc::new(Wake::new(move || {
             // La boucle est fermée : plus personne à réveiller.
@@ -348,6 +365,7 @@ impl Running {
             sessions,
             shells,
             config,
+            ..
         } = services;
         let pane = Pane::new(
             sessions,
@@ -383,6 +401,9 @@ impl Running {
             grid_size: None,
             ime_area: None,
             title: String::new(),
+            steps,
+            text_shown: false,
+            text_pending: false,
         })
     }
 
@@ -477,6 +498,9 @@ impl Running {
         }
         let mut grid_area = egui::Rect::NOTHING;
         let output = ctx.run_ui(input, |ui| grid_area = chrome::ui(ui, &chrome_state));
+        if self.frames == 1 {
+            self.steps.mark("image 1 : egui");
+        }
         self.egui
             .handle_platform_output(&self.window, output.platform_output);
 
@@ -507,7 +531,22 @@ impl Running {
         if self.prepare_grid(grid_area, pixels_per_point) == PaneEvent::Close {
             close = true;
         }
+        if self.frames == 1 {
+            self.steps.mark("image 1 : grille");
+        }
         let retry = self.paint(output.textures_delta, &primitives, pixels_per_point);
+        if self.frames == 1 {
+            self.steps.mark("image 1 : présentée");
+        }
+        if self.text_pending && !retry {
+            self.text_pending = false;
+            self.text_shown = true;
+            self.steps.mark("première image avec le texte du shell");
+            log::info!(
+                "shell affiché en {:.0} ms",
+                self.steps.total().as_secs_f64() * 1000.0
+            );
+        }
 
         FrameOutcome {
             close,
@@ -562,6 +601,9 @@ impl Running {
             // redemandera un réveil.
             self.wake.consumed();
             event = self.pane.refresh(&mut self.grid);
+            if !self.text_shown && self.grid.cells().iter().any(|cell| cell.ch != ' ') {
+                self.text_pending = true;
+            }
             let frame = Frame {
                 origin,
                 metrics,

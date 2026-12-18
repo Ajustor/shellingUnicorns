@@ -11,6 +11,7 @@ mod instances;
 mod keymap;
 mod palette;
 mod pane;
+mod timing;
 mod wake;
 mod window;
 
@@ -37,6 +38,8 @@ pub struct Services {
     pub sessions: Box<dyn application::ports::SessionFactory>,
     pub shells: Box<dyn application::ports::ShellDetector>,
     pub config: domain::config::Config,
+    /// Le début du processus (mesure du démarrage).
+    pub started: std::time::Instant,
 }
 
 /// Ouvre la fenêtre et rend la main quand elle est fermée.

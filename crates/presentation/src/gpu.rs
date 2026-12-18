@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use winit::window::Window;
 
+use crate::timing::Steps;
+
 /// Ce qui empêche d'obtenir un GPU pour la fenêtre.
 #[derive(Debug, thiserror::Error)]
 pub enum GpuError {
@@ -45,22 +47,26 @@ impl Gpu {
     /// Ouvre le GPU pour `window` et configure sa surface à la taille de la
     /// fenêtre. Mode de présentation : `Mailbox` si disponible (latence
     /// faible sans déchirure), sinon `Fifo` (toujours disponible).
-    pub fn new(window: Arc<Window>) -> Result<Self, GpuError> {
+    pub fn new(window: Arc<Window>, steps: &mut Steps) -> Result<Self, GpuError> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
                 Box::new(Arc::clone(&window)),
             ));
+        steps.mark("instance wgpu");
         let size = window.inner_size();
         let surface = instance.create_surface(Arc::clone(&window))?;
+        steps.mark("surface créée");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: false,
             compatible_surface: Some(&surface),
             ..Default::default()
         }))?;
+        steps.mark("adaptateur");
         log::info!("adaptateur GPU : {:?}", adapter.get_info());
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+        steps.mark("device");
         // Par défaut, wgpu panique sur ces erreurs : on les journalise.
         device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
             log::error!("erreur wgpu : {error}");
@@ -100,6 +106,7 @@ impl Gpu {
         );
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
+        steps.mark("surface configurée");
 
         Ok(Self {
             instance,
