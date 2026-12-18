@@ -124,6 +124,7 @@ impl Pane {
         if self.size == Some(size) {
             return;
         }
+        log::debug!("taille de la grille : {} × {}", size.cols, size.rows);
         self.size = Some(size);
         if self.state == PaneState::Waiting {
             self.open();
