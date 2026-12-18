@@ -14,6 +14,8 @@
 
 **Fini quand :** tous les tests passent (domaine et application), la couverture du domaine dépasse 90 % (`cargo llvm-cov -p domain --fail-under-lines 90` en CI), et `application/tests/session_en_memoire.rs` ouvre une fausse session, y écrit et lit sa grille.
 
+**État du plan :** les blocs de code ci-dessous sont la première version, exécutée puis corrigée après relecture (commits `4d3b204` à `16d4343` : raccourcis en listes par action, conflits, thèmes en plus, ANSI 8, `Pick`, jeton `Downloaded`…). Le code de la branche fait foi.
+
 **Notes pour la suite :** ce que la relecture du jalon 2 a relevé pour les jalons 3 et 4 est dans `docs/superpowers/notes-jalons-3-4.md`.
 
 **Limites connues, laissées au jalon 3 (ne pas les signaler en relecture, ne pas les construire ici) :** le contrat `TerminalSession`/`GridBuffer` sera complété quand l'API d'`alacritty_terminal` sera en main.
