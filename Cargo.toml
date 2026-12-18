@@ -55,3 +55,8 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+# L'index de couverture des polices lit des centaines de cmap au chargement :
+# ttf-parser sans optimisation y passe ~10 s en debug (90 ms en release).
+[profile.dev.package.ttf-parser]
+opt-level = 3

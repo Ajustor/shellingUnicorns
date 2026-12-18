@@ -4,6 +4,9 @@
 //! Les fichiers ne sont jamais copiés : fontdb les projette en mémoire le
 //! temps d'une lecture (`with_face_data`). La projection durable
 //! (`make_shared_face_data`) est `unsafe`, interdit dans nos crates.
+//! La couverture de chaque face (sa cmap, en plages de codes) est indexée
+//! une fois au chargement, hors du fil de l'interface : `covering` ne
+//! touche plus aucun fichier.
 
 use domain::unicode::private_use;
 use std::collections::{HashMap, HashSet};
@@ -54,8 +57,90 @@ pub struct FontdbFonts {
     covering: Mutex<HashMap<char, Option<ID>>>,
     /// Les identifiants donnés par le port.
     ids: Vec<ID>,
-    /// Lectures de cmap faites (mesure, tests).
+    /// La couverture de chaque face : ses codes en plages triées, fusionnées.
+    coverage: HashMap<ID, Box<[(u32, u32)]>>,
+    /// Faces consultées dans l'index (mesure, tests).
     cmap_checks: AtomicUsize,
+    /// Lectures des octets d'une police (index au chargement, `with_data`).
+    data_reads: AtomicUsize,
+}
+
+/// Accumule des codes en plages ; rapide quand ils arrivent dans l'ordre
+/// (cas d'une cmap), juste sinon.
+#[derive(Default)]
+struct RangeBuilder {
+    ranges: Vec<(u32, u32)>,
+}
+
+impl RangeBuilder {
+    fn push(&mut self, code: u32) {
+        match self.ranges.last_mut() {
+            Some((start, end)) if code >= *start && code <= end.saturating_add(1) => {
+                *end = (*end).max(code);
+            }
+            _ => self.ranges.push((code, code)),
+        }
+    }
+
+    /// Les plages triées, chevauchements et contiguïtés fusionnés.
+    fn finish(mut self) -> Vec<(u32, u32)> {
+        self.ranges.sort_unstable();
+        let mut out: Vec<(u32, u32)> = Vec::with_capacity(self.ranges.len());
+        for (start, end) in self.ranges {
+            match out.last_mut() {
+                Some((_, last)) if start <= last.saturating_add(1) => *last = (*last).max(end),
+                _ => out.push((start, end)),
+            }
+        }
+        out.shrink_to_fit();
+        out
+    }
+}
+
+/// Des codes (dans le désordre, répétés) en plages `[début, fin]` triées et
+/// fusionnées.
+#[cfg(test)]
+fn ranges(codes: Vec<u32>) -> Vec<(u32, u32)> {
+    let mut builder = RangeBuilder::default();
+    for code in codes {
+        builder.push(code);
+    }
+    builder.finish()
+}
+
+/// `code` est dans l'une des plages (recherche dichotomique).
+fn covers(ranges: &[(u32, u32)], code: u32) -> bool {
+    let i = ranges.partition_point(|&(_, end)| end < code);
+    ranges.get(i).is_some_and(|&(start, _)| start <= code)
+}
+
+/// Les plages de codes Unicode qu'une face associe à un vrai glyphe, lues
+/// dans sa meilleure sous-table Unicode (format 12, complet, plutôt que 4).
+fn face_ranges(data: &[u8], index: u32) -> Vec<(u32, u32)> {
+    let mut builder = RangeBuilder::default();
+    let Ok(face) = ttf_parser::Face::parse(data, index) else {
+        return Vec::new();
+    };
+    let Some(cmap) = face.tables().cmap else {
+        return Vec::new();
+    };
+    let full = |s: &ttf_parser::cmap::Subtable<'_>| {
+        matches!(s.format, ttf_parser::cmap::Format::SegmentedCoverage(_))
+    };
+    let unicode: Vec<_> = cmap
+        .subtables
+        .into_iter()
+        .filter(|s| s.is_unicode())
+        .collect();
+    let best = unicode.iter().find(|s| full(s)).or_else(|| unicode.first());
+    if let Some(subtable) = best {
+        subtable.codepoints(|code| {
+            if subtable.glyph_index(code).is_some_and(|glyph| glyph.0 != 0) {
+                builder.push(code);
+            }
+        });
+    }
+    builder.finish()
 }
 
 impl FontdbFonts {
@@ -107,15 +192,43 @@ impl FontdbFonts {
             .collect();
         let nerd: HashSet<ID> = private_order.iter().copied().collect();
         private_order.extend(order.iter().copied().filter(|id| !nerd.contains(id)));
-        let ids = db.faces().map(|face| face.id).collect();
+        let ids: Vec<ID> = db.faces().map(|face| face.id).collect();
+        let started = Instant::now();
+        let data_reads = AtomicUsize::new(0);
+        let coverage: HashMap<ID, Box<[(u32, u32)]>> = ids
+            .iter()
+            .map(|&id| {
+                data_reads.fetch_add(1, Ordering::Relaxed);
+                let ranges = db.with_face_data(id, face_ranges).unwrap_or_default();
+                (id, ranges.into_boxed_slice())
+            })
+            .collect();
+        let count: usize = coverage.values().map(|r| r.len()).sum();
+        log::info!(
+            "index de couverture : {count} plages ({} Kio) en {:.0} ms",
+            count * std::mem::size_of::<(u32, u32)>() / 1024,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
         Self {
             db,
             order,
             private_order,
             covering: Mutex::new(HashMap::new()),
             ids,
+            coverage,
             cmap_checks: AtomicUsize::new(0),
+            data_reads,
         }
+    }
+
+    /// Les lectures d'octets de police faites jusqu'ici.
+    pub fn data_reads(&self) -> usize {
+        self.data_reads.load(Ordering::Relaxed)
+    }
+
+    /// Le nombre de plages de l'index de couverture.
+    pub fn index_ranges(&self) -> usize {
+        self.coverage.values().map(|r| r.len()).sum()
     }
 
     /// Le nombre de faces connues.
@@ -153,17 +266,12 @@ impl FontdbFonts {
         })
     }
 
-    /// La face `id` contient `ch` (lecture de sa cmap).
+    /// La face `id` contient `ch` (d'après l'index, sans lecture).
     fn contains(&self, id: ID, ch: char) -> bool {
         self.cmap_checks.fetch_add(1, Ordering::Relaxed);
-        self.db
-            .with_face_data(id, |data, index| {
-                ttf_parser::Face::parse(data, index)
-                    .ok()
-                    .and_then(|face| face.glyph_index(ch))
-                    .is_some()
-            })
-            .unwrap_or(false)
+        self.coverage
+            .get(&id)
+            .is_some_and(|ranges| covers(ranges, u32::from(ch)))
     }
 }
 
@@ -231,6 +339,7 @@ impl SystemFonts for FontdbFonts {
         let Some(&id) = usize::try_from(face.id).ok().and_then(|i| self.ids.get(i)) else {
             return false;
         };
+        self.data_reads.fetch_add(1, Ordering::Relaxed);
         self.db
             .with_face_data(id, |data, index| read(data, index))
             .is_some()
@@ -331,6 +440,40 @@ mod tests {
         let after_hit = fonts.cmap_checks();
         fonts.covering('A');
         assert_eq!(fonts.cmap_checks(), after_hit);
+    }
+
+    /// La couverture est indexée au chargement (une lecture par face) :
+    /// les recherches ne relisent plus aucun fichier.
+    #[test]
+    fn la_couverture_est_indexee_au_chargement() {
+        let fonts = fonts(
+            &[
+                ("Arial", 400, Style::Normal),
+                ("Calibri", 400, Style::Normal),
+            ],
+            &[],
+        );
+        let after_load = fonts.data_reads();
+        assert_eq!(after_load, 2, "une lecture par face au chargement");
+        assert!(fonts.covering('A').is_some());
+        assert!(fonts.covering('\u{E0A0}').is_some(), "Powerline");
+        assert!(fonts.covering('─').is_some());
+        assert_eq!(fonts.covering('漢'), None);
+        assert_eq!(fonts.covering('\u{10FFFD}'), None);
+        assert_eq!(fonts.data_reads(), after_load, "aucun fichier relu");
+        assert!(fonts.index_ranges() > 0);
+    }
+
+    #[test]
+    fn les_codes_deviennent_des_plages_fusionnees() {
+        assert_eq!(
+            ranges(vec![5, 1, 2, 3, 3, 9, 10, 7]),
+            vec![(1, 3), (5, 5), (7, 7), (9, 10)]
+        );
+        assert_eq!(ranges(Vec::new()), Vec::new());
+        let index = ranges(vec![1, 2, 3, 10]);
+        assert!(covers(&index, 2) && covers(&index, 10));
+        assert!(!covers(&index, 0) && !covers(&index, 4) && !covers(&index, 11));
     }
 
     #[test]
