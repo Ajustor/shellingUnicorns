@@ -3,10 +3,10 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -20,7 +20,7 @@ use application::ports::{Notify, SessionFactory, TerminalSession};
 use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
-use domain::vt::{encode_key, KeyInput};
+use domain::vt::{encode_key, KeyInput, TermModes};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
 use crate::term_grid::{modes, snapshot, TermDims};
@@ -29,11 +29,48 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Paquets lus d'avance au plus (64 Kio chacun) : au-delà, le lecteur attend.
+/// Taille d'une lecture du PTY.
+const READ_CHUNK: usize = 16 * 1024;
+/// Paquets lus d'avance au plus : au-delà, le lecteur attend (et le
+/// programme avec lui), la mémoire ne grossit pas.
 const READ_QUEUE: usize = 8;
-/// Octets analysés au plus par prise du verrou du `Term`, pour que la
-/// présentation puisse copier la grille même pendant un flot continu.
-const MAX_BYTES_PER_LOCK: usize = 1024 * 1024;
+/// Octets analysés au plus par prise du verrou du `Term` (ce que la file
+/// peut contenir), pour que la présentation puisse copier la grille même
+/// pendant un flot continu.
+const MAX_BYTES_PER_LOCK: usize = READ_CHUNK * READ_QUEUE;
+
+/// Du lecteur (ou de la session) au fil d'analyse.
+enum Chunk {
+    Bytes(Vec<u8>),
+    /// La session se ferme : le fil d'analyse s'arrête sans attendre la fin
+    /// de fichier (qu'un orphelin gardant le PTY retarderait sans fin).
+    Stop,
+}
+
+/// Ce que le fil d'analyse partage avec la session, sans le verrou du `Term`.
+#[derive(Debug, Default)]
+struct ParserShared {
+    /// Arrêt demandé, vu après chaque paquet (quand `Stop` ne trouve pas de
+    /// place dans une file pleine).
+    stop: AtomicBool,
+    /// Les modes du terminal publiés après chaque paquet, lus par `send_key`.
+    modes: AtomicU8,
+}
+
+const APP_CURSOR: u8 = 1;
+
+impl ParserShared {
+    fn publish(&self, modes: TermModes) {
+        let bits = if modes.app_cursor { APP_CURSOR } else { 0 };
+        self.modes.store(bits, Ordering::Release);
+    }
+
+    fn modes(&self) -> TermModes {
+        TermModes {
+            app_cursor: self.modes.load(Ordering::Acquire) & APP_CURSOR != 0,
+        }
+    }
+}
 
 fn pty_size(size: GridSize) -> PtySize {
     PtySize {
@@ -140,9 +177,16 @@ impl SessionFactory for LocalSessionFactory {
             listener,
         )));
 
-        let (bytes, bytes_rx) = mpsc::sync_channel::<Vec<u8>>(READ_QUEUE);
-        spawn_reader(reader, bytes);
-        spawn_parser(Arc::clone(&term), bytes_rx, Arc::clone(&notify));
+        let (chunks, chunks_rx) = mpsc::sync_channel::<Chunk>(READ_QUEUE);
+        let shared = Arc::new(ParserShared::default());
+        spawn_reader(reader, chunks.clone());
+        spawn_parser(
+            Arc::clone(&term),
+            chunks_rx,
+            Arc::clone(&shared),
+            Arc::clone(&notify),
+        )
+        .map_err(|e| spawn_error(e.to_string()))?;
 
         let master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>> =
             Arc::new(Mutex::new(Some(pair.master)));
@@ -179,6 +223,8 @@ impl SessionFactory for LocalSessionFactory {
         Ok(Box::new(LocalSession {
             term,
             input,
+            chunks,
+            shared,
             master,
             killer,
             exit,
@@ -208,16 +254,18 @@ fn spawn_writer(mut writer: Box<dyn Write + Send>, input: Receiver<Vec<u8>>) {
     }
 }
 
-fn spawn_reader(mut reader: Box<dyn Read + Send>, bytes: SyncSender<Vec<u8>>) {
+/// S'arrête à la fin de fichier, ou au premier envoi refusé (fil d'analyse
+/// arrêté).
+fn spawn_reader(mut reader: Box<dyn Read + Send>, chunks: SyncSender<Chunk>) {
     let spawned = thread::Builder::new()
         .name("session-lecture".into())
         .spawn(move || {
-            let mut buffer = vec![0_u8; 64 * 1024];
+            let mut buffer = vec![0_u8; READ_CHUNK];
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if bytes.send(buffer[..n].to_vec()).is_err() {
+                        if chunks.send(Chunk::Bytes(buffer[..n].to_vec())).is_err() {
                             break;
                         }
                     }
@@ -229,47 +277,73 @@ fn spawn_reader(mut reader: Box<dyn Read + Send>, bytes: SyncSender<Vec<u8>>) {
     }
 }
 
-fn spawn_parser(term: SharedTerm, bytes: Receiver<Vec<u8>>, notify: Arc<dyn Notify>) {
-    let spawned = thread::Builder::new()
+/// Analyse les octets lus dans le `Term`, jusqu'à `Stop`, au drapeau
+/// d'arrêt ou quand plus personne ne peut envoyer. La fin du processus
+/// seule ne l'arrête pas : sa dernière sortie doit encore être lue.
+fn spawn_parser(
+    term: SharedTerm,
+    chunks: Receiver<Chunk>,
+    shared: Arc<ParserShared>,
+    notify: Arc<dyn Notify>,
+) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new()
         .name("session-analyse".into())
         .spawn(move || {
             let mut parser: Processor<StdSyncHandler> = Processor::new();
             loop {
                 let received = match parser.sync_timeout().sync_timeout() {
                     Some(deadline) => {
-                        bytes.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        chunks.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     }
-                    None => bytes.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    None => chunks.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 };
+                let mut stop = false;
                 {
                     let mut term = term.lock();
                     match received {
-                        Ok(chunk) => {
+                        Ok(Chunk::Bytes(chunk)) => {
                             parser.advance(&mut *term, &chunk);
                             // Ce qui attend déjà, sous le même verrou, dans la limite.
                             let mut parsed = chunk.len();
                             while parsed < MAX_BYTES_PER_LOCK {
-                                let Ok(more) = bytes.try_recv() else { break };
-                                parser.advance(&mut *term, &more);
-                                parsed += more.len();
+                                match chunks.try_recv() {
+                                    Ok(Chunk::Bytes(more)) => {
+                                        parser.advance(&mut *term, &more);
+                                        parsed += more.len();
+                                    }
+                                    Ok(Chunk::Stop) => {
+                                        stop = true;
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
                             }
                         }
+                        Ok(Chunk::Stop) | Err(RecvTimeoutError::Disconnected) => stop = true,
                         Err(RecvTimeoutError::Timeout) => parser.stop_sync(&mut *term),
-                        Err(RecvTimeoutError::Disconnected) => break,
                     }
+                    stop |= shared.stop.load(Ordering::SeqCst);
+                    if stop && parser.sync_timeout().sync_timeout().is_some() {
+                        // Une mise à jour synchronisée en cours : l'appliquer.
+                        parser.stop_sync(&mut *term);
+                    }
+                    shared.publish(modes(&term));
                 }
                 notify.notify();
+                if stop {
+                    break;
+                }
             }
-        });
-    if let Err(error) = spawned {
-        log::error!("fil d'analyse non lancé : {error}");
-    }
+        })
 }
 
 /// Un shell local en cours.
 pub struct LocalSession {
     term: SharedTerm,
     input: Sender<Vec<u8>>,
+    /// Pour envoyer `Stop` au fil d'analyse.
+    chunks: SyncSender<Chunk>,
+    shared: Arc<ParserShared>,
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     exit: Arc<Mutex<Option<ExitStatus>>>,
@@ -290,8 +364,8 @@ impl TerminalSession for LocalSession {
     }
 
     fn send_key(&mut self, input: &KeyInput) -> Result<(), SessionError> {
-        let modes = modes(&self.term.lock());
-        match encode_key(input, modes) {
+        // Sans le verrou du `Term` : l'interface ne l'attend jamais ici.
+        match encode_key(input, self.shared.modes()) {
             Some(bytes) => self.write(&bytes),
             None => Ok(()),
         }
@@ -324,6 +398,7 @@ impl TerminalSession for LocalSession {
     }
 
     fn close(&mut self) {
+        self.stop_parser();
         if lock(&self.exit).is_some() {
             return;
         }
@@ -333,10 +408,130 @@ impl TerminalSession for LocalSession {
     }
 }
 
+impl LocalSession {
+    /// Arrête le fil d'analyse sans jamais bloquer : `Stop` s'il y a de la
+    /// place dans la file, sinon le drapeau, vu après le paquet en cours.
+    /// Le fil rend alors le `Term`, donc l'écouteur et l'écrivain ; le
+    /// lecteur s'arrête à son prochain envoi.
+    fn stop_parser(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        // Pleine : le drapeau suffit. Déconnectée : déjà arrêté.
+        let _ = self.chunks.try_send(Chunk::Stop);
+    }
+}
+
 impl Drop for LocalSession {
     fn drop(&mut self) {
-        if lock(&self.exit).is_none() {
-            self.close();
+        self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use application::fakes::CountingNotify;
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    struct Fixture {
+        term: SharedTerm,
+        chunks: SyncSender<Chunk>,
+        shared: Arc<ParserShared>,
+        notify: Arc<CountingNotify>,
+        handle: JoinHandle<()>,
+    }
+
+    fn fixture() -> Fixture {
+        let listener = Listener {
+            writer: mpsc::channel().0,
+            title: Arc::new(Mutex::new(None)),
+        };
+        let size = TermDims { cols: 20, rows: 3 };
+        let term: SharedTerm = Arc::new(FairMutex::new(Term::new(
+            Config::default(),
+            &size,
+            listener,
+        )));
+        let (chunks, chunks_rx) = mpsc::sync_channel(READ_QUEUE);
+        let shared = Arc::new(ParserShared::default());
+        let notify = Arc::new(CountingNotify::default());
+        let handle = spawn_parser(
+            Arc::clone(&term),
+            chunks_rx,
+            Arc::clone(&shared),
+            notify.clone(),
+        )
+        .expect("fil d'analyse");
+        Fixture {
+            term,
+            chunks,
+            shared,
+            notify,
+            handle,
         }
+    }
+
+    fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "délai dépassé : {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn first_row(term: &SharedTerm) -> String {
+        let mut grid = GridBuffer::new(GridSize { cols: 1, rows: 1 });
+        snapshot(&term.lock(), &mut grid);
+        grid.row_text(0)
+    }
+
+    #[test]
+    fn l_analyse_s_arrete_sur_stop_meme_si_le_lecteur_vit_encore() {
+        let f = fixture();
+        f.chunks.send(Chunk::Bytes(b"abc".to_vec())).expect("envoi");
+        f.chunks.send(Chunk::Stop).expect("envoi");
+        // `f.chunks` reste ouvert : un orphelin garde le PTY, pas de fin de fichier.
+        wait_for("arrêt du fil d'analyse", || f.handle.is_finished());
+        assert_eq!(Arc::strong_count(&f.term), 1, "le fil a rendu le Term");
+        assert_eq!(first_row(&f.term), "abc");
+        assert!(f.notify.count() > 0);
+    }
+
+    #[test]
+    fn l_analyse_s_arrete_sur_le_drapeau_apres_un_paquet() {
+        let f = fixture();
+        f.shared.stop.store(true, Ordering::SeqCst);
+        f.chunks.send(Chunk::Bytes(b"x".to_vec())).expect("envoi");
+        wait_for("arrêt du fil d'analyse", || f.handle.is_finished());
+        assert_eq!(Arc::strong_count(&f.term), 1);
+    }
+
+    #[test]
+    fn une_mise_a_jour_synchronisee_en_cours_est_appliquee_a_l_arret() {
+        let f = fixture();
+        f.chunks
+            .send(Chunk::Bytes(b"\x1b[?2026habc".to_vec()))
+            .expect("envoi");
+        drop(f.chunks);
+        wait_for("arrêt du fil d'analyse", || f.handle.is_finished());
+        assert_eq!(first_row(&f.term), "abc");
+    }
+
+    #[test]
+    fn les_modes_sont_publies_sans_le_verrou_du_term() {
+        let f = fixture();
+        assert!(!f.shared.modes().app_cursor);
+        f.chunks
+            .send(Chunk::Bytes(b"\x1b[?1h".to_vec()))
+            .expect("envoi");
+        wait_for("mode curseur application", || f.shared.modes().app_cursor);
+        // Lisibles même quand le Term est verrouillé ailleurs.
+        let guard = f.term.lock();
+        assert!(f.shared.modes().app_cursor);
+        drop(guard);
+        f.chunks
+            .send(Chunk::Bytes(b"\x1b[?1l".to_vec()))
+            .expect("envoi");
+        wait_for("mode curseur normal", || !f.shared.modes().app_cursor);
     }
 }
