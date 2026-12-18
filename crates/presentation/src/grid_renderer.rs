@@ -327,6 +327,7 @@ mod tests {
     use super::*;
     use crate::atlas::Upload;
     use crate::instances::{Instance, KIND_GLYPH, KIND_SOLID};
+    use std::sync::OnceLock;
 
     const W: u32 = 64;
     const H: u32 = 32;
@@ -339,12 +340,29 @@ mod tests {
     };
 
     /// Un device sans fenêtre, ou `None` s'il n'y a pas de GPU (CI).
-    fn headless() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    /// Un device sans fenêtre, un seul par processus de test, sur un seul
+    /// backend (Vulkan sous Windows comme l'app, les principaux ailleurs).
+    /// Créer et détruire plusieurs instances multi-backends au fil des
+    /// tests faisait parfois avorter le processus à sa sortie
+    /// (0xC0000409, environ 1 fois sur 150). Gardé dans un `static`, il
+    /// n'est jamais détruit.
+    fn headless() -> Option<&'static (wgpu::Device, wgpu::Queue)> {
+        static GPU: OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = OnceLock::new();
+        GPU.get_or_init(|| {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = if cfg!(windows) {
+                wgpu::Backends::VULKAN
+            } else {
+                wgpu::Backends::PRIMARY
+            };
+            let instance = wgpu::Instance::new(descriptor);
+            let adapter = pollster::block_on(
+                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+            )
+            .ok()?;
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        })
+        .as_ref()
     }
 
     /// Les octets BGRA de l'image rendue, ligne par ligne.
@@ -435,7 +453,7 @@ mod tests {
             return;
         };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut renderer = GridRenderer::new(&device, FORMAT, 64);
+        let mut renderer = GridRenderer::new(device, FORMAT, 64);
         let uploads = [Upload {
             x: 1,
             y: 1,
@@ -459,8 +477,8 @@ mod tests {
                 kind: KIND_GLYPH,
             },
         ];
-        renderer.prepare(&device, &queue, [W, H], 64, &uploads, Some(&instances));
-        let bytes = render(&device, &queue, &renderer);
+        renderer.prepare(device, queue, [W, H], 64, &uploads, Some(&instances));
+        let bytes = render(device, queue, &renderer);
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "erreur de validation : {error:?}");
 
