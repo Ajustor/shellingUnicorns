@@ -435,8 +435,8 @@ impl Rasterizer {
     /// Un glyphe de police de repli, ajusté à sa portée : réduit (jamais
     /// agrandi) pour tenir dans `span` cellules en largeur et une en
     /// hauteur, sur la ligne de base de la principale, centré ; une icône
-    /// de la zone privée plus large qu'une cellule part du bord gauche et
-    /// déborde dans la seconde.
+    /// de la zone privée est centrée dans sa première cellule si elle y
+    /// tient, sinon elle part du bord gauche et déborde dans la seconde.
     fn fallback(
         &mut self,
         font: FontRef<'_>,
@@ -466,10 +466,13 @@ impl Rasterizer {
             image = render(&mut self.context, font, glyph, px, style, false)?;
         }
         let width = image.width as f32;
+        // Une icône : centrée dans sa cellule si elle y tient ; plus
+        // large, elle part du bord gauche et déborde dans le blanc suivant.
+        let centred_in = if private_use(ch) { m.width } else { room };
         image.left = if private_use(ch) && width > m.width {
             0
         } else {
-            ((room - width) / 2.0).round().max(0.0) as i32
+            ((centred_in - width) / 2.0).round().max(0.0) as i32
         };
         let baseline = m.baseline as i32;
         let height = image.height as i32;
@@ -878,5 +881,19 @@ mod tests {
             assert!(got.is_some(), "{ch:?}");
             assert_eq!(got, fresh, "{ch:?} sur {span}");
         }
+    }
+
+    /// Une icône étroite (au plus une cellule) reste centrée dans sa
+    /// cellule même quand elle a le droit de déborder.
+    #[rstest::rstest]
+    fn une_icone_etroite_est_centree_dans_une_cellule(#[values(1, 2)] span: u8) {
+        let (mut r, _) = with_fallback(&['\u{E0A0}']);
+        let m = r.metrics();
+        let g = r
+            .rasterize('\u{E0A0}', GlyphStyle::REGULAR, span)
+            .expect("icône");
+        assert!(g.width as f32 <= m.width, "{g:?}");
+        let center = g.left as f32 + g.width as f32 / 2.0;
+        assert!((center - m.width / 2.0).abs() <= 1.0, "{g:?} / {m:?}");
     }
 }
