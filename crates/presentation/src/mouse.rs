@@ -160,21 +160,25 @@ pub fn wheel_target(mods: Mods, macos: bool) -> WheelTarget {
     }
 }
 
+/// Pixels de pavé tactile pour un cran de Ctrl+molette (taille de la
+/// police) : fixe, pas la hauteur des cellules, qui change avec le zoom.
+pub const PIXELS_PER_NOTCH: f32 = 50.0;
+
 /// Transforme la molette en crans entiers (taille de la police : un cran,
-/// un point) ; au pavé tactile, un cran vaut `LINES_PER_NOTCH` lignes.
+/// un point) ; au pavé tactile, un cran vaut `PIXELS_PER_NOTCH` pixels.
 #[derive(Debug, Default)]
 pub struct NotchAccumulator {
     lines: WheelAccumulator,
 }
 
 impl NotchAccumulator {
-    pub fn notches(&mut self, delta: WheelDelta, cell_height: f32) -> i32 {
+    pub fn notches(&mut self, delta: WheelDelta) -> i32 {
         // Des « lignes » d'un cran de haut : le reste attend.
         let delta = match delta {
             WheelDelta::Lines(notches) => WheelDelta::Lines(notches / LINES_PER_NOTCH),
-            WheelDelta::Pixels(px) => WheelDelta::Pixels(px / LINES_PER_NOTCH),
+            WheelDelta::Pixels(px) => WheelDelta::Pixels(px),
         };
-        self.lines.lines(delta, cell_height)
+        self.lines.lines(delta, PIXELS_PER_NOTCH)
     }
 }
 
@@ -200,7 +204,7 @@ pub fn route_wheel(
     (pointer, wheel, notches): (&mut Pointer, &mut WheelAccumulator, &mut NotchAccumulator),
 ) -> WheelOutcome {
     match wheel_target(mods, macos) {
-        WheelTarget::FontSize => WheelOutcome::FontSteps(notches.notches(delta, cell_height)),
+        WheelTarget::FontSize => WheelOutcome::FontSteps(notches.notches(delta)),
         WheelTarget::Grid => {
             let lines = wheel.lines(delta, cell_height);
             WheelOutcome::Grid(pointer.wheel(lines, at, mods, modes))
@@ -942,11 +946,14 @@ mod tests {
     #[test]
     fn un_cran_est_un_point_meme_au_pave_tactile() {
         let mut notches = NotchAccumulator::default();
-        // Un cran = 3 lignes de 16 px au pavé tactile.
-        assert_eq!(notches.notches(WheelDelta::Pixels(20.0), 16.0), 0);
-        assert_eq!(notches.notches(WheelDelta::Pixels(30.0), 16.0), 1);
-        assert_eq!(notches.notches(WheelDelta::Lines(0.5), 16.0), 0);
-        assert_eq!(notches.notches(WheelDelta::Lines(0.5), 16.0), 1);
-        assert_eq!(notches.notches(WheelDelta::Lines(-1.0), 16.0), -1);
+        // Au pavé tactile, un cran = un nombre fixe de pixels, quelle que
+        // soit la taille des cellules (qui change justement avec le zoom).
+        let px = PIXELS_PER_NOTCH;
+        assert_eq!(notches.notches(WheelDelta::Pixels(px * 0.4)), 0);
+        assert_eq!(notches.notches(WheelDelta::Pixels(px * 0.6)), 1);
+        assert_eq!(notches.notches(WheelDelta::Pixels(px * 2.0)), 2);
+        assert_eq!(notches.notches(WheelDelta::Lines(0.5)), 0);
+        assert_eq!(notches.notches(WheelDelta::Lines(0.5)), 1);
+        assert_eq!(notches.notches(WheelDelta::Lines(-1.0)), -1);
     }
 }
