@@ -70,7 +70,7 @@ Le coût est d'environ 300 à 400 lignes d'assemblage (surface, DPI, redimension
 | Interface | `egui` 0.38, `egui-winit` 0.38, `egui-wgpu` 0.38, `unicorns-ui` **0.6.1**, `egui-phosphor` 0.15 | Barre de titre sans cadre système, onglets, boutons, dialogues : tout vient d'`unicorns-ui`. |
 | Émulation VT | `alacritty_terminal` 0.26 | Grille, analyse des séquences, historique, sélection, recherche. Moteur éprouvé (Alacritty, Zed). |
 | PTY | `portable-pty` 0.9 | ConPTY sous Windows, openpty ailleurs. |
-| Polices | `swash` 0.2 (rastérisation, emoji couleur), `fontdb` 0.24 (polices de repli du système), `etagere` 0.3 (atlas de glyphes) | Police embarquée : JetBrains Mono (OFL), remplaçable dans la configuration. |
+| Polices | `swash` 0.2 (rastérisation, emoji couleur), `fontdb` 0.24 (polices de repli du système), `etagere` 0.3 (atlas de glyphes) | Police embarquée : Cascadia Code (OFL), remplaçable dans la configuration. |
 | Presse-papiers | `arboard` 3.7 | |
 | SSH (v0.4) | `russh` 0.66 | Pur Rust ; agent SSH et clés via `russh-keys`/`ssh-key`, à vérifier au jalon. |
 | Configuration | `serde`, `toml`, `dirs-next`, `notify` (rechargement à chaud) | Même format que les autres apps. |
@@ -255,6 +255,6 @@ Les jalons 6 à 9 auront chacun leur mini-brief avant de commencer, pour précis
 **Points ouverts**
 
 - Démon de sessions détachables (les processus survivent à la fermeture, comme tmux) : demande un serveur en arrière-plan et double la complexité. À rediscuter après la v0.4.
-- Police embarquée : JetBrains Mono ou Cascadia Code (les deux sous licence OFL) ?
+- ~~Police embarquée~~ : Cascadia Code (OFL), choisie le 18/12/2026.
 - « Ouvrir shellingUnicorns ici » dans l'explorateur Windows : dans le MSI dès la v0.1, ou plus tard ?
 - Licence : MIT, comme `unicorns-ui` et dictatingUnicorns ?
