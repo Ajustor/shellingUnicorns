@@ -161,17 +161,13 @@ pub fn build_instances(
             let (x0, y0) = (cell_x(col), cell_y(row));
             if cell.flags.contains(CellFlags::UNDERLINE) {
                 decorations.push(solid(
-                    [x0, y0 + m.baseline + m.stroke],
+                    [x0, y0 + m.underline],
                     [m.width * span, m.stroke],
                     fg,
                 ));
             }
             if cell.flags.contains(CellFlags::STRIKE) {
-                decorations.push(solid(
-                    [x0, y0 + (m.baseline * 0.65).round()],
-                    [m.width * span, m.stroke],
-                    fg,
-                ));
+                decorations.push(solid([x0, y0 + m.strike], [m.width * span, m.stroke], fg));
             }
             if cell.ch == ' ' || cell.ch == '\0' {
                 continue;
@@ -240,6 +236,8 @@ mod tests {
         height: 20.0,
         baseline: 15.0,
         stroke: 1.0,
+        underline: 17.0,
+        strike: 9.0,
     };
     const ORIGIN: [f32; 2] = [5.0, 40.0];
 
@@ -376,6 +374,11 @@ mod tests {
         assert!(solids
             .iter()
             .all(|s| s.size[1] <= 2.0 || s.size == [20.0, 20.0]));
+        // Aux positions données par la police, depuis le haut de la cellule.
+        assert_eq!(solids[1].pos, [5.0, 40.0 + M.underline]);
+        assert_eq!(solids[1].size, [10.0, M.stroke]);
+        assert_eq!(solids[2].pos, [15.0, 40.0 + M.strike]);
+        assert_eq!(solids[2].size, [10.0, M.stroke]);
     }
 
     #[test]

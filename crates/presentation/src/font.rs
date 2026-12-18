@@ -23,6 +23,10 @@ pub struct CellMetrics {
     pub baseline: f32,
     /// Épaisseur des soulignés et barrés (au moins 1 px).
     pub stroke: f32,
+    /// Distance du haut de la cellule au haut du trait de soulignement.
+    pub underline: f32,
+    /// Distance du haut de la cellule au haut du trait de barré.
+    pub strike: f32,
 }
 
 /// Le style d'un glyphe.
@@ -79,13 +83,22 @@ impl Rasterizer {
         let width = (advance_units * requested / units_per_em).round().max(1.0);
         let px = width * units_per_em / advance_units;
         let scaled = font.metrics(&[]).scale(px);
+        let height = (scaled.ascent + scaled.descent + scaled.leading)
+            .ceil()
+            .max(1.0);
+        let baseline = (scaled.ascent + scaled.leading / 2.0).round();
+        let stroke = scaled.stroke_size.round().clamp(1.0, height);
+        // Les décalages de la police partent de la ligne de base, vers le
+        // haut ; on les veut depuis le haut de la cellule, trait compris
+        // dans la cellule.
+        let inside = |offset: f32| (baseline - offset).round().clamp(0.0, height - stroke);
         let metrics = CellMetrics {
             width,
-            height: (scaled.ascent + scaled.descent + scaled.leading)
-                .ceil()
-                .max(1.0),
-            baseline: (scaled.ascent + scaled.leading / 2.0).round(),
-            stroke: scaled.stroke_size.round().max(1.0),
+            height,
+            baseline,
+            stroke,
+            underline: inside(scaled.underline_offset),
+            strike: inside(scaled.strikeout_offset),
         };
         Ok(Self {
             font,
@@ -272,6 +285,29 @@ mod tests {
         assert!(
             (advance_at(requested) - m.width).abs() <= 1.0,
             "{requested} px → {m:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    fn souligne_et_barre_viennent_de_la_police_et_restent_dans_la_cellule(
+        #[values(12.0, 17.333, 21.667, 26.0, 30.333, 34.667)] px: f32,
+    ) {
+        let m = Rasterizer::new(EMBEDDED, px).expect("police").metrics();
+        // Le soulignement sous la ligne de base, le barré au-dessus.
+        assert!(m.underline > m.baseline, "{m:?}");
+        assert!(m.strike < m.baseline && m.strike >= 0.0, "{m:?}");
+        assert!(m.underline + m.stroke <= m.height, "{m:?}");
+        assert_eq!(m.underline, m.underline.round());
+        assert_eq!(m.strike, m.strike.round());
+        // Le barré passe vers le milieu des minuscules (x-height / 2).
+        let font = FontRef::from_index(EMBEDDED, 0).expect("police");
+        let scaled = font
+            .metrics(&[])
+            .scale(Rasterizer::new(EMBEDDED, px).expect("police").px());
+        let mid_x = m.baseline - scaled.x_height / 2.0;
+        assert!(
+            (m.strike + m.stroke / 2.0 - mid_x).abs() <= 2.0,
+            "{m:?} milieu {mid_x}"
         );
     }
 
