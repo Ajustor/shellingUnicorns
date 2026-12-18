@@ -70,3 +70,107 @@ présentation).
   aucun raccourci alors que l'utilisateur ne l'a pas demandé (exemple :
   `paste = "Ctrl+Shift+C"` reprend le seul raccourci de copy).
 - Comparer les noms (profils, thèmes) de la même façon partout.
+
+## Rendu de la grille (jalon 4)
+
+Relevé à la revue du 3b.
+
+- Atlas des glyphes : plein à sa taille maximale (2048 px, ou la limite du
+  GPU), il refuse les nouveaux glyphes (non dessinés, un avertissement par
+  atlas). Ajouter une éviction LRU (par image d'utilisation) pour que les
+  glyphes rares laissent la place.
+- Caractères de cadre et blocs (U+2500–259F) et triangles Powerline :
+  les dessiner nous-mêmes (rectangles et triangles à la taille exacte de
+  la cellule) au lieu de la police. L'avance entière (taille de police
+  ajustée au 3b) supprime les joints horizontaux, pas les verticaux : la
+  hauteur de cellule est arrondie au-dessus de celle du glyphe.
+
+## Branchement (jalon 3c)
+
+Relevé à la revue du 3a, à traiter en branchant clavier, fenêtre et session.
+
+- Clavier, AltGr : l'heuristique de `encode_char` (Ctrl+Alt avec un texte
+  imprimable différent de la touche → le texte seul) vise Windows. Sous
+  macOS, Ctrl+Option produit aussi un texte : faux positif possible. Fixer
+  une politique `option_as_alt` (Option envoie `ESC` + touche, ou le
+  caractère composé), réglable, et ne pas appliquer l'heuristique AltGr
+  hors Windows.
+- Clavier, dispositions non latines : Ctrl+C en cyrillique arrive avec
+  `Key::Char('с')` ; `control_byte` ne le connaît pas. Retomber sur la
+  touche physique (`physical_key` de winit, disposition US) pour les
+  combinaisons Ctrl/Alt.
+- `TermModes` ne porte que `app_cursor`. Manquent : pavé numérique
+  application (`APP_KEYPAD`), collage entre crochets (`BRACKETED_PASTE`,
+  pour `write` du collage), focus (`FOCUS_IN_OUT`) et souris
+  (`MOUSE_*`, `SGR_MOUSE`). Les publier comme `app_cursor` (bits de
+  l'`AtomicU8` après chaque paquet).
+- `Notify` : le fil d'analyse notifie une fois par paquet traité ; sous un
+  flot continu cela fait des milliers d'appels par seconde. La présentation
+  doit regrouper (drapeau atomique « déjà prévenu », remis à zéro au dessin,
+  puis un seul `EventLoopProxy::send_event`).
+- Événements du `Term` encore ignorés par l'écouteur : `ColorRequest`
+  (OSC 4/10/11 : répondre avec les couleurs du thème) et
+  `TextAreaSizeRequest` (CSI 14 t : taille en pixels). Y répondre par
+  `PtyWrite` une fois le thème et la taille des cellules connus.
+- macOS : lancer le shell de connexion (`-l`, ou `argv[0]` préfixé de `-`)
+  pour lire `.zprofile` ; la détection pourrait lire `/etc/shells` plutôt
+  que de deviner dans le `PATH`.
+- Curseur : `Cursor` n'a pas de largeur ; sur un caractère large, le
+  dessiner sur deux cellules en lisant le drapeau `WIDE` de sa cellule.
+- Encodage VT, lacunes connues : Alt+Maj+Tab (envoie `ESC [ Z` sans `ESC`
+  de tête), F13–F24 (rien n'est envoyé), mode LNM (Entrée devrait envoyer
+  `\r\n` quand il est actif).
+- Fermeture : sous Unix, SIGHUP au groupe puis SIGKILL après 2 s ; une
+  session fermée est rapportée « tuée » (`code: None`) partout. Un code
+  Windows (NTSTATUS) est gardé bit à bit : l'afficher en hexadécimal quand
+  il est négatif (`0xC000013A` pour Ctrl+C).
+
+Relevé à la revue du 3b (rendu de la grille) :
+
+- Images egui seules (survol, barre de titre) : ne pas refaire
+  `Quads::build_with_retry` ni `write_buffer` quand la génération de la
+  grille et la zone (origine, taille, métriques) n'ont pas changé.
+- `build_instances` appelle `cell_colors` deux fois par cellule (fonds puis
+  glyphes) : fusionner les deux passes, ou garder les couleurs résolues.
+- Recherche des glyphes : `HashMap` avec SipHash à chaque cellule. Passer à
+  FxHash, ou une table directe pour l'ASCII imprimable × 4 styles.
+- Préchauffer l'atlas avec l'ASCII imprimable × 4 styles à l'ouverture et
+  après un changement d'échelle (pas de rastérisation pendant les
+  premières images).
+- Ne jamais redimensionner la session à une zone dégénérée : fenêtre
+  réduite (taille nulle), zone plus petite qu'une cellule. Garder la
+  dernière taille valide.
+- Échelle : la taille de la police suit `window.scale_factor()`, la zone
+  de la grille suit `pixels_per_point` d'egui. Dériver les deux du même
+  `pixels_per_point` (le zoom d'egui, Ctrl +/−, les désaccorde sinon), ou
+  couper le zoom clavier d'egui (il avalerait ces touches).
+- Poids du texte : si le texte paraît trop fin ou trop gras (surface non
+  sRGB, mélange linéaire du masque), appliquer une courbe gamma/contraste
+  à l'opacité dans le shader.
+- Curseur creux (contour) quand la fenêtre n'a pas le focus.
+- Polices de repli et emoji en couleur : aujourd'hui, un glyphe en couleur
+  ne garde que son opacité (dessiné dans la couleur du texte) et un
+  caractère absent de la police n'est pas dessiné (`漢字` de la
+  démonstration).
+
+## Démarrage et branchement (jalon 4)
+
+Relevé à la revue du 3c et de l'optimisation du démarrage.
+
+- Fin du processus : un signal à part, qui ne passe pas par le
+  regroupement de `Notify` (aujourd'hui, une fenêtre sans image réarme le
+  réveil à chaque événement pour ne pas manquer la fin).
+- GPU : écarter les adaptateurs « Dozen » (Vulkan sur D3D12, logiciel de
+  traduction) quand Vulkan est essayé en premier sous Windows.
+- GPU : DXC pour le repli DX12 (FXC compile les shaders d'egui en 250 ms
+  environ).
+- Fil d'ouverture du shell : le joindre à la fermeture de l'app (ou
+  rattacher les shells à un job object) pour qu'aucun processus ne survive
+  si l'app se ferme pendant l'ouverture.
+- `keymap::route` : injecter le prédicat `implemented` pour que ses tests
+  ne dépendent pas des actions réellement faites ; supprimer le test
+  garde-fou `aucune_action_n_est_encore_implementee` quand les actions
+  arrivent.
+- Fenêtre créée invisible et montrée après la première image : à vérifier
+  sur de vraies machines sous Wayland, X11 et macOS (premier `present`
+  d'une fenêtre cachée, activation au premier plan).

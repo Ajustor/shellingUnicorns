@@ -1,20 +1,37 @@
-//! La boucle winit : une fenêtre sans cadre, egui-winit pour les entrées,
-//! egui-wgpu pour le dessin. On redessine seulement quand egui le demande,
-//! au plus une fois par rafraîchissement de l'écran.
+//! La boucle winit : une fenêtre sans cadre, egui-winit pour la souris et
+//! la taille, le clavier et l'IME vers le shell, egui-wgpu pour le dessin.
+//! On redessine seulement quand egui ou la session le demandent, au plus
+//! une fois par rafraîchissement de l'écran.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use application::grid::GridBuffer;
+use application::ports::Notify;
+use domain::grid::{CellSize, GridSize};
+use domain::keys::KeyBindings;
 use egui::{ViewportEvent, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Ime, KeyEvent, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::keyboard::ModifiersState;
 use winit::monitor::MonitorHandle;
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
+use crate::atlas::GlyphAtlas;
+use crate::chrome::ChromeState;
+use crate::font::{Rasterizer, EMBEDDED};
 use crate::gpu::{Acquired, Gpu};
-use crate::{chrome, PresentationError};
+use crate::grid_renderer::GridRenderer;
+use crate::instances::{Frame, Quads};
+use crate::keymap::{self, KeyParts, Route};
+use crate::palette::TermPalette;
+use crate::pane::{Pane, PaneEvent, PaneState};
+use crate::timing::Steps;
+use crate::wake::Wake;
+use crate::{chrome, PresentationError, Services};
 
 /// Délai au-delà duquel egui ne demande en fait pas de nouvelle image.
 const NO_REPAINT: Duration = Duration::from_secs(60 * 60);
@@ -22,14 +39,50 @@ const NO_REPAINT: Duration = Duration::from_secs(60 * 60);
 /// Fréquence supposée quand l'écran ne donne pas la sienne, en millihertz.
 const DEFAULT_REFRESH_MILLIHERTZ: u32 = 60_000;
 
+/// Taille de la police du terminal, en points.
+const FONT_POINTS: f32 = 13.0;
+
+/// Côté de l'atlas des glyphes au départ et au plus, en pixels (au plus
+/// aussi la plus grande texture du GPU).
+const ATLAS_SIZE: u32 = 1024;
+const ATLAS_MAX_SIZE: u32 = 2048;
+
+/// La taille de la police en pixels physiques : points × 4/3 (convention
+/// 96 ppp des terminaux) × facteur d'échelle de l'écran.
+fn font_pixels(scale_factor: f64) -> f32 {
+    FONT_POINTS * 4.0 / 3.0 * scale_factor as f32
+}
+
+/// Ce que les sessions envoient à la boucle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserEvent {
+    /// Une session a changé (sortie, titre, fin du processus).
+    SessionChanged,
+}
+
 /// L'application, avant et après la création de la fenêtre.
-#[derive(Default)]
 pub struct App {
+    /// Les ports et la configuration, gardés jusqu'à l'ouverture de la
+    /// fenêtre.
+    services: Option<Services>,
+    proxy: EventLoopProxy<UserEvent>,
     running: Option<Running>,
     /// Quand dessiner la prochaine image, si elle est différée.
     next_repaint: Option<Instant>,
     /// La première erreur fatale, rendue par `run()` après la boucle.
     pub error: Option<PresentationError>,
+}
+
+impl App {
+    pub fn new(services: Services, proxy: EventLoopProxy<UserEvent>) -> Self {
+        Self {
+            services: Some(services),
+            proxy,
+            running: None,
+            next_repaint: None,
+            error: None,
+        }
+    }
 }
 
 /// La fenêtre ouverte et tout ce qui la dessine.
@@ -48,6 +101,46 @@ struct Running {
     last_frame: Option<Instant>,
     /// Images dessinées depuis l'ouverture (journal de debug).
     frames: u64,
+    /// La police à la taille de l'écran actuel.
+    rasterizer: Rasterizer,
+    atlas: GlyphAtlas,
+    /// Côté maximal de l'atlas : `ATLAS_MAX_SIZE` ou la limite du GPU.
+    atlas_max: u32,
+    palette: TermPalette,
+    grid_renderer: GridRenderer,
+    /// La grille affichée : la copie de la session.
+    grid: GridBuffer,
+    /// Les quads de la dernière image, réutilisés d'une image à l'autre.
+    quads: Quads,
+    /// Le terminal : la session, sa taille, sa fin.
+    pane: Pane,
+    /// Le réveil de la boucle par la session (regroupé).
+    wake: Arc<Wake>,
+    /// Les raccourcis de l'app (les actions arrivent au jalon 4).
+    keys: KeyBindings,
+    /// Les modificateurs du dernier `ModifiersChanged`.
+    modifiers: ModifiersState,
+    /// La session est à relire (sortie, fin, ouverture finie, touche hors
+    /// session, première image).
+    session_stale: bool,
+    /// Les quads sont à reconstruire (grille relue, zone déplacée, atlas
+    /// reconstruit).
+    quads_stale: bool,
+    /// L'origine (pixels) de la zone de la dernière construction des quads.
+    grid_origin: [f32; 2],
+    /// La taille demandée au panneau à la dernière image.
+    grid_size: Option<GridSize>,
+    /// La zone IME donnée à la fenêtre (position et taille du curseur).
+    ime_area: Option<([i32; 2], [u32; 2])>,
+    /// Le titre donné à la fenêtre.
+    title: String,
+    /// Les étapes du démarrage (journal `debug`).
+    steps: Steps,
+    /// Une image avec du texte du shell a été dessinée (fin de la mesure
+    /// du démarrage).
+    text_shown: bool,
+    /// La grille de cette image a du texte pour la première fois.
+    text_pending: bool,
 }
 
 /// Ce qu'une image demande à la boucle.
@@ -58,15 +151,54 @@ struct FrameOutcome {
     retry: bool,
 }
 
-impl ApplicationHandler for App {
+impl App {
+    /// Dessine une image et applique ce qu'elle demande (fermer, image
+    /// suivante).
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(running) = self.running.as_mut() else {
+            return;
+        };
+        self.next_repaint = None;
+        let outcome = running.frame();
+        if outcome.close {
+            event_loop.exit();
+            return;
+        }
+        if outcome.retry || outcome.repaint_delay.is_zero() {
+            running.request_repaint(&mut self.next_repaint);
+        } else if outcome.repaint_delay < NO_REPAINT {
+            let at = Instant::now() + outcome.repaint_delay;
+            self.next_repaint = Some(self.next_repaint.map_or(at, |next| next.min(at)));
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.running.is_some() {
             return;
         }
-        match Running::open(event_loop) {
+        let Some(services) = self.services.take() else {
+            return;
+        };
+        match Running::open(event_loop, services, self.proxy.clone()) {
             Ok(running) => {
-                running.window.request_redraw();
+                let window = Arc::clone(&running.window);
                 self.running = Some(running);
+                // La fenêtre est créée invisible : la première image est
+                // dessinée tout de suite (sans attendre un RedrawRequested,
+                // qu'une fenêtre cachée peut ne pas recevoir), puis elle
+                // apparaît, déjà peinte (pas d'éclair blanc ou noir).
+                self.redraw(event_loop);
+                // La première image a demandé la fermeture (shell fini
+                // aussitôt) : pas d'apparition éclair.
+                if event_loop.exiting() {
+                    return;
+                }
+                window.set_visible(true);
+                if let Some(running) = self.running.as_mut() {
+                    running.steps.mark("fenêtre affichée");
+                }
             }
             Err(error) => {
                 self.error = Some(error);
@@ -75,25 +207,63 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        let UserEvent::SessionChanged = event;
+        let Some(running) = self.running.as_mut() else {
+            return;
+        };
+        running.session_stale = true;
+        let minimized = running.window.is_minimized() == Some(true);
+        if rearm_on_event(
+            minimized,
+            running.last_frame,
+            Instant::now(),
+            running.frame_interval,
+        ) {
+            running.wake.consumed();
+        }
+        if running.pane.poll_exit() == PaneEvent::Close {
+            event_loop.exit();
+            return;
+        }
+        if !minimized {
+            running.request_repaint(&mut self.next_repaint);
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let Some(running) = self.running.as_mut() else {
             return;
         };
+        // Le clavier et l'IME vont au shell, jamais à egui : avec sa
+        // navigation au clavier, Tab puis Entrée actionneraient un bouton
+        // de la barre de titre (réduire, fermer) pendant qu'on tape.
+        match &event {
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic,
+                ..
+            } => {
+                // Synthétiques : les touches déjà enfoncées quand la fenêtre
+                // prend le focus (elles seraient tapées une seconde fois).
+                if !is_synthetic && running.key(key) {
+                    running.request_repaint(&mut self.next_repaint);
+                }
+                return;
+            }
+            WindowEvent::Ime(ime) => {
+                if let Ime::Commit(text) = ime {
+                    running.pane.text(text);
+                }
+                return;
+            }
+            WindowEvent::ModifiersChanged(modifiers) => running.modifiers = modifiers.state(),
+            _ => {}
+        }
         // RedrawRequested ne passe pas par egui-winit : il y répond « à
         // redessiner », ce qui relancerait une image après chaque image.
         if matches!(event, WindowEvent::RedrawRequested) {
-            self.next_repaint = None;
-            let outcome = running.frame();
-            if outcome.close {
-                event_loop.exit();
-                return;
-            }
-            if outcome.retry || outcome.repaint_delay.is_zero() {
-                running.request_repaint(&mut self.next_repaint);
-            } else if outcome.repaint_delay < NO_REPAINT {
-                let at = Instant::now() + outcome.repaint_delay;
-                self.next_repaint = Some(self.next_repaint.map_or(at, |next| next.min(at)));
-            }
+            self.redraw(event_loop);
             return;
         }
 
@@ -110,7 +280,11 @@ impl ApplicationHandler for App {
                 running.gpu.resize(size.width, size.height);
                 running.request_repaint(&mut self.next_repaint);
             }
-            WindowEvent::ScaleFactorChanged { .. } => running.refresh_monitor(true),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                running.refresh_monitor(true);
+                running.rescale(scale_factor);
+                running.request_repaint(&mut self.next_repaint);
+            }
             // Changer d'écran peut changer la fréquence sans changer l'échelle.
             WindowEvent::Moved(_) => running.refresh_monitor(false),
             _ => {}
@@ -133,6 +307,24 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Le réveil doit-il être réarmé par l'événement de session lui-même ?
+/// Quand les images viennent, c'est l'image qui le réarme (juste avant de
+/// relire la session) : un seul réveil par image, même sous un flot. Mais
+/// une fenêtre réduite, cachée ou couverte ne reçoit pas d'image, et
+/// `WM_PAINT` n'arrive sous Windows que quand la file est vide : sans
+/// réarmement ici, la fin du processus, notifiée après une sortie, ne
+/// réveillerait plus la boucle. D'où : réduite, aucune image encore, ou
+/// pas d'image depuis plus de 4 rafraîchissements.
+fn rearm_on_event(
+    minimized: bool,
+    last_frame: Option<Instant>,
+    now: Instant,
+    frame_interval: Duration,
+) -> bool {
+    minimized
+        || last_frame.is_none_or(|last| now.saturating_duration_since(last) > frame_interval * 4)
+}
+
 /// La durée d'un rafraîchissement de `monitor`, 60 Hz si l'écran est
 /// inconnu ou ne la donne pas.
 fn frame_interval(monitor: Option<&MonitorHandle>) -> Duration {
@@ -150,21 +342,78 @@ fn frame_interval(monitor: Option<&MonitorHandle>) -> Duration {
 impl Running {
     /// Crée la fenêtre sans cadre, son GPU et l'état egui, avec le look
     /// unicorns-ui.
-    fn open(event_loop: &ActiveEventLoop) -> Result<Self, PresentationError> {
+    fn open(
+        event_loop: &ActiveEventLoop,
+        services: Services,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Result<Self, PresentationError> {
+        let mut steps = Steps::new(services.started);
+        steps.mark("boucle prête");
         let attributes = Window::default_attributes()
             .with_title("shellingUnicorns")
             .with_decorations(false)
             .with_inner_size(LogicalSize::new(960.0, 600.0))
-            .with_min_inner_size(LogicalSize::new(400.0, 240.0));
+            .with_min_inner_size(LogicalSize::new(400.0, 240.0))
+            // Montrée après la première image (voir `resumed`).
+            .with_visible(false);
         let window = Arc::new(event_loop.create_window(attributes)?);
-        let gpu = Gpu::new(Arc::clone(&window))?;
+        // Directement, pas par egui-winit : il ne la change que quand un
+        // champ de texte d'egui prend ou perd le focus (aucun ici).
+        window.set_ime_allowed(true);
+        steps.mark("fenêtre créée");
+
+        // Le shell d'abord : il se lance sur son fil pendant que le GPU
+        // s'ouvre ici, à la taille que la première image donnera à la zone.
+        let rasterizer = Rasterizer::new(EMBEDDED, font_pixels(window.scale_factor()))?;
+        log::info!(
+            "police : {} px, cellule {:?}",
+            rasterizer.px(),
+            rasterizer.metrics()
+        );
+        let wake = Arc::new(Wake::new(move || {
+            // La boucle est fermée : plus personne à réveiller.
+            let _ = proxy.send_event(UserEvent::SessionChanged);
+        }));
+        let Services {
+            sessions,
+            shells,
+            config,
+            ..
+        } = services;
+        let mut pane = Pane::new(
+            sessions,
+            shells,
+            config.shell.clone(),
+            config.close_on_exit,
+            Arc::clone(&wake) as Arc<dyn Notify>,
+        );
+        let metrics = rasterizer.metrics();
+        let inner = window.inner_size();
+        let grid_size = chrome::grid_size_estimate(
+            [inner.width, inner.height],
+            window.scale_factor() as f32,
+            CellSize {
+                width: metrics.width,
+                height: metrics.height,
+            },
+        );
+        if let Some(size) = grid_size {
+            pane.set_size(size);
+        }
+        steps.mark("police et shell lancé");
+
+        let gpu = Gpu::new(Arc::clone(&window), &mut steps)?;
 
         let ctx = egui::Context::default();
+        // Ctrl +/− sont des raccourcis du terminal (taille de la police au
+        // jalon 4) ; le zoom d'egui désaccorderait aussi la grille et sa zone.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         unicorns_ui::install(
             &ctx,
             &unicorns_ui::Palettes::family(),
             egui::ThemePreference::System,
         );
+        steps.mark("egui + unicorns_ui::install");
         let max_texture_side = gpu.device.limits().max_texture_dimension_2d as usize;
         let egui = egui_winit::State::new(
             ctx,
@@ -174,15 +423,22 @@ impl Running {
             window.theme(),
             Some(max_texture_side),
         );
+        steps.mark("egui_winit::State");
         let renderer = egui_wgpu::Renderer::new(
             &gpu.device,
             gpu.config.format,
             egui_wgpu::RendererOptions::default(),
         );
+        steps.mark("egui_wgpu::Renderer");
         let mut viewport = ViewportInfo::default();
         egui_winit::update_viewport_info(&mut viewport, egui.egui_ctx(), &window, true);
         let monitor = window.current_monitor();
         let frame_interval = frame_interval(monitor.as_ref());
+        steps.mark("écran");
+        let atlas_max = ATLAS_MAX_SIZE.min(gpu.device.limits().max_texture_dimension_2d);
+        let atlas = GlyphAtlas::new(ATLAS_SIZE, atlas_max);
+        let grid_renderer = GridRenderer::new(&gpu.device, gpu.config.format, atlas.size());
+        steps.mark("GridRenderer");
 
         Ok(Self {
             window,
@@ -194,7 +450,41 @@ impl Running {
             monitor,
             last_frame: None,
             frames: 0,
+            rasterizer,
+            atlas,
+            atlas_max,
+            palette: TermPalette::new(&config.theme),
+            grid_renderer,
+            grid: GridBuffer::new(GridSize::MIN),
+            quads: Quads::default(),
+            pane,
+            wake,
+            keys: config.keys,
+            modifiers: ModifiersState::empty(),
+            session_stale: true,
+            quads_stale: true,
+            grid_origin: [0.0; 2],
+            grid_size,
+            ime_area: None,
+            title: String::new(),
+            steps,
+            text_shown: false,
+            text_pending: false,
         })
+    }
+
+    /// Recharge la police à la nouvelle échelle de l'écran. L'atlas repart
+    /// de zéro : ses glyphes ont été rastérisés à l'ancienne taille.
+    fn rescale(&mut self, scale_factor: f64) {
+        match Rasterizer::new(EMBEDDED, font_pixels(scale_factor)) {
+            Ok(rasterizer) => {
+                self.rasterizer = rasterizer;
+                self.atlas = GlyphAtlas::new(ATLAS_SIZE, self.atlas_max);
+                // Les quads pointent dans l'ancien atlas.
+                self.quads_stale = true;
+            }
+            Err(error) => log::error!("police à l'échelle {scale_factor} : {error}"),
+        }
     }
 
     /// Relit la fréquence de l'écran de la fenêtre : toujours si `force`,
@@ -204,6 +494,42 @@ impl Running {
         if force || monitor != self.monitor {
             self.frame_interval = frame_interval(monitor.as_ref());
             self.monitor = monitor;
+        }
+    }
+
+    /// Une touche : un raccourci de l'app est consommé, le reste va au
+    /// panneau. Rend `true` si une image est à redessiner sans que la
+    /// session le dise (touche hors session : relance, nouvel échec).
+    fn key(&mut self, event: &KeyEvent) -> bool {
+        let without_modifiers = event.key_without_modifiers();
+        let parts = KeyParts {
+            logical: &event.logical_key,
+            without_modifiers: &without_modifiers,
+            physical: event.physical_key,
+            text: event.text.as_deref(),
+            pressed: event.state == ElementState::Pressed,
+        };
+        let Some(input) = keymap::to_input(&parts, self.modifiers) else {
+            return false;
+        };
+        match keymap::route(&self.keys, &input) {
+            Route::Shell => {}
+            // Aucune action n'est implémentée au jalon 3 : `route` ne rend
+            // jamais ce cas pour l'instant.
+            Route::Action(action) => {
+                log::debug!("action {action}");
+                return false;
+            }
+        }
+        // En cours ou en ouverture, la session dira elle-même quand
+        // redessiner ; sinon (relance, nouvel échec) c'est à nous.
+        let live = matches!(self.pane.state(), PaneState::Running | PaneState::Opening);
+        self.pane.key(&input);
+        if live {
+            false
+        } else {
+            self.session_stale = true;
+            true
         }
     }
 
@@ -226,6 +552,10 @@ impl Running {
         self.last_frame = Some(Instant::now());
         self.frames += 1;
         log::debug!("image {}", self.frames);
+        // La session d'abord : la barre de titre et les bandes de cette
+        // image montrent son état à jour (fin du processus, titre).
+        let mut close = self.refresh_session() == PaneEvent::Close;
+        let state_before = self.pane.state().clone();
         let ctx = self.egui.egui_ctx().clone();
         egui_winit::update_viewport_info(&mut self.viewport, &ctx, &self.window, false);
         let mut input = self.egui.take_egui_input(&self.window);
@@ -233,7 +563,21 @@ impl Running {
             .viewports
             .insert(ViewportId::ROOT, self.viewport.clone());
 
-        let output = ctx.run_ui(input, chrome::ui);
+        let chrome_state = ChromeState::new(
+            self.pane.title(),
+            self.pane.state(),
+            self.pane.missing_preferred.as_deref(),
+            self.pane.profile(),
+        );
+        if chrome_state.window_title() != self.title {
+            self.title = chrome_state.window_title().to_string();
+            self.window.set_title(&self.title);
+        }
+        let mut grid_area = egui::Rect::NOTHING;
+        let output = ctx.run_ui(input, |ui| grid_area = chrome::ui(ui, &chrome_state));
+        if self.frames == 1 {
+            self.steps.mark("image 1 : egui");
+        }
         self.egui
             .handle_platform_output(&self.window, output.platform_output);
 
@@ -250,7 +594,7 @@ impl Running {
             &self.window,
             &mut actions,
         );
-        let close = self
+        close |= self
             .viewport
             .events
             .iter()
@@ -259,12 +603,143 @@ impl Running {
 
         let pixels_per_point = output.pixels_per_point;
         let primitives = ctx.tessellate(output.shapes, pixels_per_point);
+        // Même si l'image est sautée ensuite : les masques téléversés ne le
+        // sont qu'une fois.
+        if self.prepare_grid(grid_area, pixels_per_point) == PaneEvent::Close {
+            close = true;
+        }
+        // L'état a changé après la mise en page (relu après un
+        // redimensionnement) : l'interface de cette image est en retard.
+        let mut repaint_delay = repaint_delay;
+        if *self.pane.state() != state_before {
+            repaint_delay = Duration::ZERO;
+        }
+        if self.frames == 1 {
+            self.steps.mark("image 1 : grille");
+        }
         let retry = self.paint(output.textures_delta, &primitives, pixels_per_point);
+        if self.frames == 1 {
+            self.steps.mark("image 1 : présentée");
+        }
+        if self.text_pending && !retry {
+            self.text_pending = false;
+            self.text_shown = true;
+            self.steps.mark("première image avec le texte du shell");
+            log::info!(
+                "shell affiché en {:.0} ms",
+                self.steps.total().as_secs_f64() * 1000.0
+            );
+        }
 
         FrameOutcome {
             close,
             repaint_delay,
             retry,
+        }
+    }
+
+    /// Remplit la zone `area` (en points) de la grille du panneau : donne
+    /// sa taille au panneau, relit la session si elle a changé, et envoie
+    /// les quads (s'ils ont changé), les nouveaux glyphes et les uniformes
+    /// au GPU. Rend `Close` si le processus vient de se terminer et que le
+    /// panneau doit se fermer.
+    fn prepare_grid(&mut self, area: egui::Rect, pixels_per_point: f32) -> PaneEvent {
+        // En pixels physiques entiers : l'échantillonnage au plus proche et
+        // les décalages entiers des glyphes en dépendent.
+        let origin = [
+            (area.min.x * pixels_per_point).round(),
+            (area.min.y * pixels_per_point).round(),
+        ];
+        let width = (area.max.x * pixels_per_point).round() - origin[0];
+        let height = (area.max.y * pixels_per_point).round() - origin[1];
+        let metrics = self.rasterizer.metrics();
+        // Jamais de taille dégénérée pour la session (fenêtre réduite, zone
+        // plus petite qu'une cellule) : elle garde la dernière valide.
+        let minimized = self.window.is_minimized() == Some(true);
+        if !minimized && width >= metrics.width && height >= metrics.height {
+            let size = GridSize::fit(
+                width,
+                height,
+                CellSize {
+                    width: metrics.width,
+                    height: metrics.height,
+                },
+            );
+            if self.grid_size != Some(size) {
+                self.grid_size = Some(size);
+                self.pane.set_size(size);
+                // Relue tout de suite, à la nouvelle taille.
+                self.session_stale = true;
+            }
+        }
+        let event = self.refresh_session();
+        if origin != self.grid_origin {
+            self.grid_origin = origin;
+            self.quads_stale = true;
+        }
+
+        let rebuilt = self.quads_stale;
+        if rebuilt {
+            self.quads_stale = false;
+            let frame = Frame {
+                origin,
+                metrics,
+                palette: &self.palette,
+            };
+            let rasterizer = &mut self.rasterizer;
+            let mut raster = |ch, style| rasterizer.rasterize(ch, style);
+            self.quads
+                .build_with_retry(&self.grid, &frame, &mut self.atlas, &mut raster);
+        }
+        let uploads = self.atlas.take_uploads();
+        self.grid_renderer.prepare(
+            &self.gpu.device,
+            &self.gpu.queue,
+            [self.gpu.config.width, self.gpu.config.height],
+            self.atlas.size(),
+            &uploads,
+            rebuilt.then(|| self.quads.as_slice()),
+        );
+        if rebuilt {
+            self.place_ime(origin, metrics.width, metrics.height);
+        }
+        event
+    }
+
+    /// Relit la session si elle a changé : la copie de sa grille, sa fin
+    /// (`Close` si le panneau doit se fermer).
+    fn refresh_session(&mut self) -> PaneEvent {
+        if !self.session_stale {
+            return PaneEvent::None;
+        }
+        self.session_stale = false;
+        // Avant la lecture : une sortie arrivée pendant la copie redemandera
+        // un réveil.
+        self.wake.consumed();
+        let event = self.pane.refresh(&mut self.grid);
+        self.quads_stale = true;
+        if !self.text_shown && self.grid.cells().iter().any(|cell| cell.ch != ' ') {
+            self.text_pending = true;
+        }
+        event
+    }
+
+    /// Place la fenêtre de composition de l'IME sur le curseur, seulement
+    /// quand il a bougé (sous Wayland, chaque appel renvoie un `Preedit`,
+    /// donc une image).
+    fn place_ime(&mut self, origin: [f32; 2], cell_width: f32, cell_height: f32) {
+        let cursor = self.grid.cursor;
+        let x = origin[0] + f32::from(cursor.col) * cell_width;
+        let y = origin[1] + f32::from(cursor.row) * cell_height;
+        let area = (
+            [x.round() as i32, y.round() as i32],
+            [cell_width.ceil() as u32, cell_height.ceil() as u32],
+        );
+        if self.ime_area != Some(area) {
+            self.ime_area = Some(area);
+            let ([x, y], [w, h]) = area;
+            self.window
+                .set_ime_cursor_area(PhysicalPosition::new(x, y), PhysicalSize::new(w, h));
         }
     }
 
@@ -311,8 +786,9 @@ impl Running {
             let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            // Au jalon 3, la grille du terminal sera dessinée dans cette même
-            // passe, avant egui.
+            // La grille d'abord, egui par-dessus (sa zone centrale est
+            // transparente).
+            let [r, g, b, a] = self.palette.background().map(f64::from);
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("egui"),
@@ -321,13 +797,14 @@ impl Running {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
                     ..Default::default()
                 })
                 .forget_lifetime();
+            self.grid_renderer.paint(&mut pass);
             self.renderer.render(&mut pass, primitives, &screen);
         }
         // Soumis même sans image : les tampons d'egui restent à jour.
@@ -344,5 +821,30 @@ impl Running {
             self.renderer.free_texture(&id);
         }
         retry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: Duration = Duration::from_millis(10);
+
+    #[test]
+    fn le_reveil_est_rearme_par_l_evenement_quand_les_images_ne_viennent_pas() {
+        let now = Instant::now();
+        // Aucune image encore, ou fenêtre réduite : l'événement réarme.
+        assert!(rearm_on_event(false, None, now, FRAME));
+        assert!(rearm_on_event(true, Some(now), now, FRAME));
+        // Pas d'image depuis plus de 4 rafraîchissements (cachée, couverte).
+        assert!(rearm_on_event(false, Some(now - FRAME * 5), now, FRAME));
+    }
+
+    #[test]
+    fn les_images_qui_viennent_rearment_le_reveil_elles_memes() {
+        let now = Instant::now();
+        assert!(!rearm_on_event(false, Some(now), now, FRAME));
+        assert!(!rearm_on_event(false, Some(now - FRAME * 3), now, FRAME));
+        assert!(!rearm_on_event(false, Some(now - FRAME * 4), now, FRAME));
     }
 }

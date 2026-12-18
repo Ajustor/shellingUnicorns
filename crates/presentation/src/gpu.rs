@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use winit::window::Window;
 
+use crate::timing::Steps;
+
 /// Ce qui empêche d'obtenir un GPU pour la fenêtre.
 #[derive(Debug, thiserror::Error)]
 pub enum GpuError {
@@ -15,6 +17,46 @@ pub enum GpuError {
     Device(#[from] wgpu::RequestDeviceError),
     #[error("la surface n'est pas prise en charge par l'adaptateur")]
     Unsupported,
+}
+
+/// Les backends essayés dans l'ordre, sans `WGPU_BACKEND`. Sous Windows,
+/// Vulkan d'abord et seul : initialiser tous les backends (DX12 et OpenGL
+/// en plus) coûtait 300 à 400 ms au démarrage, et la fenêtre s'affiche
+/// environ 190 ms plus tôt qu'avec DX12 seul, dont la compilation des
+/// shaders (FXC) coûte 250 ms (médianes de 6 lancements entrelacés, AMD
+/// 780M, 18/12/2026). Puis DX12, puis OpenGL. Ailleurs, les backends par
+/// défaut.
+#[cfg(windows)]
+const BACKEND_ORDER: &[wgpu::Backends] = &[
+    wgpu::Backends::VULKAN,
+    wgpu::Backends::DX12,
+    wgpu::Backends::GL,
+];
+#[cfg(not(windows))]
+const BACKEND_ORDER: &[wgpu::Backends] = &[wgpu::Backends::all()];
+
+/// L'instance, la surface de `window` et un adaptateur qui la prend en
+/// charge, sur `backends`.
+fn open_adapter(
+    window: &Arc<Window>,
+    backends: wgpu::Backends,
+    steps: &mut Steps,
+) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter), GpuError> {
+    let mut descriptor =
+        wgpu::InstanceDescriptor::new_with_display_handle(Box::new(Arc::clone(window))).with_env();
+    descriptor.backends = backends;
+    let instance = wgpu::Instance::new(descriptor);
+    steps.mark("instance wgpu");
+    let surface = instance.create_surface(Arc::clone(window))?;
+    steps.mark("surface créée");
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        force_fallback_adapter: false,
+        compatible_surface: Some(&surface),
+        ..Default::default()
+    }))?;
+    steps.mark("adaptateur");
+    Ok((instance, surface, adapter))
 }
 
 /// Ce que donne la surface quand on lui demande une image.
@@ -45,22 +87,43 @@ impl Gpu {
     /// Ouvre le GPU pour `window` et configure sa surface à la taille de la
     /// fenêtre. Mode de présentation : `Mailbox` si disponible (latence
     /// faible sans déchirure), sinon `Fifo` (toujours disponible).
-    pub fn new(window: Arc<Window>) -> Result<Self, GpuError> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
-                Box::new(Arc::clone(&window)),
-            ));
+    ///
+    /// `WGPU_BACKEND`, s'il est donné, est suivi strictement (son erreur est
+    /// rendue telle quelle). Sinon, les backends de [`BACKEND_ORDER`] sont
+    /// essayés l'un après l'autre, chaque essai allant jusqu'à la surface
+    /// configurée.
+    pub fn new(window: Arc<Window>, steps: &mut Steps) -> Result<Self, GpuError> {
+        if let Some(backends) = wgpu::Backends::from_env() {
+            return Self::try_open(&window, backends, steps);
+        }
+        let mut last = GpuError::Unsupported;
+        for &backends in BACKEND_ORDER {
+            match Self::try_open(&window, backends, steps) {
+                Ok(gpu) => return Ok(gpu),
+                Err(error) => {
+                    log::warn!("GPU {backends:?} : {error}");
+                    last = error;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Ouvre tout le GPU sur `backends` : instance, surface, adaptateur,
+    /// device et surface configurée. Rien n'est gardé d'un essai raté (une
+    /// seule surface par fenêtre sur certains backends).
+    fn try_open(
+        window: &Arc<Window>,
+        backends: wgpu::Backends,
+        steps: &mut Steps,
+    ) -> Result<Self, GpuError> {
+        let window = Arc::clone(window);
         let size = window.inner_size();
-        let surface = instance.create_surface(Arc::clone(&window))?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))?;
+        let (instance, surface, adapter) = open_adapter(&window, backends, steps)?;
         log::info!("adaptateur GPU : {:?}", adapter.get_info());
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+        steps.mark("device");
         // Par défaut, wgpu panique sur ces erreurs : on les journalise.
         device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
             log::error!("erreur wgpu : {error}");
@@ -100,6 +163,7 @@ impl Gpu {
         );
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
+        steps.mark("surface configurée");
 
         Ok(Self {
             instance,

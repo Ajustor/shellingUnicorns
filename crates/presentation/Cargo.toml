@@ -17,8 +17,16 @@ winit.workspace = true
 wgpu.workspace = true
 unicorns-ui.workspace = true
 pollster.workspace = true
+swash.workspace = true
+etagere.workspace = true
+bytemuck.workspace = true
 thiserror.workspace = true
 log.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+# Les faux des ports, pour les tests du panneau.
+application = { workspace = true, features = ["fakes"] }
 
 [lints]
 workspace = true

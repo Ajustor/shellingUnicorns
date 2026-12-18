@@ -1,2 +1,5 @@
-//! Adaptateurs des ports de l'application. Le premier (session locale
-//! alacritty_terminal + portable-pty) arrive au jalon 3.
+//! Adaptateurs des ports de l'application.
+
+pub mod local_session;
+pub mod shell_detector;
+mod term_grid;

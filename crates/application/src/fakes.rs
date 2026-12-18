@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
+use domain::vt::{encode_key, KeyInput, TermModes};
 
 use crate::errors::{ClipboardError, ConfigError, SessionError, UpdateError};
 use crate::grid::GridBuffer;
@@ -103,6 +104,11 @@ impl FakeSessionHandle {
     pub fn size(&self) -> GridSize {
         lock(&self.screen).size
     }
+
+    /// La fin du processus : `code: None` après `close`.
+    pub fn exit_status(&self) -> Option<ExitStatus> {
+        lock(&self.screen).exit
+    }
 }
 
 /// Une session qui renvoie en écho ce qu'on lui écrit.
@@ -135,6 +141,13 @@ impl TerminalSession for FakeSession {
         }
         self.notify.notify();
         Ok(())
+    }
+
+    fn send_key(&mut self, input: &KeyInput) -> Result<(), SessionError> {
+        match encode_key(input, TermModes::default()) {
+            Some(bytes) => self.write(&bytes),
+            None => Ok(()),
+        }
     }
 
     fn resize(&mut self, size: GridSize) -> Result<(), SessionError> {
@@ -179,6 +192,16 @@ impl TerminalSession for FakeSession {
 
     fn title(&self) -> Option<String> {
         lock(&self.screen).title.clone()
+    }
+
+    fn close(&mut self) {
+        {
+            let mut screen = lock(&self.screen);
+            if screen.exit.is_none() {
+                screen.exit = Some(ExitStatus { code: None });
+            }
+        }
+        self.notify.notify();
     }
 }
 

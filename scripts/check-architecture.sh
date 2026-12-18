@@ -77,7 +77,8 @@ deny_pattern() {
 check domain thiserror
 check application domain crossbeam-channel thiserror
 check presentation application domain \
-  egui egui-winit egui-wgpu egui-phosphor unicorns-ui winit wgpu pollster thiserror log
+  egui egui-winit egui-wgpu egui-phosphor unicorns-ui winit wgpu pollster thiserror log \
+  swash etagere bytemuck
 # L'infrastructure ne voit ni la fenêtre ni le GPU : la grille passe par
 # GridBuffer (application), jamais par des types winit, wgpu ou egui.
 deny_pattern infrastructure presentation app eframe unicorns-ui naga 'egui*' 'wgpu*' 'winit*'
