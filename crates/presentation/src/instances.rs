@@ -127,16 +127,28 @@ pub fn build_instances(
         }
     }
 
-    let cursor = grid.cursor;
-    let block = cursor.visible && cursor.shape == CursorShape::Block;
-    if block {
-        let wide = grid
+    // Le curseur sur la moitié droite d'un caractère large couvre le
+    // caractère entier ; hors de la grille, il n'est pas dessiné.
+    let mut cursor = grid.cursor;
+    if cursor.col > 0
+        && grid
             .cell(cursor.row, cursor.col)
-            .is_some_and(|c| c.flags.contains(CellFlags::WIDE));
-        let span = if wide { 2.0 } else { 1.0 };
+            .is_some_and(|c| c.flags.contains(CellFlags::WIDE_SPACER))
+    {
+        cursor.col -= 1;
+    }
+    let cursor_cell = grid.cell(cursor.row, cursor.col);
+    let cursor_visible = cursor.visible && cursor_cell.is_some();
+    let cursor_span = if cursor_cell.is_some_and(|c| c.flags.contains(CellFlags::WIDE)) {
+        2.0
+    } else {
+        1.0
+    };
+    let block = cursor_visible && cursor.shape == CursorShape::Block;
+    if block {
         out.push(solid(
             [cell_x(cursor.col), cell_y(cursor.row)],
-            [m.width * span, m.height],
+            [m.width * cursor_span, m.height],
             frame.palette.cursor(),
         ));
     }
@@ -204,13 +216,13 @@ pub fn build_instances(
     }
     out.append(&mut decorations);
 
-    if cursor.visible && !block {
+    if cursor_visible && !block {
         let (x, y) = (cell_x(cursor.col), cell_y(cursor.row));
         let thickness = (m.width / 8.0).round().clamp(1.0, 2.0);
         out.push(match cursor.shape {
             CursorShape::Underline => solid(
                 [x, y + m.height - thickness],
-                [m.width, thickness],
+                [m.width * cursor_span, thickness],
                 frame.palette.cursor(),
             ),
             CursorShape::Bar | CursorShape::Block => {
@@ -422,6 +434,48 @@ mod tests {
         let palette = TermPalette::new(&Theme::unicorns());
         let out = build(&grid(3, 1, "abc"));
         assert!(out.iter().all(|i| i.color != palette.cursor()));
+    }
+
+    #[rstest::rstest]
+    fn un_curseur_hors_de_la_grille_n_est_pas_dessine(
+        #[values(CursorShape::Block, CursorShape::Bar, CursorShape::Underline)] shape: CursorShape,
+        #[values((0, 3), (1, 0), (7, 9))] at: (u16, u16),
+    ) {
+        let mut g = grid(3, 1, "abc");
+        g.cursor.visible = true;
+        g.cursor.shape = shape;
+        (g.cursor.row, g.cursor.col) = at;
+        let palette = TermPalette::new(&Theme::unicorns());
+        let out = build(&g);
+        assert!(out.iter().all(|i| i.color != palette.cursor()));
+        // Et le texte n'est pas inversé.
+        assert!(kinds(&out, KIND_GLYPH)
+            .iter()
+            .all(|i| i.color != palette.background()));
+    }
+
+    #[test]
+    fn le_curseur_sur_la_moitie_droite_d_un_caractere_large_couvre_le_caractere() {
+        let mut g = grid(4, 1, "漢 b");
+        g.cell_mut(0, 0).expect("c").flags.insert(CellFlags::WIDE);
+        g.cell_mut(0, 1)
+            .expect("c")
+            .flags
+            .insert(CellFlags::WIDE_SPACER);
+        g.cursor.visible = true;
+        g.cursor.shape = CursorShape::Block;
+        g.cursor.col = 1;
+        let out = build(&g);
+        let palette = TermPalette::new(&Theme::unicorns());
+        let cursor = out
+            .iter()
+            .find(|i| i.kind == KIND_SOLID && i.color == palette.cursor())
+            .expect("curseur");
+        assert_eq!(cursor.pos, [5.0, 40.0]);
+        assert_eq!(cursor.size, [20.0, 20.0]);
+        let glyphs = kinds(&out, KIND_GLYPH);
+        assert_eq!(glyphs[0].color, palette.background(), "漢 inversé");
+        assert_ne!(glyphs[1].color, palette.background(), "b normal");
     }
 
     #[test]
