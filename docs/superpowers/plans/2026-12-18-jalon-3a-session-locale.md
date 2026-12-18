@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.95, alacritty_terminal 0.26 (`default-features = false`), portable-pty 0.9, rstest.
 
-**Références :** `docs/BRIEF.md` (Architecture clean, Fils d'exécution), `docs/superpowers/notes-api-jalon-3.md` (**faits d'API vérifiés : à lire avant d'écrire du code d'infrastructure**), `docs/superpowers/notes-jalons-3-4.md` (section Sessions). Essais compilés : `C:\Users\alexa\AppData\Local\Temp\claude\s\691840914253\scratchpad\api-probe\src\{term_probe.rs,pty_fast.rs}`.
+**Références :** `docs/BRIEF.md` (Architecture clean, Fils d'exécution), `docs/superpowers/notes-api-jalon-3.md` (**faits d'API vérifiés : à lire avant d'écrire du code d'infrastructure**), `docs/superpowers/notes-jalons-3-4.md` (section Sessions). Essais compilés (copiés dans le dépôt, hors workspace) : `docs/superpowers/essais-api/{term_probe.rs,pty_fast.rs}`.
 
 **Environnement :** préfixer cargo par `RUSTC_WRAPPER=` (sccache absent). Git Bash sous Windows. Fins de ligne LF. Commits `git commit -m "…" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`. Ne pas pousser.
 
@@ -654,10 +654,12 @@ pub(crate) fn snapshot<L>(term: &Term<L>, grid: &mut GridBuffer) {
 
 ### Task 4 : la session locale (infrastructure/local_session.rs)
 
+**Ordre TDD :** écrire d'abord le fichier de tests de la Task 6 (Step 1), avec un `local_session.rs` qui ne déclare que `pub struct LocalSessionFactory { pub scrollback: usize }` ; lancer `cargo test -p infrastructure --test session_locale` et montrer l'échec (compilation) ; puis implémenter ci-dessous. La Task 6 lance ensuite ces tests et fait les vérifications.
+
 Quatre fils par session, sans `join` bloquant :
 - **écriture** : reçoit des `Vec<u8>` par canal (de `write`, `send_key` et des réponses `PtyWrite` du terminal) et les écrit dans le PTY. Créé **avant** le lancement de l'enfant (ConPTY demande la position du curseur et attend la réponse).
-- **lecture** : `read` bloquant, envoie les octets au fil d'analyse ; s'arrête à la fin de fichier.
-- **analyse** : possède le `Processor`, prend le verrou du `Term`, traite tous les paquets en attente, relâche le verrou, **puis** notifie. Respecte l'échéance des mises à jour synchronisées (`recv_timeout`).
+- **lecture** : `read` bloquant, envoie les octets au fil d'analyse par un canal **borné** (`sync_channel(8)` de paquets de 64 Kio) : quand l'analyse prend du retard, le lecteur attend, donc le PTY et le programme aussi (la mémoire ne grossit pas) ; s'arrête à la fin de fichier.
+- **analyse** : possède le `Processor`, prend le verrou du `Term`, traite les paquets en attente **jusqu'à 1 Mio par prise du verrou** (sinon un `cat` sans fin le garderait toujours et figerait l'interface), relâche le verrou, **puis** notifie. Respecte l'échéance des mises à jour synchronisées (`recv_timeout`).
 - **attente** : `child.wait()`, range le code de sortie, libère le master (ce qui donne la fin de fichier sous ConPTY), notifie.
 
 Fermer (ou libérer) la session tue l'enfant ; les fils se terminent d'eux-mêmes.
@@ -672,7 +674,7 @@ Fermer (ou libérer) la session tue l'enfant ; les fils se terminent d'eux-même
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Instant;
@@ -696,6 +698,12 @@ use crate::term_grid::{modes, snapshot, TermDims};
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// Paquets lus d'avance au plus (64 Kio chacun) : au-delà, le lecteur attend.
+const READ_QUEUE: usize = 8;
+/// Octets analysés au plus par prise du verrou du `Term`, pour que la
+/// présentation puisse copier la grille même pendant un flot continu.
+const MAX_BYTES_PER_LOCK: usize = 1024 * 1024;
 
 fn pty_size(size: GridSize) -> PtySize {
     PtySize { rows: size.rows.max(1), cols: size.cols.max(1), pixel_width: 0, pixel_height: 0 }
@@ -778,7 +786,7 @@ impl SessionFactory for LocalSessionFactory {
         let listener = Listener { writer: input.clone(), title: Arc::clone(&title) };
         let term: SharedTerm = Arc::new(FairMutex::new(Term::new(config, &TermDims::of(size), listener)));
 
-        let (bytes, bytes_rx) = mpsc::channel::<Vec<u8>>();
+        let (bytes, bytes_rx) = mpsc::sync_channel::<Vec<u8>>(READ_QUEUE);
         spawn_reader(reader, bytes);
         spawn_parser(Arc::clone(&term), bytes_rx, Arc::clone(&notify));
 
@@ -799,7 +807,9 @@ impl SessionFactory for LocalSessionFactory {
                     };
                     *lock(&exit) = Some(status);
                     // Libérer le master donne la fin de fichier au lecteur (ConPTY).
-                    lock(&master).take();
+                    // Hors du verrou : ClosePseudoConsole peut être lent.
+                    let released = lock(&master).take();
+                    drop(released);
                     notify.notify();
                 })
                 .map_err(|e| spawn_error(e.to_string()))?;
@@ -822,7 +832,7 @@ fn spawn_writer(mut writer: Box<dyn Write + Send>, input: Receiver<Vec<u8>>) {
     }
 }
 
-fn spawn_reader(mut reader: Box<dyn Read + Send>, bytes: Sender<Vec<u8>>) {
+fn spawn_reader(mut reader: Box<dyn Read + Send>, bytes: SyncSender<Vec<u8>>) {
     let spawned = thread::Builder::new().name("session-lecture".into()).spawn(move || {
         let mut buffer = vec![0_u8; 64 * 1024];
         loop {
@@ -854,9 +864,12 @@ fn spawn_parser(term: SharedTerm, bytes: Receiver<Vec<u8>>, notify: Arc<dyn Noti
                 match received {
                     Ok(chunk) => {
                         parser.advance(&mut *term, &chunk);
-                        // Tout ce qui attend déjà, sous le même verrou.
-                        while let Ok(more) = bytes.try_recv() {
+                        // Ce qui attend déjà, sous le même verrou, dans la limite.
+                        let mut parsed = chunk.len();
+                        while parsed < MAX_BYTES_PER_LOCK {
+                            let Ok(more) = bytes.try_recv() else { break };
                             parser.advance(&mut *term, &more);
+                            parsed += more.len();
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => parser.stop_sync(&mut *term),
@@ -937,7 +950,7 @@ impl Drop for LocalSession {
 }
 ```
 
-Notes : `term.lock()` de `FairMutex` rend une garde `parking_lot` ; `&*guard` donne `&Term`. Si `modes(&self.term.lock())` ne passe pas l'emprunt, écrire `let guard = self.term.lock(); let modes = modes(&guard); drop(guard);`.
+Notes : un code de sortie Windows au-delà de `i32::MAX` (par exemple après Ctrl+C) devient `code: None`, lu comme « tué » : acceptable, à noter. `term.lock()` de `FairMutex` rend une garde `parking_lot` ; `&*guard` donne `&Term`. Si `modes(&self.term.lock())` ne passe pas l'emprunt, écrire `let guard = self.term.lock(); let modes = modes(&guard); drop(guard);`.
 
 - [ ] **Step 2 :** `RUSTC_WRAPPER= cargo clippy -p infrastructure --all-targets -- -D warnings` propre.
 - [ ] **Step 3 : Commit** `feat(infrastructure): session locale (portable-pty + alacritty_terminal, fils sans join bloquant)`
@@ -1078,7 +1091,7 @@ fn detect() -> Vec<Profile> {
 
 **Files:** `crates/infrastructure/tests/session_locale.rs`.
 
-- [ ] **Step 1 : écrire les tests**
+- [ ] **Step 1 : écrire les tests** (déjà fait au début de la Task 4 : les relire)
 
 ```rust
 //! Un vrai shell, dans un vrai PTY, sans fenêtre.
@@ -1176,6 +1189,32 @@ fn on_tape_une_commande_on_redimensionne_puis_on_quitte() {
     wait_for("fin du shell", || session.exit_status().is_some());
     assert_eq!(session.exit_status().and_then(|s| s.code), Some(0));
     assert_eq!(session.write(b"x"), Err(SessionError::Exited));
+}
+
+/// Un programme qui écrit sans fin.
+fn flood() -> Profile {
+    let mut p = if cfg!(windows) { Profile::new("cmd", "cmd.exe") } else { Profile::new("sh", "/bin/sh") };
+    p.args = if cfg!(windows) {
+        vec!["/c".into(), "for /l %i in (0,0,1) do @echo licorne-licorne-licorne-licorne-licorne".into()]
+    } else {
+        vec!["-c".into(), "yes licorne-licorne-licorne-licorne-licorne".into()]
+    };
+    p
+}
+
+#[test]
+fn un_flot_continu_ne_bloque_ni_la_copie_ni_la_fermeture() {
+    let notify = Arc::new(CountingNotify::default());
+    let mut session = open(&flood(), notify);
+    wait_for("le flot commence", || screen(session.as_ref()).contains("licorne"));
+    for _ in 0..20 {
+        let start = Instant::now();
+        let _ = screen(session.as_ref());
+        assert!(start.elapsed() < Duration::from_millis(500), "copie bloquée {:?}", start.elapsed());
+        thread::sleep(Duration::from_millis(10));
+    }
+    session.close();
+    wait_for("fin après fermeture", || session.exit_status().is_some());
 }
 
 #[test]
