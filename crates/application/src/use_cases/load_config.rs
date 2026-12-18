@@ -3,6 +3,7 @@
 
 use domain::config::{Config, ConfigIssue};
 use domain::keys::Platform;
+use domain::theme::Theme;
 
 use crate::ports::ConfigStore;
 
@@ -16,6 +17,9 @@ pub struct LoadedConfig {
 pub struct LoadConfig<'a> {
     pub store: &'a dyn ConfigStore,
     pub platform: Platform,
+    /// Les thèmes disponibles en plus des intégrés (lus en fichiers par
+    /// l'infrastructure au jalon 4 ; vide d'ici là).
+    pub themes: &'a [Theme],
 }
 
 impl LoadConfig<'_> {
@@ -27,7 +31,7 @@ impl LoadConfig<'_> {
                 issues: Vec::new(),
             },
             Ok(Some(read)) => {
-                let (config, invalid) = Config::from_raw(&read.raw, self.platform);
+                let (config, invalid) = Config::from_raw(&read.raw, self.platform, self.themes);
                 let mut issues = read.issues;
                 issues.extend(invalid);
                 LoadedConfig { config, issues }
@@ -52,6 +56,7 @@ mod tests {
         LoadConfig {
             store: &store,
             platform: Platform::Linux,
+            themes: &[],
         }
         .execute()
     }

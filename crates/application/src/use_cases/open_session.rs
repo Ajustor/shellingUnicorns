@@ -44,6 +44,7 @@ impl OpenSession<'_> {
         let profiles = self.detector.profiles();
         let profile = pick_profile(&profiles, preferred)
             .ok_or(OpenError::NoShell)?
+            .profile
             .clone();
         let session = self
             .factory

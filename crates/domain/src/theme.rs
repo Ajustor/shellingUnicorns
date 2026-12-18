@@ -28,19 +28,33 @@ impl Theme {
             selection: Rgb::hex(0x3a2c63),
             ansi: [
                 0x2f2350, 0xf28b82, 0x81c995, 0xfdd663, 0x8ab4f8, 0xc4b5ff, 0x5adcff, 0xb9b0d8,
-                0x5b4d85, 0xff9e97, 0x9be3ad, 0xffe48a, 0xa8c7ff, 0xddd2ff, 0x8ce8ff, 0xece7ff,
+                0x6f60a0, 0xff9e97, 0x9be3ad, 0xffe48a, 0xa8c7ff, 0xddd2ff, 0x8ce8ff, 0xece7ff,
             ]
             .map(Rgb::hex),
         }
     }
 
     /// Un thème intégré à l'app, par son nom (casse et espaces ignorés).
-    /// Les thèmes en fichiers TOML arrivent au jalon 4.
     pub fn builtin(name: &str) -> Option<Self> {
-        name.trim()
-            .eq_ignore_ascii_case(Self::DEFAULT_NAME)
-            .then(Self::unicorns)
+        same_name(name, Self::DEFAULT_NAME).then(Self::unicorns)
     }
+
+    /// Le thème nommé `name` (casse et espaces autour ignorés) : un intégré
+    /// d'abord, sinon un de `extra` (les thèmes en fichiers TOML, lus par
+    /// l'infrastructure au jalon 4).
+    pub fn find(name: &str, extra: &[Theme]) -> Option<Self> {
+        Self::builtin(name).or_else(|| {
+            extra
+                .iter()
+                .find(|theme| same_name(name, &theme.name))
+                .cloned()
+        })
+    }
+}
+
+/// Deux noms de thème égaux, casse et espaces autour ignorés.
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
 #[cfg(test)]
@@ -110,6 +124,47 @@ mod tests {
     #[test]
     fn un_theme_inconnu_n_existe_pas() {
         assert_eq!(Theme::builtin("solarized"), None);
+    }
+
+    #[test]
+    fn le_noir_clair_se_lit_sur_le_fond_sans_rattraper_le_blanc() {
+        // ANSI 8 sert aux suggestions de fish et zsh : il doit se lire.
+        let t = Theme::unicorns();
+        let ratio = contrast(t.ansi[8], t.background);
+        assert!(
+            ratio >= 3.0,
+            "ANSI 8 ({}) : contraste {ratio:.2}",
+            t.ansi[8]
+        );
+        assert!(luminance(t.ansi[8]) < luminance(t.ansi[7]));
+    }
+
+    fn theme_nomme(name: &str) -> Theme {
+        Theme {
+            name: name.to_string(),
+            ..Theme::unicorns()
+        }
+    }
+
+    #[rstest]
+    #[case("Solarized", Some("Solarized"))]
+    #[case(" solarized ", Some("Solarized"))]
+    #[case("unicorns", Some("unicorns"))]
+    #[case("dracula", None)]
+    fn un_theme_se_trouve_parmi_les_integres_puis_les_autres(
+        #[case] name: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let extra = [theme_nomme("Solarized")];
+        let found = Theme::find(name, &extra).map(|t| t.name);
+        assert_eq!(found.as_deref(), expected);
+    }
+
+    #[test]
+    fn un_theme_integre_passe_avant_un_fichier_du_meme_nom() {
+        let mut copie = theme_nomme("Unicorns");
+        copie.background = Rgb::hex(0x000000);
+        assert_eq!(Theme::find("unicorns", &[copie]), Some(Theme::unicorns()));
     }
 
     #[test]

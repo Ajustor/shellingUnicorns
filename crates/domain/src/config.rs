@@ -96,8 +96,13 @@ impl Config {
     }
 
     /// Valide `raw` : chaque valeur correcte est prise, chaque valeur
-    /// fautive est remplacée par son défaut et signalée.
-    pub fn from_raw(raw: &RawConfig, platform: Platform) -> (Self, Vec<ConfigIssue>) {
+    /// fautive est remplacée par son défaut et signalée. `themes` : les
+    /// thèmes disponibles en plus des intégrés (fichiers, au jalon 4).
+    pub fn from_raw(
+        raw: &RawConfig,
+        platform: Platform,
+        themes: &[Theme],
+    ) -> (Self, Vec<ConfigIssue>) {
         let mut config = Self::defaults(platform);
         let mut issues = Vec::new();
 
@@ -130,7 +135,7 @@ impl Config {
             }
         }
         if let Some(name) = &raw.theme {
-            match Theme::builtin(name) {
+            match Theme::find(name, themes) {
                 Some(theme) => config.theme = theme,
                 None => issues.push(ConfigIssue::new(
                     "theme",
@@ -182,7 +187,7 @@ mod tests {
     use rstest::rstest;
 
     fn load(raw: RawConfig) -> (Config, Vec<ConfigIssue>) {
-        Config::from_raw(&raw, Platform::Linux)
+        Config::from_raw(&raw, Platform::Linux, &[])
     }
 
     fn keys_of(issues: &[ConfigIssue]) -> Vec<&str> {
@@ -309,6 +314,22 @@ mod tests {
             keys_of(&issues),
             vec!["theme", "close_on_exit", "updates", "keys"]
         );
+    }
+
+    #[test]
+    fn un_theme_en_fichier_peut_etre_choisi() {
+        let solarized = Theme {
+            name: "Solarized".into(),
+            ..Theme::unicorns()
+        };
+        let raw = RawConfig {
+            theme: Some("solarized".into()),
+            ..RawConfig::default()
+        };
+        let (config, issues) =
+            Config::from_raw(&raw, Platform::Linux, std::slice::from_ref(&solarized));
+        assert!(issues.is_empty());
+        assert_eq!(config.theme, solarized);
     }
 
     #[rstest]
