@@ -10,6 +10,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowId};
 
 use crate::gpu::{Acquired, Gpu};
@@ -41,6 +42,8 @@ struct Running {
     /// Durée d'un rafraîchissement de l'écran : l'écart minimal entre deux
     /// images.
     frame_interval: Duration,
+    /// L'écran dont `frame_interval` vient.
+    monitor: Option<MonitorHandle>,
     /// Quand la dernière image a été dessinée.
     last_frame: Option<Instant>,
     /// Images dessinées depuis l'ouverture (journal de debug).
@@ -107,9 +110,9 @@ impl ApplicationHandler for App {
                 running.gpu.resize(size.width, size.height);
                 running.request_repaint(&mut self.next_repaint);
             }
-            WindowEvent::ScaleFactorChanged { .. } => {
-                running.frame_interval = frame_interval(&running.window);
-            }
+            WindowEvent::ScaleFactorChanged { .. } => running.refresh_monitor(true),
+            // Changer d'écran peut changer la fréquence sans changer l'échelle.
+            WindowEvent::Moved(_) => running.refresh_monitor(false),
             _ => {}
         }
         if response.repaint {
@@ -130,11 +133,10 @@ impl ApplicationHandler for App {
     }
 }
 
-/// La durée d'un rafraîchissement de l'écran de `window`, 60 Hz si
-/// l'écran ne la donne pas.
-fn frame_interval(window: &Window) -> Duration {
-    let millihertz = window
-        .current_monitor()
+/// La durée d'un rafraîchissement de `monitor`, 60 Hz si l'écran est
+/// inconnu ou ne la donne pas.
+fn frame_interval(monitor: Option<&MonitorHandle>) -> Duration {
+    let millihertz = monitor
         .and_then(|monitor| monitor.refresh_rate_millihertz())
         .filter(|&mhz| mhz > 0)
         .unwrap_or(DEFAULT_REFRESH_MILLIHERTZ);
@@ -179,7 +181,8 @@ impl Running {
         );
         let mut viewport = ViewportInfo::default();
         egui_winit::update_viewport_info(&mut viewport, egui.egui_ctx(), &window, true);
-        let frame_interval = frame_interval(&window);
+        let monitor = window.current_monitor();
+        let frame_interval = frame_interval(monitor.as_ref());
 
         Ok(Self {
             window,
@@ -188,9 +191,20 @@ impl Running {
             renderer,
             viewport,
             frame_interval,
+            monitor,
             last_frame: None,
             frames: 0,
         })
+    }
+
+    /// Relit la fréquence de l'écran de la fenêtre : toujours si `force`,
+    /// sinon seulement si la fenêtre a changé d'écran.
+    fn refresh_monitor(&mut self, force: bool) {
+        let monitor = self.window.current_monitor();
+        if force || monitor != self.monitor {
+            self.frame_interval = frame_interval(monitor.as_ref());
+            self.monitor = monitor;
+        }
     }
 
     /// Demande une image, tout de suite si un rafraîchissement de l'écran

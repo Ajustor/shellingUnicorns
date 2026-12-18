@@ -65,6 +65,7 @@ impl Gpu {
         device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
             log::error!("erreur wgpu : {error}");
         }));
+        // Jalon 4 : recréer le device au lieu de rester figé.
         device.set_device_lost_callback(|reason, message| {
             log::error!("device GPU perdu ({reason:?}) : {message}");
         });
@@ -144,6 +145,15 @@ impl Gpu {
                 Acquired::Frame(frame)
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
+                // À la taille réelle de la fenêtre. Réduite ou sans taille
+                // (fenêtre non affichée), on attend : le Resized du retour
+                // redemandera une image.
+                let size = self.window.inner_size();
+                if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
+                    return Acquired::Skip { retry: false };
+                }
+                self.config.width = size.width;
+                self.config.height = size.height;
                 surface.configure(&self.device, &self.config);
                 Acquired::Skip { retry: true }
             }
