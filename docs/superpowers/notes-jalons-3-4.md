@@ -152,3 +152,25 @@ Relevé à la revue du 3b (rendu de la grille) :
   ne garde que son opacité (dessiné dans la couleur du texte) et un
   caractère absent de la police n'est pas dessiné (`漢字` de la
   démonstration).
+
+## Démarrage et branchement (jalon 4)
+
+Relevé à la revue du 3c et de l'optimisation du démarrage.
+
+- Fin du processus : un signal à part, qui ne passe pas par le
+  regroupement de `Notify` (aujourd'hui, une fenêtre sans image réarme le
+  réveil à chaque événement pour ne pas manquer la fin).
+- GPU : écarter les adaptateurs « Dozen » (Vulkan sur D3D12, logiciel de
+  traduction) quand Vulkan est essayé en premier sous Windows.
+- GPU : DXC pour le repli DX12 (FXC compile les shaders d'egui en 250 ms
+  environ).
+- Fil d'ouverture du shell : le joindre à la fermeture de l'app (ou
+  rattacher les shells à un job object) pour qu'aucun processus ne survive
+  si l'app se ferme pendant l'ouverture.
+- `keymap::route` : injecter le prédicat `implemented` pour que ses tests
+  ne dépendent pas des actions réellement faites ; supprimer le test
+  garde-fou `aucune_action_n_est_encore_implementee` quand les actions
+  arrivent.
+- Fenêtre créée invisible et montrée après la première image : à vérifier
+  sur de vraies machines sous Wayland, X11 et macOS (premier `present`
+  d'une fenêtre cachée, activation au premier plan).
