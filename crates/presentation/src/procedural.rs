@@ -111,14 +111,14 @@ fn bands(len: u32, w: Weight, t: u32) -> Vec<(u32, u32)> {
 /// Où une branche s'arrête au centre, selon les branches de l'autre axe
 /// (`before` : haut ou gauche, `after` : bas ou droite) sur `len` pixels.
 /// Rend (début de la branche « après », fin de la branche « avant ») pour
-/// le trait `stroke` sur `strokes` de la branche.
+/// le trait `stroke` sur `strokes` de la branche. `through` : la branche
+/// opposée existe (un trait simple traverse alors le double, ╪ ╫).
 fn junction(
     len: u32,
     t: u32,
-    before: Weight,
-    after: Weight,
-    stroke: usize,
-    strokes: usize,
+    (before, after): (Weight, Weight),
+    (stroke, strokes): (usize, usize),
+    through: bool,
 ) -> (u32, u32) {
     match before.max(after) {
         Weight::None | Weight::Light => {
@@ -141,7 +141,7 @@ fn junction(
                     after == Weight::Double
                 }
             } else {
-                before == Weight::Double && after == Weight::Double
+                before == Weight::Double && after == Weight::Double && !through
             };
             if inside {
                 inner
@@ -268,7 +268,8 @@ impl Canvas {
             let strokes = bands(h, arm, t);
             let n = strokes.len();
             for (i, (y0, y1)) in strokes.into_iter().enumerate() {
-                let (from, to) = junction(w, t, up, down, i, n);
+                let through = left != Weight::None && right != Weight::None;
+                let (from, to) = junction(w, t, (up, down), (i, n), through);
                 if toward_right {
                     self.rect(from, y0, w, y1);
                 } else {
@@ -280,7 +281,8 @@ impl Canvas {
             let strokes = bands(w, arm, t);
             let n = strokes.len();
             for (i, (x0, x1)) in strokes.into_iter().enumerate() {
-                let (from, to) = junction(h, t, left, right, i, n);
+                let through = up != Weight::None && down != Weight::None;
+                let (from, to) = junction(h, t, (left, right), (i, n), through);
                 if toward_bottom {
                     self.rect(x0, from, x1, h);
                 } else {
@@ -722,6 +724,25 @@ mod tests {
             let row = Mask::of('─', &SCALED).rows_in_col(0)[0];
             let gaps = (0..g.0.width).filter(|&x| g.at(x, row) == 0).count();
             assert!(gaps > 0, "{ch:?}");
+        }
+    }
+
+    /// ╪ et ╫ : le trait simple traverse le double sans trou.
+    #[rstest]
+    fn le_trait_simple_traverse_le_double(#[values(ODD, EVEN, SCALED)] m: CellMetrics) {
+        let cross = Mask::of('╪', &m);
+        let cols = Mask::of('│', &m).cols_in_row(0);
+        for y in 0..cross.0.height {
+            for &x in &cols {
+                assert_eq!(cross.at(x, y), 255, "╪ ({x}, {y})");
+            }
+        }
+        let cross = Mask::of('╫', &m);
+        let rows = Mask::of('─', &m).rows_in_col(0);
+        for x in 0..cross.0.width {
+            for &y in &rows {
+                assert_eq!(cross.at(x, y), 255, "╫ ({x}, {y})");
+            }
         }
     }
 }
