@@ -6,3 +6,4 @@ pub mod keys;
 pub mod profile;
 pub mod session;
 pub mod theme;
+pub mod update;
