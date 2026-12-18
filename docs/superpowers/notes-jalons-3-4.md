@@ -84,6 +84,30 @@ Relevé à la revue du 3b.
   la cellule) au lieu de la police. L'avance entière (taille de police
   ajustée au 3b) supprime les joints horizontaux, pas les verticaux : la
   hauteur de cellule est arrondie au-dessus de celle du glyphe.
+- Fait au 4b : cadres, blocs et Powerline dessinés (`procedural.rs`).
+  L'éviction LRU vaut aussi pour l'atlas couleur des emoji (RGBA, de 256
+  à 2048 px).
+
+## Polices (relevé au 4b)
+
+- Graphèmes : `Cell` ne porte qu'un `char`. Séquences ZWJ (👨‍👩‍👧),
+  drapeaux, teintes de peau, marques combinantes et sélecteur de variation
+  U+FE0F : seul le premier caractère est dessiné. Une table de graphèmes
+  à part (indice dans la cellule) est déjà prévue (« Grille »).
+- Ligatures : hors périmètre de la v1 (brief).
+- Les octets des polices du système sont prêtés le temps d'un appel
+  (`SystemFonts::with_data`) : fontdb projette le fichier à chaque
+  rastérisation d'un glyphe absent de l'atlas, sans copie. La projection
+  durable (`make_shared_face_data`) est `unsafe`, interdite dans nos
+  crates. Si le coût se voit (police principale du système, texte CJK
+  abondant), une projection gardée demanderait une petite crate à part
+  autorisée à l'`unsafe`, ou une copie des petites polices.
+- Le premier raté de `covering` lit la cmap de toutes les faces (≈ 250
+  sous Windows, ≈ 80 ms en debug) sur le fil de l'interface ; mémorisé
+  ensuite. Un écran de caractères inconnus tous différents le paierait
+  par caractère : à déplacer sur un fil si on le voit.
+- Le gras « réel » d'une famille est une face de poids ≥ 600 (SemiBold
+  compte) ; l'italique, toute face non droite au poids le plus proche.
 
 ## Branchement (jalon 3c)
 
@@ -223,3 +247,8 @@ Relevé à la revue du 4a (pour plus tard) :
   (1,8, `grid_renderer.rs`), choisi par l'utilisateur contre Windows
   Terminal avec une police de 12 points. En faire un réglage (par exemple
   `font.gamma`), lu comme `font.size`.
+  Les masques dessinés par nous (`KIND_MASK`) et les emoji n'y passent
+  pas.
+- `font.family` : brancher la valeur du TOML sur `Config::font_family`
+  (au 4b, la variable de débogage `SHELLING_UNICORNS_FONT` la remplit).
+  La taille changée par Ctrl+= / Ctrl+- n'est pas enregistrée.
