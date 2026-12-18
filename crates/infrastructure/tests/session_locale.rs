@@ -203,3 +203,34 @@ fn fermer_tue_aussi_un_programme_qui_ignore_sighup() {
     );
     assert_eq!(session.exit_status().and_then(|s| s.code), None);
 }
+
+#[test]
+fn un_dossier_de_depart_absent_est_nomme_dans_l_erreur() {
+    let mut profile = interactive();
+    let missing = std::env::temp_dir().join("su-dossier-qui-n-existe-pas-42");
+    profile.cwd = Some(missing.clone());
+    let error = LocalSessionFactory { scrollback: 10 }
+        .open(&profile, SIZE, Arc::new(CountingNotify::default()))
+        .err()
+        .expect("le lancement échoue");
+    assert!(matches!(error, SessionError::Spawn { .. }), "{error:?}");
+    assert!(
+        error.to_string().contains("su-dossier-qui-n-existe-pas-42"),
+        "{error}"
+    );
+}
+
+/// Un code NTSTATUS (ici STATUS_CONTROL_C_EXIT) dépasse `i32::MAX` en
+/// non signé : il est gardé tel quel, bit à bit.
+#[cfg(windows)]
+#[test]
+fn un_code_de_sortie_windows_au_dela_de_i32_max_est_garde() {
+    let mut profile = Profile::new("cmd", "cmd.exe");
+    profile.args = vec!["/c".into(), "exit -1073741510".into()];
+    let session = open(&profile, Arc::new(CountingNotify::default()));
+    wait_for("fin du processus", || session.exit_status().is_some());
+    assert_eq!(
+        session.exit_status().and_then(|s| s.code),
+        Some(0xC000_013A_u32 as i32)
+    );
+}

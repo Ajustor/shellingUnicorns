@@ -127,6 +127,16 @@ impl SessionFactory for LocalSessionFactory {
             program: profile.program.clone(),
             reason,
         };
+        // Vérifié ici pour une même erreur sur tous les systèmes (ConPTY
+        // lancerait quand même).
+        if let Some(cwd) = &profile.cwd {
+            if !cwd.is_dir() {
+                return Err(spawn_error(format!(
+                    "le dossier de départ « {} » n'existe pas",
+                    cwd.display()
+                )));
+            }
+        }
         let pair = native_pty_system()
             .openpty(pty_size(size))
             .map_err(|e| spawn_error(e.to_string()))?;
@@ -209,8 +219,10 @@ impl SessionFactory for LocalSessionFactory {
                         // (Windows donnerait le code de TerminateProcess).
                         _ if closing.load(Ordering::SeqCst) => ExitStatus { code: None },
                         Ok(status) if status.signal().is_some() => ExitStatus { code: None },
+                        // Bit à bit : les NTSTATUS de Windows (0xC000013A…)
+                        // deviennent négatifs mais restent lisibles en hexadécimal.
                         Ok(status) => ExitStatus {
-                            code: i32::try_from(status.exit_code()).ok(),
+                            code: Some(i32::from_ne_bytes(status.exit_code().to_ne_bytes())),
                         },
                         Err(_) => ExitStatus { code: None },
                     };
@@ -383,13 +395,15 @@ impl TerminalSession for LocalSession {
         if size == self.size {
             return Ok(());
         }
+        // Le `Term` d'abord : la sortie qui suit le signal de taille du PTY
+        // est déjà analysée à la nouvelle taille.
+        self.term.lock().resize(TermDims::of(size));
+        self.size = size;
         if let Some(master) = lock(&self.master).as_ref() {
             master
                 .resize(pty_size(size))
                 .map_err(|e| SessionError::Io(e.to_string()))?;
         }
-        self.term.lock().resize(TermDims::of(size));
-        self.size = size;
         Ok(())
     }
 
