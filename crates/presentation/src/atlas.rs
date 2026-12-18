@@ -7,11 +7,13 @@ use etagere::{size2, AtlasAllocator};
 
 use crate::font::{GlyphStyle, RasterGlyph};
 
-/// Un glyphe : un caractère dans un style.
+/// Un glyphe : un caractère dans un style, sur une portée (cellules qu'il
+/// peut occuper : un glyphe de repli est réduit à sa portée).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
     pub ch: char,
     pub style: GlyphStyle,
+    pub span: u8,
 }
 
 /// Où un glyphe est rangé dans la texture, et comment le placer dans la
@@ -150,6 +152,14 @@ impl GlyphAtlas {
         }
     }
 
+    /// Oublie les glyphes sans dessin et les refus (les polices du système
+    /// viennent d'arriver : ils peuvent maintenant être dessinés) ; les
+    /// glyphes rangés gardent leur place.
+    pub fn forget_missing(&mut self) {
+        self.slots.retain(|_, slot| slot.is_some());
+        self.refused.clear();
+    }
+
     /// Les masques à téléverser depuis le dernier appel.
     pub fn take_uploads(&mut self) -> Vec<Upload> {
         std::mem::take(&mut self.uploads)
@@ -169,6 +179,7 @@ mod tests {
         GlyphKey {
             ch,
             style: GlyphStyle::REGULAR,
+            span: 1,
         }
     }
 
@@ -316,5 +327,30 @@ mod tests {
             assert_eq!(found, Lookup::Full);
         }
         assert_eq!(calls, 0);
+    }
+
+    /// Les polices du système arrivent : ce qui n'avait rien à dessiner ou
+    /// n'avait pas de place est redemandé, le reste garde sa place.
+    #[test]
+    fn oublier_les_manques_redemande_les_vides_et_les_refus() {
+        let mut atlas = GlyphAtlas::new(64, 128);
+        let (placed, refused, _) = fill(&mut atlas);
+        let refused = refused.expect("un refus");
+        assert_eq!(atlas.get_or_insert(key('?'), || None), Lookup::Found(None));
+        atlas.forget_missing();
+        let mut calls = 0;
+        atlas.get_or_insert(key('?'), || {
+            calls += 1;
+            None
+        });
+        atlas.get_or_insert(refused, || {
+            calls += 1;
+            None
+        });
+        assert_eq!(calls, 2, "le vide et le refus sont redemandés");
+        for (k, slot) in &placed {
+            let again = atlas.get_or_insert(*k, || panic!("déjà rangé : {k:?}"));
+            assert_eq!(again, Lookup::Found(Some(*slot)));
+        }
     }
 }

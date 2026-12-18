@@ -9,6 +9,7 @@ use domain::keys::Platform;
 use infrastructure::clipboard::SystemClipboard;
 use infrastructure::local_session::LocalSessionFactory;
 use infrastructure::shell_detector::SystemShellDetector;
+use infrastructure::system_fonts::FontdbFonts;
 
 fn platform() -> Platform {
     if cfg!(target_os = "macos") {
@@ -37,6 +38,8 @@ fn main() -> anyhow::Result<()> {
         shells: Box::new(SystemShellDetector::default()),
         // Ouvert au premier usage : rien au démarrage.
         clipboard: Box::new(SystemClipboard::new()),
+        // Appelé sur un fil à part, la fenêtre ouverte.
+        fonts: Box::new(|| std::sync::Arc::new(FontdbFonts::load())),
         config,
         started,
     };

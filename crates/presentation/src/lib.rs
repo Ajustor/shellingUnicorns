@@ -35,11 +35,18 @@ pub enum PresentationError {
     Font(#[from] FontError),
 }
 
+/// Le chargement des polices du système.
+pub type FontsLoader =
+    Box<dyn FnOnce() -> std::sync::Arc<dyn application::ports::SystemFonts> + Send>;
+
 /// Ce que la composition donne à la fenêtre : les ports et la configuration.
 pub struct Services {
     pub sessions: Box<dyn application::ports::SessionFactory>,
     pub shells: Box<dyn application::ports::ShellDetector>,
     pub clipboard: Box<dyn application::ports::Clipboard>,
+    /// Charge les polices du système (lent) : appelée sur un fil à part
+    /// une fois la fenêtre ouverte ; d'ici là, pas de repli.
+    pub fonts: FontsLoader,
     pub config: domain::config::Config,
     /// Le début du processus (mesure du démarrage).
     pub started: std::time::Instant,

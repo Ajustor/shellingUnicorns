@@ -3,11 +3,11 @@
 //! On redessine seulement quand egui ou la session le demandent, au plus
 //! une fois par rafraîchissement de l'écran.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use application::grid::GridBuffer;
-use application::ports::{Clipboard, Notify};
+use application::ports::{Clipboard, Notify, SystemFonts};
 use domain::config::FONT_SIZE_RANGE;
 use domain::grid::{CellSize, GridSize};
 use domain::keys::{Action, Key, KeyBindings, Mods, NamedKey};
@@ -75,6 +75,8 @@ fn next_font_size(current: f32, action: Action, default: f32) -> f32 {
 pub enum UserEvent {
     /// Une session a changé (sortie, titre, fin du processus).
     SessionChanged,
+    /// Les polices du système sont chargées.
+    FontsLoaded,
 }
 
 /// L'application, avant et après la création de la fenêtre.
@@ -124,6 +126,10 @@ struct Running {
     default_font_points: f32,
     /// La police à la taille de l'écran actuel.
     rasterizer: Rasterizer,
+    /// Les polices du système, remplies par le fil de chargement.
+    fonts_slot: Arc<OnceLock<Arc<dyn SystemFonts>>>,
+    /// Les polices du système, une fois arrivées.
+    fonts: Option<Arc<dyn SystemFonts>>,
     atlas: GlyphAtlas,
     /// Côté maximal de l'atlas : `ATLAS_MAX_SIZE` ou la limite du GPU.
     atlas_max: u32,
@@ -240,10 +246,15 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        let UserEvent::SessionChanged = event;
         let Some(running) = self.running.as_mut() else {
             return;
         };
+        if event == UserEvent::FontsLoaded {
+            if running.fonts_loaded() {
+                running.request_repaint(&mut self.next_repaint);
+            }
+            return;
+        }
         running.session_stale = true;
         let minimized = running.window.is_minimized() == Some(true);
         if rearm_on_event(
@@ -431,17 +442,35 @@ impl Running {
             rasterizer.px(),
             rasterizer.metrics()
         );
-        let wake = Arc::new(Wake::new(move || {
-            // La boucle est fermée : plus personne à réveiller.
-            let _ = proxy.send_event(UserEvent::SessionChanged);
-        }));
         let Services {
             sessions,
             shells,
             clipboard,
+            fonts: load_fonts,
             config,
             ..
         } = services;
+        // Les polices du système sur un fil à part : la première image
+        // n'attend pas (le repli vient après, à l'arrivée).
+        let fonts_slot: Arc<OnceLock<Arc<dyn SystemFonts>>> = Arc::new(OnceLock::new());
+        {
+            let slot = Arc::clone(&fonts_slot);
+            let proxy = proxy.clone();
+            let spawned = std::thread::Builder::new()
+                .name("polices".into())
+                .spawn(move || {
+                    let _ = slot.set(load_fonts());
+                    // La boucle est fermée : plus personne à prévenir.
+                    let _ = proxy.send_event(UserEvent::FontsLoaded);
+                });
+            if let Err(error) = spawned {
+                log::warn!("polices du système : fil non lancé ({error}), pas de repli");
+            }
+        }
+        let wake = Arc::new(Wake::new(move || {
+            // La boucle est fermée : plus personne à réveiller.
+            let _ = proxy.send_event(UserEvent::SessionChanged);
+        }));
         let mut pane = Pane::new(
             sessions,
             shells,
@@ -516,6 +545,8 @@ impl Running {
             font_points,
             default_font_points: font_points,
             rasterizer,
+            fonts_slot,
+            fonts: None,
             atlas,
             atlas_max,
             palette: TermPalette::new(&config.theme),
@@ -551,7 +582,10 @@ impl Running {
     /// de zéro : ses glyphes ont été rastérisés à l'ancienne taille.
     fn rescale(&mut self, scale_factor: f64) {
         match Rasterizer::new(EMBEDDED, font_pixels(self.font_points, scale_factor)) {
-            Ok(rasterizer) => {
+            Ok(mut rasterizer) => {
+                if let Some(fonts) = &self.fonts {
+                    rasterizer.set_fonts(Arc::clone(fonts));
+                }
                 self.rasterizer = rasterizer;
                 // Un nouvel atlas : ni les glyphes, ni les « rien à
                 // dessiner », ni les refus ne valent à la nouvelle taille.
@@ -562,6 +596,24 @@ impl Running {
             }
             Err(error) => log::error!("police à l'échelle {scale_factor} : {error}"),
         }
+    }
+
+    /// Les polices du système sont arrivées : le repli est branché, et ce
+    /// que l'atlas n'avait pas pu dessiner est redemandé. Rend `true` si
+    /// l'image est à refaire.
+    fn fonts_loaded(&mut self) -> bool {
+        let Some(fonts) = self.fonts_slot.get().cloned() else {
+            return false;
+        };
+        log::info!(
+            "polices du système prêtes à {:.0} ms du démarrage",
+            self.steps.total().as_secs_f64() * 1000.0
+        );
+        self.rasterizer.set_fonts(Arc::clone(&fonts));
+        self.fonts = Some(fonts);
+        self.atlas.forget_missing();
+        self.quads_stale = true;
+        true
     }
 
     /// Change la taille de la police (en points) : même chemin qu'un
@@ -982,7 +1034,7 @@ impl Running {
                 palette: &self.palette,
             };
             let rasterizer = &mut self.rasterizer;
-            let mut raster = |ch, style| rasterizer.rasterize(ch, style);
+            let mut raster = |ch, style, span| rasterizer.rasterize(ch, style, span);
             self.quads
                 .build_with_retry(&self.grid, &frame, &mut self.atlas, &mut raster);
         }

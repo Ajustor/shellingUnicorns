@@ -54,6 +54,20 @@ fn solid(pos: [f32; 2], size: [f32; 2], color: [f32; 4]) -> Instance {
     }
 }
 
+/// La zone privée d'Unicode : les icônes des Nerd Fonts.
+fn private_use(ch: char) -> bool {
+    matches!(ch, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..)
+}
+
+/// La cellule est un blanc où une icône peut déborder.
+fn cells_blank(cell: Option<&application::grid::Cell>) -> bool {
+    cell.is_some_and(|c| {
+        matches!(c.ch, ' ' | '\0')
+            && !c.flags.contains(CellFlags::WIDE)
+            && !c.flags.contains(CellFlags::WIDE_SPACER)
+    })
+}
+
 /// Les quads d'une image, et un tampon de travail : gardés d'une image à
 /// l'autre, ils ne sont réalloués que pour grandir.
 #[derive(Debug, Default)]
@@ -79,7 +93,7 @@ impl Quads {
         grid: &GridBuffer,
         frame: &Frame<'_>,
         atlas: &mut GlyphAtlas,
-        raster: &mut dyn FnMut(char, GlyphStyle) -> Option<RasterGlyph>,
+        raster: &mut dyn FnMut(char, GlyphStyle, u8) -> Option<RasterGlyph>,
     ) {
         /// Plus de doublements qu'il n'en faut pour passer de 1 px à
         /// `u32::MAX`.
@@ -100,7 +114,7 @@ impl Quads {
         grid: &GridBuffer,
         frame: &Frame<'_>,
         atlas: &mut GlyphAtlas,
-        raster: &mut dyn FnMut(char, GlyphStyle) -> Option<RasterGlyph>,
+        raster: &mut dyn FnMut(char, GlyphStyle, u8) -> Option<RasterGlyph>,
     ) -> Result<(), AtlasChanged> {
         build_instances(
             grid,
@@ -121,7 +135,7 @@ fn build_instances(
     grid: &GridBuffer,
     frame: &Frame<'_>,
     atlas: &mut GlyphAtlas,
-    raster: &mut dyn FnMut(char, GlyphStyle) -> Option<RasterGlyph>,
+    raster: &mut dyn FnMut(char, GlyphStyle, u8) -> Option<RasterGlyph>,
     out: &mut Vec<Instance>,
     decorations: &mut Vec<Instance>,
 ) -> Result<(), AtlasChanged> {
@@ -213,11 +227,19 @@ fn build_instances(
             if block && cursor.row == row && cursor.col == col {
                 fg = frame.palette.background();
             }
-            let span = if cell.flags.contains(CellFlags::WIDE) {
-                2.0
+            // Les cellules que le glyphe peut occuper : deux pour un
+            // caractère large, et pour une icône (zone privée) suivie d'un
+            // blanc, qui peut y déborder.
+            let cells: u8 = if cell.flags.contains(CellFlags::WIDE)
+                || (private_use(cell.ch)
+                    && col + 1 < size.cols
+                    && cells_blank(grid.cell(row, col + 1)))
+            {
+                2
             } else {
-                1.0
+                1
             };
+            let span = f32::from(cells);
             let (x0, y0) = (cell_x(col), cell_y(row));
             if cell.flags.contains(CellFlags::UNDERLINE) {
                 decorations.push(solid(
@@ -244,16 +266,24 @@ fn build_instances(
                     GlyphKey {
                         ch: cell.ch,
                         style: GlyphStyle::default(),
+                        span: 1,
                     },
                     KIND_MASK,
                 )
             } else {
-                (GlyphKey { ch: cell.ch, style }, KIND_GLYPH)
+                (
+                    GlyphKey {
+                        ch: cell.ch,
+                        style,
+                        span: cells,
+                    },
+                    KIND_GLYPH,
+                )
             };
             let lookup = if drawn {
                 atlas.get_or_insert(key, || procedural::mask(cell.ch, &m))
             } else {
-                atlas.get_or_insert(key, || raster(cell.ch, style))
+                atlas.get_or_insert(key, || raster(cell.ch, style, cells))
             };
             let slot = match lookup {
                 Lookup::Found(Some(slot)) => slot,
@@ -328,10 +358,18 @@ mod tests {
     /// au-dessus de la ligne de base ; `~` déborde (13 px de large, 2 px à
     /// gauche). Les cadres (`─`) ne passent jamais par ici : dessinés par
     /// nous.
-    fn fake(ch: char, _style: GlyphStyle) -> Option<RasterGlyph> {
+    fn fake(ch: char, _style: GlyphStyle, _span: u8) -> Option<RasterGlyph> {
         assert!(!crate::procedural::draws(ch), "{ch:?} est dessiné par nous");
         match ch {
             ' ' => None,
+            // Une icône plus large qu'une cellule.
+            '\u{F07B}' => Some(RasterGlyph {
+                left: 0,
+                top: 12,
+                width: 15,
+                height: 12,
+                data: vec![255; 180],
+            }),
             '~' => Some(RasterGlyph {
                 left: -2,
                 top: 6,
@@ -415,6 +453,7 @@ mod tests {
         let key = GlyphKey {
             ch: '~',
             style: GlyphStyle::REGULAR,
+            span: 1,
         };
         let Lookup::Found(Some(slot)) = atlas.get_or_insert(key, || panic!("déjà rangé")) else {
             panic!("~ est dans l'atlas");
@@ -436,6 +475,7 @@ mod tests {
         let key = GlyphKey {
             ch: '─',
             style: GlyphStyle::REGULAR,
+            span: 1,
         };
         let Lookup::Found(Some(slot)) = atlas.get_or_insert(key, || panic!("déjà rangé")) else {
             panic!("─ est dans l'atlas");
@@ -592,9 +632,9 @@ mod tests {
         };
         let mut atlas = GlyphAtlas::new(32, 64);
         let calls = std::cell::Cell::new(0_u32);
-        let mut raster = |ch, style| {
+        let mut raster = |ch, style, span| {
             calls.set(calls.get() + 1);
-            fake(ch, style)
+            fake(ch, style, span)
         };
 
         let mut quads = Quads::default();
@@ -697,5 +737,57 @@ mod tests {
             .position(|i| i.kind == KIND_SOLID && i.color == palette.cursor())
             .expect("curseur");
         assert!(cursor > selection, "le curseur est dessiné par-dessus");
+    }
+
+    /// Les portées demandées au rastériseur, et les quads.
+    fn spans(g: &GridBuffer) -> (Vec<(char, u8)>, Vec<Instance>) {
+        let palette = TermPalette::new(&Theme::unicorns());
+        let frame = Frame {
+            origin: ORIGIN,
+            metrics: M,
+            palette: &palette,
+        };
+        let mut atlas = GlyphAtlas::new(512, 512);
+        let mut asked = Vec::new();
+        let mut raster = |ch, style, span| {
+            asked.push((ch, span));
+            fake(ch, style, span)
+        };
+        let mut quads = Quads::default();
+        quads.build_with_retry(g, &frame, &mut atlas, &mut raster);
+        (asked, quads.as_slice().to_vec())
+    }
+
+    #[test]
+    fn une_icone_suivie_d_un_blanc_peut_deborder_dans_la_cellule_suivante() {
+        let (asked, out) = spans(&grid(4, 1, "\u{F07B} a"));
+        assert_eq!(asked, vec![('\u{F07B}', 2), ('a', 1)]);
+        assert_eq!(kinds(&out, KIND_GLYPH)[0].size[0], 15.0, "pas coupée");
+    }
+
+    #[test]
+    fn une_icone_suivie_d_un_caractere_reste_dans_sa_cellule() {
+        let (asked, out) = spans(&grid(4, 1, "\u{F07B}a"));
+        assert_eq!(asked[0], ('\u{F07B}', 1));
+        assert_eq!(
+            kinds(&out, KIND_GLYPH)[0].size[0],
+            10.0,
+            "coupée à la cellule"
+        );
+        // Au bord droit de la grille : une seule cellule.
+        let (asked, _) = spans(&grid(1, 1, "\u{F07B}"));
+        assert_eq!(asked[0], ('\u{F07B}', 1));
+    }
+
+    #[test]
+    fn un_caractere_large_est_rasterise_sur_deux_cellules() {
+        let mut g = grid(4, 1, "漢 ");
+        g.cell_mut(0, 0).expect("c").flags.insert(CellFlags::WIDE);
+        g.cell_mut(0, 1)
+            .expect("c")
+            .flags
+            .insert(CellFlags::WIDE_SPACER);
+        let (asked, _) = spans(&g);
+        assert_eq!(asked, vec![('漢', 2)]);
     }
 }

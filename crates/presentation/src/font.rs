@@ -1,9 +1,13 @@
 //! La police du terminal : métriques de cellule et rastérisation des glyphes.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Angle, Format, Transform};
-use swash::FontRef;
+
+use application::ports::SystemFonts;
+use swash::{CacheKey, FontRef};
 use thiserror::Error;
 
 /// Cascadia Mono PL (licence OFL, voir `assets/fonts/OFL-CascadiaCode.txt`).
@@ -58,12 +62,93 @@ pub struct RasterGlyph {
     pub data: Vec<u8>,
 }
 
-/// Rastérise les glyphes d'une police à une taille donnée.
+/// Rastérise les glyphes d'une police à une taille donnée, avec repli
+/// sur les polices du système pour les caractères qu'elle n'a pas.
 pub struct Rasterizer {
     font: FontRef<'static>,
     context: ScaleContext,
     px: f32,
     metrics: CellMetrics,
+    /// Les polices du système, une fois chargées (en arrière-plan).
+    fonts: Option<Arc<dyn SystemFonts>>,
+    /// Une clé de cache swash stable par police de repli : ses octets sont
+    /// reprojetés à chaque appel, la clé garde les caches de swash.
+    fallback_keys: HashMap<u64, CacheKey>,
+    /// Les caractères que la principale fait semblant de ne pas avoir
+    /// (tests du repli avec la seule police embarquée).
+    #[cfg(test)]
+    hidden: Vec<char>,
+}
+
+/// La zone privée d'Unicode : les icônes des Nerd Fonts.
+fn private_use(ch: char) -> bool {
+    matches!(ch, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..)
+}
+
+/// Le facteur (au plus 1) qui fait tenir un glyphe de `size` pixels dans
+/// `span` cellules de large et une de haut.
+pub fn fit_scale(size: [f32; 2], span: u8, metrics: &CellMetrics) -> f32 {
+    let room = metrics.width * f32::from(span.max(1));
+    let mut scale = 1.0_f32;
+    if size[0] > room {
+        scale = scale.min(room / size[0]);
+    }
+    if size[1] > metrics.height {
+        scale = scale.min(metrics.height / size[1]);
+    }
+    scale
+}
+
+/// Rend `glyph` de `font` à `px` pixels par em, dans `style` (gras et
+/// italique synthétiques).
+fn render(
+    context: &mut ScaleContext,
+    font: FontRef<'_>,
+    glyph: u16,
+    px: f32,
+    style: GlyphStyle,
+    hint: bool,
+) -> Option<RasterGlyph> {
+    let mut scaler = context.builder(font).size(px).hint(hint).build();
+    let mut render = Render::new(&[
+        Source::ColorOutline(0),
+        Source::ColorBitmap(StrikeWith::BestFit),
+        Source::Outline,
+    ]);
+    render.format(Format::Alpha);
+    if style.bold {
+        render.embolden(px / 24.0);
+    }
+    // Gras et italique peuvent dépasser la cellule à droite : le
+    // dépassement est coupé au dessin (`instances`), voulu.
+    if style.italic {
+        render.transform(Some(Transform::skew(
+            Angle::from_degrees(12.0),
+            Angle::ZERO,
+        )));
+    }
+    let image = render.render(&mut scaler, glyph)?;
+    if image.placement.width == 0 || image.placement.height == 0 {
+        return None;
+    }
+    // Un glyphe en couleur (emoji) : seule son opacité est gardée.
+    let data = match image.content {
+        Content::Color => image
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[3])
+            .collect(),
+        Content::Mask | Content::SubpixelMask => image.data,
+    };
+    Some(RasterGlyph {
+        left: image.placement.left,
+        top: image.placement.top,
+        width: image.placement.width,
+        height: image.placement.height,
+        data,
+    })
 }
 
 impl Rasterizer {
@@ -105,6 +190,10 @@ impl Rasterizer {
             context: ScaleContext::new(),
             px,
             metrics,
+            fonts: None,
+            fallback_keys: HashMap::new(),
+            #[cfg(test)]
+            hidden: Vec::new(),
         })
     }
 
@@ -117,65 +206,105 @@ impl Rasterizer {
         self.px
     }
 
-    /// Le masque de `ch`, ou `None` s'il n'y a rien à dessiner (espace,
-    /// caractère absent de la police).
-    pub fn rasterize(&mut self, ch: char, style: GlyphStyle) -> Option<RasterGlyph> {
-        let glyph = self.font.charmap().map(ch);
+    /// Les polices du système, pour le repli.
+    pub fn set_fonts(&mut self, fonts: Arc<dyn SystemFonts>) {
+        self.fonts = Some(fonts);
+    }
+
+    /// La principale fait semblant de ne pas avoir `chars`.
+    #[cfg(test)]
+    pub fn hide(&mut self, chars: &[char]) {
+        self.hidden.extend_from_slice(chars);
+    }
+
+    /// Le glyphe de `ch` dans la principale, 0 si elle ne l'a pas.
+    fn primary_glyph(&self, ch: char) -> u16 {
+        #[cfg(test)]
+        if self.hidden.contains(&ch) {
+            return 0;
+        }
+        self.font.charmap().map(ch)
+    }
+
+    /// Le masque de `ch` sur `span` cellules (2 : caractère large, ou icône
+    /// suivie d'un blanc), ou `None` s'il n'y a rien à dessiner (espace,
+    /// caractère absent de la principale et des polices du système).
+    pub fn rasterize(&mut self, ch: char, style: GlyphStyle, span: u8) -> Option<RasterGlyph> {
+        let glyph = self.primary_glyph(ch);
+        if glyph != 0 {
+            return render(&mut self.context, self.font, glyph, self.px, style, true);
+        }
+        let fonts = Arc::clone(self.fonts.as_ref()?);
+        let face = fonts.covering(ch)?;
+        let key = *self.fallback_keys.entry(face.id).or_default();
+        let mut out = None;
+        fonts.with_data(&face, &mut |data, index| {
+            let Some(mut font) = FontRef::from_index(data, index as usize) else {
+                return;
+            };
+            font.key = key;
+            out = self.fallback(font, ch, style, span);
+        });
+        out
+    }
+
+    /// Un glyphe de police de repli, ajusté à sa portée : réduit (jamais
+    /// agrandi) pour tenir dans `span` cellules en largeur et une en
+    /// hauteur, sur la ligne de base de la principale, centré ; une icône
+    /// de la zone privée plus large qu'une cellule part du bord gauche et
+    /// déborde dans la seconde.
+    fn fallback(
+        &mut self,
+        font: FontRef<'_>,
+        ch: char,
+        style: GlyphStyle,
+        span: u8,
+    ) -> Option<RasterGlyph> {
+        let glyph = font.charmap().map(ch);
         if glyph == 0 {
             return None;
         }
-        let mut scaler = self
-            .context
-            .builder(self.font)
-            .size(self.px)
-            .hint(true)
-            .build();
-        let mut render = Render::new(&[
-            Source::ColorOutline(0),
-            Source::ColorBitmap(StrikeWith::BestFit),
-            Source::Outline,
-        ]);
-        render.format(Format::Alpha);
-        if style.bold {
-            render.embolden(self.px / 24.0);
+        let m = self.metrics;
+        let span = span.max(1);
+        let room = m.width * f32::from(span);
+        // Sans hinting : le glyphe est mis à l'échelle de toute façon, et
+        // le programme d'une grosse police CJK coûte cher à chaque appel.
+        let mut px = self.px;
+        let mut image = render(&mut self.context, font, glyph, px, style, false)?;
+        // L'arrondi des bords peut ajouter un pixel : quelques essais.
+        for _ in 0..4 {
+            let size = [image.width as f32, image.height as f32];
+            let scale = fit_scale(size, span, &m);
+            if scale >= 1.0 {
+                break;
+            }
+            px *= scale * 0.98;
+            image = render(&mut self.context, font, glyph, px, style, false)?;
         }
-        // Gras et italique peuvent dépasser la cellule à droite : le
-        // dépassement est coupé au dessin (`instances`), voulu.
-        if style.italic {
-            render.transform(Some(Transform::skew(
-                Angle::from_degrees(12.0),
-                Angle::ZERO,
-            )));
-        }
-        let image = render.render(&mut scaler, glyph)?;
-        if image.placement.width == 0 || image.placement.height == 0 {
-            return None;
-        }
-        // Un glyphe en couleur (emoji) : seule son opacité est gardée, la
-        // couleur arrive au jalon 4.
-        let data = match image.content {
-            Content::Color => image
-                .data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|px| px[3])
-                .collect(),
-            Content::Mask | Content::SubpixelMask => image.data,
+        let width = image.width as f32;
+        image.left = if private_use(ch) && width > m.width {
+            0
+        } else {
+            ((room - width) / 2.0).round().max(0.0) as i32
         };
-        Some(RasterGlyph {
-            left: image.placement.left,
-            top: image.placement.top,
-            width: image.placement.width,
-            height: image.placement.height,
-            data,
-        })
+        let baseline = m.baseline as i32;
+        let height = image.height as i32;
+        let floor = baseline - m.height as i32;
+        if image.top > baseline {
+            image.top = baseline;
+        }
+        if image.top - height < floor {
+            image.top = floor + height;
+        }
+        Some(image)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use application::fakes::FakeFonts;
+    use std::sync::Arc;
 
     fn raster() -> Rasterizer {
         Rasterizer::new(EMBEDDED, 13.0 * 4.0 / 3.0).expect("police embarquée lisible")
@@ -208,7 +337,7 @@ mod tests {
     #[test]
     fn une_lettre_a_de_l_encre_et_un_masque_de_sa_taille() {
         let glyph = raster()
-            .rasterize('A', GlyphStyle::REGULAR)
+            .rasterize('A', GlyphStyle::REGULAR, 1)
             .expect("A existe");
         assert!(glyph.width > 0 && glyph.height > 0);
         assert_eq!(glyph.data.len(), (glyph.width * glyph.height) as usize);
@@ -217,26 +346,29 @@ mod tests {
 
     #[test]
     fn un_espace_n_a_rien_a_dessiner() {
-        assert_eq!(raster().rasterize(' ', GlyphStyle::REGULAR), None);
+        assert_eq!(raster().rasterize(' ', GlyphStyle::REGULAR, 1), None);
     }
 
     #[test]
     fn un_caractere_absent_de_la_police_n_est_pas_dessine() {
-        assert_eq!(raster().rasterize('\u{10FFFD}', GlyphStyle::REGULAR), None);
+        assert_eq!(
+            raster().rasterize('\u{10FFFD}', GlyphStyle::REGULAR, 1),
+            None
+        );
     }
 
     #[test]
     fn les_symboles_powerline_et_les_cadres_sont_dans_la_police() {
         let mut r = raster();
         for ch in ['\u{E0B0}', '\u{E0A0}', '─', '│', '█'] {
-            assert!(r.rasterize(ch, GlyphStyle::REGULAR).is_some(), "{ch:?}");
+            assert!(r.rasterize(ch, GlyphStyle::REGULAR, 1).is_some(), "{ch:?}");
         }
     }
 
     #[test]
     fn le_gras_a_plus_d_encre_et_l_italique_penche() {
         let mut r = raster();
-        let regular = r.rasterize('H', GlyphStyle::REGULAR).expect("H");
+        let regular = r.rasterize('H', GlyphStyle::REGULAR, 1).expect("H");
         let bold = r
             .rasterize(
                 'H',
@@ -244,6 +376,7 @@ mod tests {
                     bold: true,
                     italic: false,
                 },
+                1,
             )
             .expect("H gras");
         let italic = r
@@ -253,6 +386,7 @@ mod tests {
                     bold: false,
                     italic: true,
                 },
+                1,
             )
             .expect("H italique");
         assert!(ink(&bold) > ink(&regular));
@@ -316,5 +450,99 @@ mod tests {
     #[test]
     fn des_donnees_qui_ne_sont_pas_une_police_sont_refusees() {
         assert!(Rasterizer::new(b"pas une police", 16.0).is_err());
+    }
+
+    /// Un faux système dont la seule police est la police embarquée : elle
+    /// sert de repli aux caractères que la principale « n'a pas ».
+    fn with_fallback(hidden: &[char]) -> (Rasterizer, application::fakes::Log<char>) {
+        let mut fonts = FakeFonts::default();
+        let face = fonts.add_face("Repli", false, false, true, Arc::new(EMBEDDED));
+        for &ch in hidden {
+            fonts.cover(ch, &face);
+        }
+        let calls = fonts.covering_calls();
+        let mut r = raster();
+        r.hide(hidden);
+        r.set_fonts(Arc::new(fonts));
+        (r, calls)
+    }
+
+    #[test]
+    fn un_caractere_absent_de_la_principale_est_rasterise_par_le_repli() {
+        let mut alone = raster();
+        alone.hide(&['A']);
+        assert_eq!(
+            alone.rasterize('A', GlyphStyle::REGULAR, 1),
+            None,
+            "pas de repli"
+        );
+        let (mut r, calls) = with_fallback(&['A']);
+        let glyph = r
+            .rasterize('A', GlyphStyle::REGULAR, 1)
+            .expect("par le repli");
+        assert!(ink(&glyph) > 0);
+        assert_eq!(calls.all(), vec!['A']);
+    }
+
+    #[test]
+    fn aucun_appel_au_repli_pour_un_caractere_de_la_principale() {
+        let (mut r, calls) = with_fallback(&['A']);
+        r.rasterize('B', GlyphStyle::REGULAR, 1).expect("B");
+        r.rasterize('\u{E0A0}', GlyphStyle::REGULAR, 2)
+            .expect("icône Powerline");
+        assert!(calls.all().is_empty());
+    }
+
+    #[rstest::rstest]
+    fn un_glyphe_de_repli_tient_dans_sa_portee(
+        #[values('W', '@', '│', '█', 'g', '\u{E0A0}')] ch: char,
+        #[values(1, 2)] span: u8,
+    ) {
+        let (mut r, _) = with_fallback(&[ch]);
+        let m = r.metrics();
+        let g = r.rasterize(ch, GlyphStyle::REGULAR, span).expect("dessiné");
+        let room = m.width * f32::from(span);
+        assert!(g.left >= 0, "{g:?}");
+        assert!(
+            g.left as f32 + g.width as f32 <= room,
+            "{ch:?} {g:?} / {room}"
+        );
+        assert!(g.top as f32 <= m.baseline, "{ch:?} dépasse en haut : {g:?}");
+        assert!(
+            g.top as f32 - g.height as f32 >= m.baseline - m.height,
+            "{ch:?} dépasse en bas : {g:?} / {m:?}"
+        );
+    }
+
+    #[test]
+    fn un_caractere_large_de_repli_est_centre_sur_ses_deux_cellules() {
+        let (mut r, _) = with_fallback(&['M']);
+        let m = r.metrics();
+        let g = r.rasterize('M', GlyphStyle::REGULAR, 2).expect("M");
+        let center = g.left as f32 + g.width as f32 / 2.0;
+        assert!((center - m.width).abs() <= 1.0, "{g:?} / {m:?}");
+    }
+
+    #[rstest::rstest]
+    #[case([30.0, 10.0], 1, 14.0 / 30.0)]
+    #[case([30.0, 10.0], 2, 28.0 / 30.0)]
+    #[case([10.0, 40.0], 2, 28.0 / 40.0)]
+    #[case([10.0, 10.0], 1, 1.0)]
+    #[case([56.0, 56.0], 2, 0.5)]
+    #[case([60.0, 56.0], 2, 28.0 / 60.0)]
+    fn la_reduction_d_un_glyphe_de_repli(
+        #[case] size: [f32; 2],
+        #[case] span: u8,
+        #[case] expected: f32,
+    ) {
+        let m = CellMetrics {
+            width: 14.0,
+            height: 28.0,
+            baseline: 22.0,
+            stroke: 1.0,
+            underline: 23.0,
+            strike: 15.0,
+        };
+        assert!((fit_scale(size, span, &m) - expected).abs() < 1e-4);
     }
 }
