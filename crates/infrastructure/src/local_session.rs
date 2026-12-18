@@ -227,11 +227,12 @@ impl SessionFactory for LocalSessionFactory {
                         Err(_) => ExitStatus { code: None },
                     };
                     *lock(&exit) = Some(status);
+                    // Prévenir d'abord : la libération du master peut être lente.
+                    notify.notify();
                     // Libérer le master donne la fin de fichier au lecteur (ConPTY).
                     // Hors du verrou : ClosePseudoConsole peut être lent.
                     let released = lock(&master).take();
                     drop(released);
-                    notify.notify();
                 })
                 .map_err(|e| spawn_error(e.to_string()))?;
         }
@@ -272,21 +273,29 @@ fn spawn_writer(mut writer: Box<dyn Write + Send>, input: Receiver<Vec<u8>>) {
     }
 }
 
-/// S'arrête à la fin de fichier, ou au premier envoi refusé (fil d'analyse
-/// arrêté).
+/// S'arrête à la fin de fichier. Sous Unix, aussi au premier envoi refusé
+/// (fil d'analyse arrêté) : un orphelin qui garde le PTY ne le retient pas.
+/// Sous Windows, il continue de vider le PTY sans rien envoyer jusqu'à la
+/// fin de fichier : avant Windows 11 24H2, ClosePseudoConsole peut attendre
+/// indéfiniment que sa sortie soit lue (la fin de fichier arrive quand le
+/// fil d'attente libère le master).
 fn spawn_reader(mut reader: Box<dyn Read + Send>, chunks: SyncSender<Chunk>) {
     let spawned = thread::Builder::new()
         .name("session-lecture".into())
         .spawn(move || {
             let mut buffer = vec![0_u8; READ_CHUNK];
+            let mut parser_alive = true;
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if chunks.send(Chunk::Bytes(buffer[..n].to_vec())).is_err() {
+                    Ok(n) if parser_alive => {
+                        parser_alive = chunks.send(Chunk::Bytes(buffer[..n].to_vec())).is_ok();
+                        if !parser_alive && cfg!(unix) {
                             break;
                         }
                     }
+                    // Windows, analyse arrêtée : lu et jeté.
+                    Ok(_) => {}
                 }
             }
         });
@@ -398,12 +407,13 @@ impl TerminalSession for LocalSession {
         // Le `Term` d'abord : la sortie qui suit le signal de taille du PTY
         // est déjà analysée à la nouvelle taille.
         self.term.lock().resize(TermDims::of(size));
-        self.size = size;
         if let Some(master) = lock(&self.master).as_ref() {
             master
                 .resize(pty_size(size))
                 .map_err(|e| SessionError::Io(e.to_string()))?;
         }
+        // Après le PTY : en cas d'erreur, la même taille sera réessayée.
+        self.size = size;
         Ok(())
     }
 
@@ -588,6 +598,60 @@ mod tests {
         drop(f.chunks);
         wait_for("arrêt du fil d'analyse", || f.handle.is_finished());
         assert_eq!(first_row(&f.term), "abc");
+    }
+
+    /// Rend `chunks` lectures de 4 octets puis la fin de fichier, et compte.
+    struct CountingReader {
+        left: usize,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.left == 0 {
+                return Ok(0);
+            }
+            self.left -= 1;
+            let n = buf.len().min(4);
+            buf[..n].fill(b'x');
+            Ok(n)
+        }
+    }
+
+    /// Sous Windows, ClosePseudoConsole peut attendre que sa sortie soit
+    /// lue : le lecteur vide le PTY jusqu'à la fin de fichier même quand le
+    /// fil d'analyse est arrêté.
+    #[cfg(windows)]
+    #[test]
+    fn sous_windows_le_lecteur_vide_le_pty_apres_l_arret_de_l_analyse() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (chunks, chunks_rx) = mpsc::sync_channel(READ_QUEUE);
+        drop(chunks_rx);
+        let reader = CountingReader {
+            left: 50,
+            reads: Arc::clone(&reads),
+        };
+        spawn_reader(Box::new(reader), chunks);
+        wait_for("lecture jusqu'à la fin de fichier", || {
+            reads.load(Ordering::SeqCst) == 51
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sous_unix_le_lecteur_s_arrete_au_premier_envoi_refuse() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (chunks, chunks_rx) = mpsc::sync_channel(READ_QUEUE);
+        drop(chunks_rx);
+        let reader = CountingReader {
+            left: 50,
+            reads: Arc::clone(&reads),
+        };
+        spawn_reader(Box::new(reader), chunks);
+        wait_for("une lecture", || reads.load(Ordering::SeqCst) >= 1);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
     #[test]
