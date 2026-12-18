@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -20,10 +20,16 @@ use application::ports::{Notify, SessionFactory, TerminalSession};
 use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
-use domain::vt::{encode_key, KeyInput, TermModes};
+use domain::view::{Scroll, SelectOp};
+use domain::vt::{
+    encode_focus, encode_key, encode_mouse, encode_paste, KeyInput, MouseInput, TermModes,
+};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
-use crate::term_grid::{modes, snapshot, TermDims};
+use crate::term_grid::{
+    has_selection, modes, pack_modes, scroll, select, selection_text, snapshot, unpack_modes,
+    TermDims,
+};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -53,22 +59,18 @@ struct ParserShared {
     /// Arrêt demandé, vu après chaque paquet (quand `Stop` ne trouve pas de
     /// place dans une file pleine).
     stop: AtomicBool,
-    /// Les modes du terminal publiés après chaque paquet, lus par `send_key`.
-    modes: AtomicU8,
+    /// Les modes du terminal publiés après chaque paquet ([`pack_modes`]),
+    /// lus sans le verrou du `Term` (touches, souris, collage, focus).
+    modes: AtomicU32,
 }
-
-const APP_CURSOR: u8 = 1;
 
 impl ParserShared {
     fn publish(&self, modes: TermModes) {
-        let bits = if modes.app_cursor { APP_CURSOR } else { 0 };
-        self.modes.store(bits, Ordering::Release);
+        self.modes.store(pack_modes(modes), Ordering::Release);
     }
 
     fn modes(&self) -> TermModes {
-        TermModes {
-            app_cursor: self.modes.load(Ordering::Acquire) & APP_CURSOR != 0,
-        }
+        unpack_modes(self.modes.load(Ordering::Acquire))
     }
 }
 
@@ -193,6 +195,9 @@ impl SessionFactory for LocalSessionFactory {
 
         let (chunks, chunks_rx) = mpsc::sync_channel::<Chunk>(READ_QUEUE);
         let shared = Arc::new(ParserShared::default());
+        // Les modes d'un terminal neuf (le défilement alternatif est actif
+        // par défaut), avant le premier paquet.
+        shared.publish(modes(&term.lock()));
         spawn_reader(reader, chunks.clone());
         spawn_parser(
             Arc::clone(&term),
@@ -250,6 +255,8 @@ impl SessionFactory for LocalSessionFactory {
             closing,
             title,
             size,
+            notify,
+            view_moved: false,
         }))
     }
 }
@@ -380,22 +387,71 @@ pub struct LocalSession {
     closing: Arc<AtomicBool>,
     title: Arc<Mutex<Option<String>>>,
     size: GridSize,
+    notify: Arc<dyn Notify>,
+    /// La vue a été remontée ou une sélection posée depuis la dernière
+    /// saisie : la prochaine saisie prend le verrou du `Term` pour les
+    /// remettre à zéro (sinon, elle ne le prend pas).
+    view_moved: bool,
 }
 
 impl TerminalSession for LocalSession {
     fn write(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
-        if lock(&self.exit).is_some() {
-            return Err(SessionError::Exited);
-        }
-        self.input
-            .send(bytes.to_vec())
-            .map_err(|_| SessionError::Exited)
+        self.write_owned(bytes.to_vec())
     }
 
     fn send_key(&mut self, input: &KeyInput) -> Result<(), SessionError> {
-        // Sans le verrou du `Term` : l'interface ne l'attend jamais ici.
+        // Modes lus sans le verrou du `Term` : l'interface ne l'attend
+        // jamais ici (sauf, brièvement, pour ramener une vue remontée).
         match encode_key(input, self.shared.modes()) {
             Some(bytes) => self.write(&bytes),
+            None => Ok(()),
+        }
+    }
+
+    fn modes(&self) -> TermModes {
+        self.shared.modes()
+    }
+
+    fn scroll(&mut self, to: Scroll) {
+        scroll(&mut self.term.lock(), to);
+        self.view_moved = true;
+        self.notify.notify();
+    }
+
+    fn select(&mut self, op: SelectOp) {
+        select(&mut self.term.lock(), op);
+        self.view_moved = true;
+        self.notify.notify();
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        selection_text(&self.term.lock())
+    }
+
+    fn has_selection(&self) -> bool {
+        has_selection(&self.term.lock())
+    }
+
+    /// Ne touche ni à la vue ni à la sélection.
+    fn send_mouse(&mut self, input: &MouseInput) -> Result<(), SessionError> {
+        match encode_mouse(input, self.shared.modes()) {
+            Some(bytes) => self.send_live(&bytes),
+            None => Ok(()),
+        }
+    }
+
+    fn paste(&mut self, text: &str) -> Result<(), SessionError> {
+        // Les octets encodés vont tels quels au fil d'écriture (pas de
+        // seconde copie d'un gros collage).
+        let bytes = encode_paste(text, self.shared.modes());
+        self.write_owned(bytes)
+    }
+
+    /// Ne touche ni à la vue ni à la sélection (perdre le focus pour aller
+    /// coller ailleurs garde ce qui est sélectionné).
+    fn focus_changed(&mut self, focused: bool) -> Result<(), SessionError> {
+        match encode_focus(focused, self.shared.modes()) {
+            Some(bytes) => self.send_live(&bytes),
             None => Ok(()),
         }
     }
@@ -406,7 +462,11 @@ impl TerminalSession for LocalSession {
         }
         // Le `Term` d'abord : la sortie qui suit le signal de taille du PTY
         // est déjà analysée à la nouvelle taille.
-        self.term.lock().resize(TermDims::of(size));
+        {
+            let mut term = self.term.lock();
+            term.resize(TermDims::of(size));
+            term.selection = None;
+        }
         if let Some(master) = lock(&self.master).as_ref() {
             master
                 .resize(pty_size(size))
@@ -440,6 +500,48 @@ impl TerminalSession for LocalSession {
 }
 
 impl LocalSession {
+    /// La saisie : ramène la vue en bas, efface la sélection, puis envoie.
+    fn write_owned(&mut self, bytes: Vec<u8>) -> Result<(), SessionError> {
+        if lock(&self.exit).is_some() {
+            return Err(SessionError::Exited);
+        }
+        self.reset_view();
+        self.send(bytes)
+    }
+
+    /// Envoie au fil d'écriture, sans toucher à la vue.
+    fn send(&self, bytes: Vec<u8>) -> Result<(), SessionError> {
+        self.input.send(bytes).map_err(|_| SessionError::Exited)
+    }
+
+    /// Comme `write`, sans toucher à la vue ni à la sélection.
+    fn send_live(&self, bytes: &[u8]) -> Result<(), SessionError> {
+        if lock(&self.exit).is_some() {
+            return Err(SessionError::Exited);
+        }
+        self.send(bytes.to_vec())
+    }
+
+    /// La saisie ramène la vue en bas et efface la sélection. Le verrou
+    /// n'est pris que si la vue a bougé depuis la dernière saisie ; la
+    /// présentation est prévenue après l'avoir relâché.
+    fn reset_view(&mut self) {
+        if !self.view_moved {
+            return;
+        }
+        self.view_moved = false;
+        let changed = {
+            let mut term = self.term.lock();
+            let changed = term.grid().display_offset() != 0 || term.selection.is_some();
+            scroll(&mut term, Scroll::Bottom);
+            term.selection = None;
+            changed
+        };
+        if changed {
+            self.notify.notify();
+        }
+    }
+
     /// Arrête le fil d'analyse sans jamais bloquer : `Stop` s'il y a de la
     /// place dans la file, sinon le drapeau, vu après le paquet en cours.
     /// Le fil rend alors le `Term`, donc l'écouteur et l'écrivain ; le
@@ -670,5 +772,33 @@ mod tests {
             .send(Chunk::Bytes(b"\x1b[?1l".to_vec()))
             .expect("envoi");
         wait_for("mode curseur normal", || !f.shared.modes().app_cursor);
+    }
+
+    #[test]
+    fn les_modes_de_la_souris_et_du_collage_sont_publies() {
+        let f = fixture();
+        // Un terminal neuf : défilement alternatif actif (publié dès le
+        // premier paquet ; `open` le publie avant).
+        f.chunks.send(Chunk::Bytes(b"x".to_vec())).expect("envoi");
+        wait_for("premier paquet", || f.shared.modes().alternate_scroll);
+        f.chunks
+            .send(Chunk::Bytes(
+                b"\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1004h".to_vec(),
+            ))
+            .expect("envoi");
+        wait_for("souris SGR, collage encadré, focus", || {
+            let m = f.shared.modes();
+            m.mouse == domain::vt::MouseTracking::Click
+                && m.sgr_mouse
+                && m.bracketed_paste
+                && m.focus_events
+        });
+        f.chunks
+            .send(Chunk::Bytes(b"\x1b[?1000l\x1b[?1049h".to_vec()))
+            .expect("envoi");
+        wait_for("souris coupée, écran alternatif", || {
+            let m = f.shared.modes();
+            m.mouse == domain::vt::MouseTracking::Off && m.alt_screen
+        });
     }
 }

@@ -8,7 +8,8 @@ use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
 use domain::update::Version;
-use domain::vt::KeyInput;
+use domain::view::{Scroll, SelectOp};
+use domain::vt::{KeyInput, MouseInput, TermModes};
 
 use crate::errors::{ClipboardError, ConfigError, SessionError, UpdateError};
 use crate::grid::GridBuffer;
@@ -25,18 +26,50 @@ pub trait Notify: Send + Sync {
 
 /// Un terminal en cours : un processus derrière un PTY (ou, au jalon 8,
 /// une connexion SSH).
+///
+/// Vue et sélection :
+/// - `write`, `paste` et `send_key` (quand la touche produit des octets)
+///   ramènent la vue en bas et effacent la sélection ;
+/// - `resize` efface la sélection ;
+/// - une sortie du programme pendant qu'on est remonté garde la vue sur le
+///   même contenu (l'offset augmente) ;
+/// - `send_mouse` et `focus_changed` ne touchent ni à la vue ni à la
+///   sélection ;
+/// - chaque changement de vue ou de sélection appelle [`Notify`].
 pub trait TerminalSession: Send {
-    /// Envoie des octets au processus (saisie, collage). Ne bloque jamais :
+    /// Envoie des octets au processus (saisie). Ne bloque jamais :
     /// l'implémentation les confie à un fil d'écriture (un collage long ne
     /// doit pas figer l'interface).
     fn write(&mut self, bytes: &[u8]) -> Result<(), SessionError>;
     /// Envoie une touche, encodée selon les modes courants du terminal
     /// (flèches en mode curseur application…). Ne bloque jamais.
     fn send_key(&mut self, input: &KeyInput) -> Result<(), SessionError>;
+    /// Les modes courants (publiés par le fil d'analyse ; ne prend pas le
+    /// verrou interne).
+    fn modes(&self) -> TermModes;
+    /// Déplace la vue dans l'historique.
+    fn scroll(&mut self, scroll: Scroll);
+    /// Commence, étend ou efface la sélection (coordonnées de la vue).
+    fn select(&mut self, op: SelectOp);
+    /// Le texte sélectionné (lignes jointes par `\n`, blancs de fin de
+    /// ligne retirés), ou `None` si rien n'est sélectionné (une sélection
+    /// vide n'en est pas une).
+    fn selection_text(&self) -> Option<String>;
+    /// Une sélection non vide existe (sans en construire le texte).
+    fn has_selection(&self) -> bool;
+    /// Un événement souris pour l'application, encodé selon les modes ;
+    /// rien si les modes ne le demandent pas. Ne bloque jamais.
+    fn send_mouse(&mut self, input: &MouseInput) -> Result<(), SessionError>;
+    /// Colle du texte, filtré et encadré selon les modes
+    /// ([`domain::vt::encode_paste`]). Ne bloque jamais.
+    fn paste(&mut self, text: &str) -> Result<(), SessionError>;
+    /// La fenêtre prend ou perd le focus (rapporté si le mode le demande).
+    fn focus_changed(&mut self, focused: bool) -> Result<(), SessionError>;
     /// Change la taille de la grille et prévient le processus.
     fn resize(&mut self, size: GridSize) -> Result<(), SessionError>;
-    /// Copie les lignes visibles et le curseur dans `grid` (redimensionnée
-    /// si besoin). Ne garde le verrou interne que le temps de la copie.
+    /// Copie les lignes de la vue, le curseur (caché hors de la vue), l'état
+    /// du défilement et la sélection (`CellFlags::SELECTED`) dans `grid`
+    /// (redimensionnée si besoin). Ne garde le verrou interne que le temps de la copie.
     fn snapshot_into(&self, grid: &mut GridBuffer);
     /// Le code de sortie, une fois le processus terminé. Lu après un
     /// [`Notify`].

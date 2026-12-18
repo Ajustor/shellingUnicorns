@@ -9,6 +9,7 @@ mod gpu;
 mod grid_renderer;
 mod instances;
 mod keymap;
+mod mouse;
 mod palette;
 mod pane;
 mod timing;
@@ -37,6 +38,7 @@ pub enum PresentationError {
 pub struct Services {
     pub sessions: Box<dyn application::ports::SessionFactory>,
     pub shells: Box<dyn application::ports::ShellDetector>,
+    pub clipboard: Box<dyn application::ports::Clipboard>,
     pub config: domain::config::Config,
     /// Le début du processus (mesure du démarrage).
     pub started: std::time::Instant,

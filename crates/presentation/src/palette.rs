@@ -20,6 +20,7 @@ pub struct TermPalette {
     foreground: [f32; 4],
     background: [f32; 4],
     cursor: [f32; 4],
+    selection: [f32; 4],
 }
 
 fn rgba(c: Rgb) -> [f32; 4] {
@@ -72,6 +73,7 @@ impl TermPalette {
             foreground: rgba(theme.foreground),
             background: rgba(theme.background),
             cursor: rgba(theme.cursor),
+            selection: rgba(theme.selection),
         }
     }
 
@@ -81,6 +83,11 @@ impl TermPalette {
 
     pub fn cursor(&self) -> [f32; 4] {
         self.cursor
+    }
+
+    /// Le fond des cellules sélectionnées.
+    pub fn selection(&self) -> [f32; 4] {
+        self.selection
     }
 
     pub fn resolve(&self, color: CellColor, layer: Layer) -> [f32; 4] {
@@ -207,5 +214,10 @@ mod tests {
     #[test]
     fn le_curseur_prend_la_couleur_du_theme() {
         assert_eq!(palette().cursor(), rgba(0x5adcff));
+    }
+
+    #[test]
+    fn la_selection_prend_la_couleur_du_theme() {
+        assert_eq!(palette().selection(), rgba(0x3a2c63));
     }
 }

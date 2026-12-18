@@ -1249,6 +1249,7 @@ version = "0.0.1"
 dependencies = [
  "alacritty_terminal",
  "application",
+ "arboard",
  "domain",
  "log",
  "nix",

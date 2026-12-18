@@ -3,6 +3,7 @@
 //! la grille du terminal est dessinée dessous par notre pipeline) et bords
 //! de redimensionnement.
 
+use application::grid::ScrollState;
 use domain::grid::{CellSize, GridSize};
 use domain::session::ExitStatus;
 use egui::RichText;
@@ -26,6 +27,8 @@ pub struct ChromeState {
     pub warning: Option<String>,
     /// Bande d'information (shell préféré introuvable).
     pub info: Option<String>,
+    /// L'étiquette de l'historique quand la vue est remontée.
+    pub scroll: Option<String>,
 }
 
 impl ChromeState {
@@ -41,7 +44,14 @@ impl ChromeState {
             title: title.filter(|t| !t.trim().is_empty()),
             warning: warning_text(state, cfg!(windows)),
             info: missing_preferred.map(|missing| missing_text(missing, profile)),
+            scroll: None,
         }
+    }
+
+    /// Avec l'étiquette de l'historique (vue remontée).
+    pub fn with_scroll(mut self, scroll: ScrollState) -> Self {
+        self.scroll = scroll_label(scroll);
+        self
     }
 
     /// Le titre de la barre (et de la fenêtre).
@@ -86,6 +96,26 @@ fn missing_text(missing: &str, profile: Option<&str>) -> String {
         Some(profile) => format!("Shell « {missing} » introuvable : {profile} ouvert à la place."),
         None => format!("Shell « {missing} » introuvable."),
     }
+}
+
+/// Un nombre en groupes de trois chiffres (espaces insécables).
+fn grouped(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push('\u{a0}');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// « ↑ 123 / 4 567 » : les lignes au-dessus de la vue sur l'historique,
+/// seulement quand la vue est remontée.
+pub fn scroll_label(scroll: ScrollState) -> Option<String> {
+    (scroll.offset > 0)
+        .then(|| format!("↑ {} / {}", grouped(scroll.offset), grouped(scroll.history)))
 }
 
 /// La taille de la grille avant toute image, pour lancer le shell tôt :
@@ -142,6 +172,24 @@ pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> egui::Rect {
         .frame(egui::Frame::NONE)
         .show(ui, |ui| ui.max_rect())
         .inner;
+    if let Some(label) = &state.scroll {
+        // Discrète, en haut à droite de la zone ; les clics la traversent
+        // (ils vont à la grille).
+        egui::Area::new(egui::Id::unique("scroll label"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(grid.right_top() + egui::vec2(-10.0, 6.0))
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(p.panel)
+                    .corner_radius(4)
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(label).small().color(p.text_weak));
+                    });
+            });
+    }
     // En dernier : les bords passent au-dessus du reste de l'interface.
     unicorns_ui::window::resize_edges(ui.ctx());
     grid
@@ -219,5 +267,34 @@ mod tests {
         let state = ChromeState::new(Some("vim".into()), &PaneState::Running, None, None);
         assert_eq!(state.window_title(), "vim");
         assert_eq!(state.info, None);
+    }
+
+    #[test]
+    fn l_etiquette_de_l_historique() {
+        use application::grid::ScrollState;
+        assert_eq!(scroll_label(ScrollState::default()), None);
+        assert_eq!(
+            scroll_label(ScrollState {
+                offset: 0,
+                history: 500
+            }),
+            None
+        );
+        assert_eq!(
+            scroll_label(ScrollState {
+                offset: 123,
+                history: 4567
+            })
+            .as_deref(),
+            Some("↑ 123 / 4\u{a0}567")
+        );
+        assert_eq!(
+            scroll_label(ScrollState {
+                offset: 1_000_000,
+                history: 1_000_000
+            })
+            .as_deref(),
+            Some("↑ 1\u{a0}000\u{a0}000 / 1\u{a0}000\u{a0}000")
+        );
     }
 }

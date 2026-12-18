@@ -174,3 +174,52 @@ Relevé à la revue du 3c et de l'optimisation du démarrage.
 - Fenêtre créée invisible et montrée après la première image : à vérifier
   sur de vraies machines sous Wayland, X11 et macOS (premier `present`
   d'une fenêtre cachée, activation au premier plan).
+
+## Historique, sélection et souris (jalon 4a)
+
+Relevé en faisant le 4a ; reste à faire.
+
+- Défilement automatique quand on tire une sélection au-delà du haut ou
+  du bas de la grille (aujourd'hui, le point est borné à la vue).
+- Sélection primaire de Linux (copie à la sélection, collage au clic du
+  milieu) ; le clic du milieu n'est pas utilisé hors souris suivie.
+- Avertissement avant un collage multiligne (le collage encadré protège
+  déjà les shells qui le demandent).
+- Barre de défilement graphique (seule l'étiquette « ↑ n / total » existe).
+- ConPTY : un programme en mode texte (cmd, `echo`) qui demande le suivi de
+  la souris (`?1000h`) n'est pas relayé par ConPTY ; le collage encadré
+  (`?2004h`) l'est, et ConPTY demande lui-même le focus (`?1004h`). Les
+  programmes qui lisent la souris par l'API console (ou via WSL) restent à
+  vérifier à la main.
+- Le pointeur tenu (appui sur la grille) est abandonné quand la fenêtre
+  perd le focus ou qu'un relâché arrive hors de la grille
+  (`Pointer::cancel`) : les boutons tenus pour l'application lui sont
+  rapportés relâchés.
+- Sous X11, le presse-papiers (`SystemClipboard`) sert le texte copié tant
+  qu'il existe : il vit autant que la fenêtre ; un gestionnaire de
+  presse-papiers le garde après la fermeture.
+
+Relevé à la revue du 4a (pour plus tard) :
+
+- Gros collages : écrivain par morceaux, file bornée (budget en octets)
+  vers le fil d'écriture, plafond de taille ou confirmation au-delà.
+- Souris rapportée pendant qu'on est remonté dans l'historique : ramener
+  la vue en bas à un appui rapporté (les coordonnées visent la vue, pas
+  l'écran de l'application).
+- Presse-papiers : les appels (lecture, écriture) hors du fil de
+  l'interface (X11 et Wayland peuvent attendre le propriétaire).
+- Double-clic : prendre le délai du système (Windows `GetDoubleClickTime`,
+  réglages GNOME/KDE, macOS) au lieu de 400 ms fixes.
+- Collage mis en file pendant l'ouverture : rejoué selon les modes du
+  terminal ouvert, donc sans collage encadré si le shell ne l'a pas encore
+  demandé ; avertir ou le garder jusqu'à la première invite.
+- GPU sous Windows : un Vulkan logiciel (llvmpipe, SwiftShader, Dozen)
+  peut passer devant un DX12 matériel ; écarter les adaptateurs
+  `DeviceType::Cpu` (et Dozen) avant de retenir Vulkan.
+
+## Jalon 4c (réglages)
+
+- Poids du texte : la couverture des glyphes passe par `TEXT_GAMMA`
+  (1,8, `grid_renderer.rs`), choisi par l'utilisateur contre Windows
+  Terminal avec une police de 12 points. En faire un réglage (par exemple
+  `font.gamma`), lu comme `font.size`.

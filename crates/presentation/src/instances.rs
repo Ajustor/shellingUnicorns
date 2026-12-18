@@ -142,7 +142,12 @@ fn build_instances(
         let Some(cells) = grid.row(row) else { continue };
         let mut run: Option<(u16, [f32; 4])> = None;
         for (col, cell) in (0..size.cols).zip(cells) {
-            let bg = frame.palette.cell_colors(cell).1;
+            // Sélectionnée : le fond de la sélection, le texte inchangé.
+            let bg = if cell.flags.contains(CellFlags::SELECTED) {
+                Some(frame.palette.selection())
+            } else {
+                frame.palette.cell_colors(cell).1
+            };
             match (run, bg) {
                 (Some((_, color)), Some(b)) if color == b => {}
                 _ => {
@@ -596,5 +601,55 @@ mod tests {
             (quads.decorations.as_ptr(), quads.decorations.capacity()),
             scratch
         );
+    }
+
+    #[test]
+    fn la_selection_change_le_fond_pas_le_texte() {
+        let mut g = grid(4, 1, "abcd");
+        for col in 1..3 {
+            g.cell_mut(0, col)
+                .expect("c")
+                .flags
+                .insert(CellFlags::SELECTED);
+        }
+        let palette = TermPalette::new(&Theme::unicorns());
+        let plain = build(&grid(4, 1, "abcd"));
+        let out = build(&g);
+        let solids = kinds(&out, KIND_SOLID);
+        // Le fond de la zone, puis une suite de deux cellules sélectionnées.
+        assert_eq!(solids.len(), 2);
+        assert_eq!(solids[1].color, palette.selection());
+        assert_eq!(solids[1].pos, [15.0, 40.0]);
+        assert_eq!(solids[1].size, [20.0, 20.0]);
+        let colors = |out: &[Instance]| {
+            kinds(out, KIND_GLYPH)
+                .iter()
+                .map(|i| i.color)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(colors(&out), colors(&plain));
+    }
+
+    #[test]
+    fn le_curseur_bloc_passe_devant_la_selection() {
+        let mut g = grid(3, 1, "abc");
+        g.cell_mut(0, 1)
+            .expect("c")
+            .flags
+            .insert(CellFlags::SELECTED);
+        g.cursor.visible = true;
+        g.cursor.col = 1;
+        g.cursor.shape = CursorShape::Block;
+        let palette = TermPalette::new(&Theme::unicorns());
+        let out = build(&g);
+        let selection = out
+            .iter()
+            .position(|i| i.kind == KIND_SOLID && i.color == palette.selection())
+            .expect("fond de la sélection");
+        let cursor = out
+            .iter()
+            .position(|i| i.kind == KIND_SOLID && i.color == palette.cursor())
+            .expect("curseur");
+        assert!(cursor > selection, "le curseur est dessiné par-dessus");
     }
 }

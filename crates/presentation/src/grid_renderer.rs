@@ -5,6 +5,13 @@
 use crate::atlas::Upload;
 use crate::instances::Instance;
 
+/// La courbe de la couverture des glyphes : `a = couverture^TEXT_GAMMA`.
+/// L'anticrénelage en niveaux de gris, sans le renfort de contraste de
+/// DirectWrite, paraît plus gras en clair sur foncé ; 1,8 a été choisi par
+/// l'utilisateur à l'œil contre Windows Terminal. Deviendra un réglage au
+/// jalon 4c.
+const TEXT_GAMMA: f32 = 1.8;
+
 const SHADER: &str = r#"
 struct Globals { screen: vec2<f32>, atlas: vec2<f32> };
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -38,10 +45,17 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (in.kind == 0u) { return in.color; }
-    let a = textureSample(atlas_tex, atlas_smp, in.uv).r;
+    let a = pow(textureSample(atlas_tex, atlas_smp, in.uv).r, TEXT_GAMMA);
     return vec4<f32>(in.color.rgb, in.color.a * a);
 }
 "#;
+
+/// Le shader, avec `TEXT_GAMMA` en constante WGSL (une seule source : la
+/// constante Rust).
+fn shader_source() -> String {
+    // `{:?}` garde toujours un point décimal (1.8, 2.0) : un littéral f32 en WGSL.
+    format!("const TEXT_GAMMA: f32 = {TEXT_GAMMA:?};\n{SHADER}")
+}
 
 const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x4, 4 => Uint32
@@ -74,7 +88,7 @@ impl GridRenderer {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, atlas_size: u32) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("grille"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source().into()),
         });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("grille"),
@@ -490,5 +504,72 @@ mod tests {
             [255, 0, 0, 255],
             "couleur d'effacement"
         );
+    }
+
+    /// La couverture d'un glyphe passe par une courbe : une demi-couverture
+    /// en blanc sur noir donne ≈ 0,5^1,8 (≈ 73), la pleine reste pleine.
+    #[test]
+    fn la_couverture_des_glyphes_suit_le_gamma_du_texte() {
+        let Some((device, queue)) = headless() else {
+            println!("pas d'adaptateur GPU : test du gamma du texte sauté");
+            return;
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut renderer = GridRenderer::new(device, FORMAT, 64);
+        let uploads = [
+            Upload {
+                x: 1,
+                y: 1,
+                width: 8,
+                height: 8,
+                data: vec![128; 64],
+            },
+            Upload {
+                x: 20,
+                y: 1,
+                width: 8,
+                height: 8,
+                data: vec![255; 64],
+            },
+        ];
+        let white = [1.0, 1.0, 1.0, 1.0];
+        let instances = [
+            Instance {
+                pos: [0.0, 0.0],
+                size: [W as f32, H as f32],
+                uv: [0.0; 2],
+                color: [0.0, 0.0, 0.0, 1.0],
+                kind: KIND_SOLID,
+            },
+            Instance {
+                pos: [10.0, 10.0],
+                size: [8.0, 8.0],
+                uv: [1.0, 1.0],
+                color: white,
+                kind: KIND_GLYPH,
+            },
+            Instance {
+                pos: [40.0, 10.0],
+                size: [8.0, 8.0],
+                uv: [20.0, 1.0],
+                color: white,
+                kind: KIND_GLYPH,
+            },
+        ];
+        renderer.prepare(device, queue, [W, H], 64, &uploads, Some(&instances));
+        let bytes = render(device, queue, &renderer);
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "erreur de validation : {error:?}");
+
+        let expected = (128.0_f32 / 255.0).powf(TEXT_GAMMA) * 255.0;
+        assert!((expected - 73.0).abs() < 2.0, "{expected}");
+        let half = pixel(&bytes, 14, 14);
+        for channel in &half[..3] {
+            assert!(
+                (f32::from(*channel) - expected).abs() <= 3.0,
+                "demi-couverture : {half:?}, attendu ≈ {expected}"
+            );
+        }
+        assert_eq!(pixel(&bytes, 44, 14), [255, 255, 255, 255], "pleine");
     }
 }

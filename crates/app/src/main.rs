@@ -6,6 +6,7 @@
 
 use domain::config::Config;
 use domain::keys::Platform;
+use infrastructure::clipboard::SystemClipboard;
 use infrastructure::local_session::LocalSessionFactory;
 use infrastructure::shell_detector::SystemShellDetector;
 
@@ -34,6 +35,8 @@ fn main() -> anyhow::Result<()> {
             scrollback: usize::try_from(config.scrollback).unwrap_or(usize::MAX),
         }),
         shells: Box::new(SystemShellDetector::default()),
+        // Ouvert au premier usage : rien au démarrage.
+        clipboard: Box::new(SystemClipboard::new()),
         config,
         started,
     };

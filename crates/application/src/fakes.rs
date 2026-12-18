@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
-use domain::vt::{encode_key, KeyInput, TermModes};
+use domain::view::{Scroll, SelectKind, SelectOp, ViewPoint};
+use domain::vt::{encode_key, encode_paste, KeyInput, MouseInput, TermModes};
 
 use crate::errors::{ClipboardError, ConfigError, SessionError, UpdateError};
-use crate::grid::GridBuffer;
+use crate::grid::{CellFlags, GridBuffer, ScrollState};
 use crate::ports::{
     Applied, Clipboard, ConfigStore, Downloaded, Notify, ReadConfig, Release, SessionFactory,
     ShellDetector, TerminalSession, Updates,
@@ -64,13 +65,130 @@ impl Notify for CountingNotify {
 }
 
 /// L'écran d'une fausse session : l'écho, ligne par ligne, de ce qu'on y
-/// écrit (`\n` passe à la ligne, `\r` est ignoré).
+/// écrit (`\n` passe à la ligne, `\r` est ignoré). Les lignes au-dessus de
+/// la grille forment l'historique.
 #[derive(Debug)]
 struct Screen {
     size: GridSize,
     lines: Vec<String>,
     exit: Option<ExitStatus>,
     title: Option<String>,
+    /// Lignes de l'historique au-dessus de la vue.
+    offset: usize,
+    selection: Option<FakeSelection>,
+    /// Le texte rendu pour toute sélection non vide, s'il est réglé.
+    selection_text: Option<String>,
+    select_ops: Vec<SelectOp>,
+    inputs: Vec<FakeInput>,
+    modes: TermModes,
+}
+
+/// Une sélection du faux, en lignes absolues (indices de `lines`) : les
+/// deux bouts inclus, dans l'ordre où ils ont été donnés.
+#[derive(Debug, Clone, Copy)]
+struct FakeSelection {
+    kind: SelectKind,
+    start: (usize, u16),
+    end: (usize, u16),
+}
+
+impl FakeSelection {
+    /// Les bouts dans l'ordre, ou `None` si la sélection est vide (un clic
+    /// simple sans tirer).
+    fn ordered(&self) -> Option<((usize, u16), (usize, u16))> {
+        if self.start == self.end && matches!(self.kind, SelectKind::Simple | SelectKind::Block) {
+            return None;
+        }
+        let (a, b) = if self.start <= self.end {
+            (self.start, self.end)
+        } else {
+            (self.end, self.start)
+        };
+        if self.kind == SelectKind::Line {
+            return Some(((a.0, 0), (b.0, u16::MAX)));
+        }
+        Some((a, b))
+    }
+
+    fn contains(&self, line: usize, col: u16) -> bool {
+        self.ordered()
+            .is_some_and(|(a, b)| (line, col) >= a && (line, col) <= b)
+    }
+}
+
+impl Screen {
+    fn history(&self) -> usize {
+        self.lines.len().saturating_sub(usize::from(self.size.rows))
+    }
+
+    /// L'indice de la ligne en haut de la vue.
+    fn top(&self) -> usize {
+        self.history() - self.offset.min(self.history())
+    }
+
+    /// La saisie ramène la vue en bas et efface la sélection.
+    fn input_resets_view(&mut self) {
+        self.offset = 0;
+        self.selection = None;
+    }
+
+    fn push_text(&mut self, text: &str) -> usize {
+        let before = self.lines.len();
+        for ch in text.chars() {
+            match ch {
+                '\r' => {}
+                '\n' => self.lines.push(String::new()),
+                c => {
+                    if self.lines.is_empty() {
+                        self.lines.push(String::new());
+                    }
+                    if let Some(line) = self.lines.last_mut() {
+                        line.push(c);
+                    }
+                }
+            }
+        }
+        self.lines.len() - before
+    }
+
+    fn absolute(&self, at: ViewPoint) -> (usize, u16) {
+        (self.top() + usize::from(at.row), at.col)
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let selection = self.selection?;
+        let (a, b) = selection.ordered()?;
+        if let Some(text) = &self.selection_text {
+            return Some(text.clone());
+        }
+        let mut out = Vec::new();
+        for line in a.0..=b.0 {
+            let text = self.lines.get(line).map_or("", String::as_str);
+            let from = if line == a.0 { usize::from(a.1) } else { 0 };
+            let to = if line == b.0 {
+                usize::from(b.1).saturating_add(1)
+            } else {
+                usize::MAX
+            };
+            let part: String = text
+                .chars()
+                .skip(from)
+                .take(to.saturating_sub(from))
+                .collect();
+            out.push(part.trim_end().to_string());
+        }
+        let text = out.join("\n");
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+/// Ce qu'une fausse session a reçu en dehors de la saisie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakeInput {
+    Mouse(MouseInput),
+    /// Le texte collé, tel qu'il est donné (avant filtrage).
+    Paste(String),
+    Focus(bool),
 }
 
 /// La poignée d'une fausse session, gardée par le test.
@@ -101,6 +219,41 @@ impl FakeSessionHandle {
         self.notify.notify();
     }
 
+    /// Le programme écrit `text` : la vue, si elle est remontée, reste sur
+    /// le même contenu (l'offset augmente), comme dans alacritty.
+    pub fn print(&self, text: &str) {
+        {
+            let mut screen = lock(&self.screen);
+            let history_before = screen.history();
+            screen.push_text(text);
+            if screen.offset > 0 {
+                let grown = screen.history() - history_before;
+                screen.offset = (screen.offset + grown).min(screen.history());
+            }
+        }
+        self.notify.notify();
+    }
+
+    /// Les modes que le programme a demandés.
+    pub fn set_modes(&self, modes: TermModes) {
+        lock(&self.screen).modes = modes;
+    }
+
+    /// Le texte rendu pour toute sélection non vide.
+    pub fn set_selection_text(&self, text: &str) {
+        lock(&self.screen).selection_text = Some(text.to_string());
+    }
+
+    /// Les opérations de sélection reçues, dans l'ordre.
+    pub fn select_ops(&self) -> Vec<SelectOp> {
+        lock(&self.screen).select_ops.clone()
+    }
+
+    /// Souris, collages et focus reçus, dans l'ordre.
+    pub fn inputs(&self) -> Vec<FakeInput> {
+        lock(&self.screen).inputs.clone()
+    }
+
     pub fn size(&self) -> GridSize {
         lock(&self.screen).size
     }
@@ -117,41 +270,118 @@ pub struct FakeSession {
     notify: Arc<dyn Notify>,
 }
 
-impl TerminalSession for FakeSession {
-    fn write(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
+impl FakeSession {
+    /// Écrit en écho, après avoir ramené la vue en bas et effacé la sélection.
+    fn input(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
         {
             let mut screen = lock(&self.screen);
             if screen.exit.is_some() {
                 return Err(SessionError::Exited);
             }
-            for ch in String::from_utf8_lossy(bytes).chars() {
-                match ch {
-                    '\r' => {}
-                    '\n' => screen.lines.push(String::new()),
-                    c => {
-                        if screen.lines.is_empty() {
-                            screen.lines.push(String::new());
-                        }
-                        if let Some(line) = screen.lines.last_mut() {
-                            line.push(c);
-                        }
-                    }
-                }
-            }
+            screen.input_resets_view();
+            screen.push_text(&String::from_utf8_lossy(bytes));
         }
         self.notify.notify();
         Ok(())
     }
 
+    fn record(&mut self, input: FakeInput) -> Result<(), SessionError> {
+        let mut screen = lock(&self.screen);
+        if screen.exit.is_some() {
+            return Err(SessionError::Exited);
+        }
+        screen.inputs.push(input);
+        Ok(())
+    }
+}
+
+impl TerminalSession for FakeSession {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
+        self.input(bytes)
+    }
+
     fn send_key(&mut self, input: &KeyInput) -> Result<(), SessionError> {
-        match encode_key(input, TermModes::default()) {
-            Some(bytes) => self.write(&bytes),
+        let modes = lock(&self.screen).modes;
+        match encode_key(input, modes) {
+            Some(bytes) => self.input(&bytes),
             None => Ok(()),
         }
     }
 
+    fn modes(&self) -> TermModes {
+        lock(&self.screen).modes
+    }
+
+    fn scroll(&mut self, scroll: Scroll) {
+        {
+            let mut screen = lock(&self.screen);
+            let history = screen.history();
+            let page = usize::from(screen.size.rows);
+            let offset = screen.offset.min(history);
+            screen.offset = match scroll {
+                Scroll::Lines(n) if n >= 0 => offset.saturating_add(n.unsigned_abs() as usize),
+                Scroll::Lines(n) => offset.saturating_sub(n.unsigned_abs() as usize),
+                Scroll::PageUp => offset.saturating_add(page),
+                Scroll::PageDown => offset.saturating_sub(page),
+                Scroll::Top => history,
+                Scroll::Bottom => 0,
+            }
+            .min(history);
+        }
+        self.notify.notify();
+    }
+
+    fn select(&mut self, op: SelectOp) {
+        {
+            let mut screen = lock(&self.screen);
+            screen.select_ops.push(op);
+            screen.selection = match op {
+                SelectOp::Start { at, kind } => {
+                    let point = screen.absolute(at);
+                    Some(FakeSelection {
+                        kind,
+                        start: point,
+                        end: point,
+                    })
+                }
+                SelectOp::Extend(at) => {
+                    let point = screen.absolute(at);
+                    screen.selection.map(|s| FakeSelection { end: point, ..s })
+                }
+                SelectOp::Clear => None,
+            };
+        }
+        self.notify.notify();
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        lock(&self.screen).selected_text()
+    }
+
+    fn has_selection(&self) -> bool {
+        lock(&self.screen)
+            .selection
+            .is_some_and(|s| s.ordered().is_some())
+    }
+
+    fn send_mouse(&mut self, input: &MouseInput) -> Result<(), SessionError> {
+        self.record(FakeInput::Mouse(*input))
+    }
+
+    fn paste(&mut self, text: &str) -> Result<(), SessionError> {
+        self.record(FakeInput::Paste(text.to_string()))?;
+        let modes = lock(&self.screen).modes;
+        self.input(&encode_paste(text, modes))
+    }
+
+    fn focus_changed(&mut self, focused: bool) -> Result<(), SessionError> {
+        self.record(FakeInput::Focus(focused))
+    }
+
     fn resize(&mut self, size: GridSize) -> Result<(), SessionError> {
-        lock(&self.screen).size = size;
+        let mut screen = lock(&self.screen);
+        screen.size = size;
+        screen.selection = None;
         Ok(())
     }
 
@@ -162,21 +392,38 @@ impl TerminalSession for FakeSession {
         } else {
             grid.resize(screen.size);
         }
-        // Les dernières lignes qui tiennent dans la grille.
-        let first = screen
+        let history = screen.history();
+        let offset = screen.offset.min(history);
+        let top = history - offset;
+        for (row, line) in screen
             .lines
-            .len()
-            .saturating_sub(usize::from(screen.size.rows));
-        for (row, line) in screen.lines.iter().skip(first).enumerate() {
+            .iter()
+            .enumerate()
+            .skip(top)
+            .take(usize::from(screen.size.rows))
+            .map(|(i, line)| (i - top, line))
+        {
             let Ok(row) = u16::try_from(row) else { break };
-            for (col, ch) in line.chars().enumerate() {
-                let Ok(col) = u16::try_from(col) else { break };
+            for col in 0..screen.size.cols {
+                let ch = line.chars().nth(usize::from(col));
                 if let Some(cell) = grid.cell_mut(row, col) {
-                    cell.ch = ch;
+                    if let Some(ch) = ch {
+                        cell.ch = ch;
+                    }
+                    if screen
+                        .selection
+                        .is_some_and(|s| s.contains(top + usize::from(row), col))
+                    {
+                        cell.flags.insert(CellFlags::SELECTED);
+                    }
                 }
             }
         }
-        let shown = screen.lines.len() - first;
+        grid.scroll = ScrollState {
+            offset: u32::try_from(offset).unwrap_or(u32::MAX),
+            history: u32::try_from(history).unwrap_or(u32::MAX),
+        };
+        let shown = screen.lines.len() - history;
         let last_col = screen.lines.last().map_or(0, |line| line.chars().count());
         grid.cursor.row = u16::try_from(shown.saturating_sub(1))
             .unwrap_or(u16::MAX)
@@ -184,6 +431,8 @@ impl TerminalSession for FakeSession {
         grid.cursor.col = u16::try_from(last_col)
             .unwrap_or(u16::MAX)
             .min(screen.size.cols.saturating_sub(1));
+        // Remontée, la vue ne montre plus le curseur.
+        grid.cursor.visible = offset == 0;
     }
 
     fn exit_status(&self) -> Option<ExitStatus> {
@@ -240,6 +489,12 @@ impl SessionFactory for FakeSessionFactory {
             lines: Vec::new(),
             exit: None,
             title: None,
+            offset: 0,
+            selection: None,
+            selection_text: None,
+            select_ops: Vec::new(),
+            inputs: Vec::new(),
+            modes: TermModes::default(),
         }));
         self.opened.push((profile.name.clone(), size));
         self.handles.push(FakeSessionHandle {
