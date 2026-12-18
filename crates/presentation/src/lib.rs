@@ -3,6 +3,11 @@
 //! (voir docs/BRIEF.md, « Choix techniques »).
 
 mod chrome;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "branché à la grille en tâche 6 du jalon 3b")
+)]
+mod font;
 mod gpu;
 mod window;
 

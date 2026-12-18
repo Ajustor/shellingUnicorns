@@ -17,6 +17,9 @@ winit.workspace = true
 wgpu.workspace = true
 unicorns-ui.workspace = true
 pollster.workspace = true
+swash.workspace = true
+etagere.workspace = true
+bytemuck.workspace = true
 thiserror.workspace = true
 log.workspace = true
 
