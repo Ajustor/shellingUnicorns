@@ -198,3 +198,21 @@ Relevé en faisant le 4a ; reste à faire.
 - Sous X11, le presse-papiers (`SystemClipboard`) sert le texte copié tant
   qu'il existe : il vit autant que la fenêtre ; un gestionnaire de
   presse-papiers le garde après la fermeture.
+
+Relevé à la revue du 4a (pour plus tard) :
+
+- Gros collages : écrivain par morceaux, file bornée (budget en octets)
+  vers le fil d'écriture, plafond de taille ou confirmation au-delà.
+- Souris rapportée pendant qu'on est remonté dans l'historique : ramener
+  la vue en bas à un appui rapporté (les coordonnées visent la vue, pas
+  l'écran de l'application).
+- Presse-papiers : les appels (lecture, écriture) hors du fil de
+  l'interface (X11 et Wayland peuvent attendre le propriétaire).
+- Double-clic : prendre le délai du système (Windows `GetDoubleClickTime`,
+  réglages GNOME/KDE, macOS) au lieu de 400 ms fixes.
+- Collage mis en file pendant l'ouverture : rejoué selon les modes du
+  terminal ouvert, donc sans collage encadré si le shell ne l'a pas encore
+  demandé ; avertir ou le garder jusqu'à la première invite.
+- GPU sous Windows : un Vulkan logiciel (llvmpipe, SwiftShader, Dozen)
+  peut passer devant un DX12 matériel ; écarter les adaptateurs
+  `DeviceType::Cpu` (et Dozen) avant de retenir Vulkan.
