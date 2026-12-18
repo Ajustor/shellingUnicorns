@@ -8,6 +8,14 @@
 
 **Hors périmètre (jalon 4) :** sélection, copier-coller, défilement de l'historique, souris, édition en cours de l'IME, curseur creux et clignotant, taille de police réglable, configuration TOML, thèmes en fichier, polices de repli.
 
+**Notes « Branchement (jalon 3c) » : ce qui est fait ici ou reporté.**
+- Ctrl/Alt en disposition non latine (touche physique) : Task 3.
+- Regroupement de `Notify` : Task 2.
+- Curseur sur caractère large : fait au 3b.
+- Code Windows négatif en hexadécimal : Task 5 (bande de fin).
+- Reporté au jalon 4, avec la configuration : `option_as_alt` et heuristique AltGr réservée à Windows (macOS) ; `ColorRequest` (OSC 4/10/11) et `TextAreaSizeRequest` (le thème et la taille des cellules doivent atteindre la session : nouveau port) ; `TermModes` au-delà de `app_cursor` (pavé applicatif, collage entre crochets, focus, souris : sans effet sur vim, htop et less au clavier) ; shell de connexion macOS ; lacunes de l'encodage (Alt+Maj+Tab, F13–F24, LNM). Les réponses par `PtyWrite` (DA, DSR, position du curseur) passent déjà.
+- `SystemShellDetector::profiles()` tourne sur le fil de l'interface au premier `set_size` : mesurer (journal `debug` de la durée) contre l'objectif de 300 ms au démarrage ; si c'est lent, le noter pour le jalon 4 (détection en tâche de fond).
+
 **Références :** `docs/superpowers/notes-jalons-3-4.md` (sections « Sessions », « Branchement (jalon 3c) », « Rendu de la grille ») ; `docs/superpowers/notes-api-jalon-3.md` (winit) ; ports `crates/application/src/ports.rs` ; `crates/presentation/src/window.rs` actuel.
 
 **Environnement :** `RUSTC_WRAPPER=` devant cargo, Git Bash sous Windows, LF, commits avec `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`, ne pas pousser. API différente du plan : suivre les sources (`~/.cargo/registry/src/*/winit-0.30.*`), adapter au minimum, signaler. Ne jamais affaiblir un test.
@@ -270,13 +278,15 @@ Tests : une fabrique enfermée dans une `Box` ne se relit plus. Dans les tests, 
 
 - `App` garde `Services` jusqu'à `resumed`, puis `Running` reçoit un `Pane` (préféré : `config.shell`, `close_on_exit` de la config), le `Wake` (`Arc<Wake>`, aussi passé au `Pane` comme `Arc<dyn Notify>`), les `KeyBindings` et le thème de la config (palette `TermPalette::new(&config.theme)`), l'état des modificateurs.
 - `user_event(SessionChanged)` : marquer la grille « à relire » et `request_repaint` (bridé au rafraîchissement de l'écran, comme aujourd'hui).
-- `KeyboardInput` : construire `KeyParts` (`key_without_modifiers()` de `KeyEventExtModifierSupplement`), `keymap::to_input` ; si `KeyBindings::lookup(KeyChord::new(input.mods, input.key))` donne une action, la consommer (journal `debug` : les actions arrivent au jalon 4) ; sinon `pane.key(&input)`. Continuer de passer l'événement à egui (la barre de titre en a besoin), mais couper le zoom clavier d'egui (`ctx.options_mut(|o| o.zoom_with_keyboard = false)`).
+- `KeyboardInput` : construire `KeyParts` (`key_without_modifiers()` de `KeyEventExtModifierSupplement`), `keymap::to_input` ; si `KeyBindings::lookup(&KeyChord::new(input.mods, input.key))` donne une action, la consommer (journal `debug` : les actions arrivent au jalon 4) ; sinon `pane.key(&input)`. **`KeyboardInput` et `Ime` ne sont pas passés à egui** : avec la navigation au clavier d'egui, Tab puis Entrée pourraient actionner un bouton de la barre de titre (réduire, fermer) pendant qu'on tape. La souris, le focus et la taille continuent d'aller à egui. Couper aussi le zoom clavier d'egui (`ctx.options_mut(|o| o.zoom_with_keyboard = false)`).
+- Saisie en double : avec l'IME autorisé, vérifier (sources de winit 0.30, par plateforme) qu'un caractère validé n'arrive pas à la fois dans `KeyboardInput.text` et dans `Ime::Commit` ; si c'est le cas, n'envoyer qu'une fois (règle, test si possible) ; le signaler.
+- Fin du processus sans image : dans `user_event(SessionChanged)`, regarder aussi `pane` (via une méthode `pane.poll_exit() -> PaneEvent` qui applique `close_on_exit` sans copier la grille) et quitter la boucle si `Close` : une fenêtre réduite ou cachée ne reçoit pas de `RedrawRequested`, `exit` doit quand même la fermer. Ajouter `poll_exit` au panneau (Task 4) avec ses tests ; `refresh` l'utilise.
 - `Ime::Commit(text)` → `pane.text(&text)` ; `window.set_ime_allowed(true)` à l'ouverture ; placer la zone IME sur le curseur (`set_ime_cursor_area`) à chaque image où le curseur bouge.
 - `prepare_grid` :
-  - taille calculée comme aujourd'hui ; si la zone fait moins d'une cellule dans un sens ou si la fenêtre est réduite (`is_minimized() == Some(true)`), ne pas toucher au panneau ;
+  - taille calculée comme aujourd'hui ; si la zone fait moins d'une cellule dans un sens ou si la fenêtre est réduite (`is_minimized() == Some(true)`), ne pas appeler `pane.set_size` (le reste continue : copie de la grille, fin du processus) ;
   - sinon `pane.set_size(size)` ;
   - si « à relire » (ou taille changée, ou atlas reconstruit, ou première image) : `wake.consumed()` **puis** `pane.refresh(&mut grid)` ; `PaneEvent::Close` → fermer la fenêtre (`FrameOutcome::close`) ; reconstruire les quads ;
-  - sinon : ne pas reconstruire les quads ni réécrire le tampon d'instances (changer `GridRenderer::prepare` pour accepter `instances: Option<&[Instance]>` : `None` garde les précédentes) ;
+  - sinon (ni sortie nouvelle, ni taille, ni origine de la zone, ni atlas, ni palette changés) : ne pas reconstruire les quads ni réécrire le tampon d'instances (changer `GridRenderer::prepare` pour accepter `instances: Option<&[Instance]>` : `None` garde les précédentes ; les uniformes, dont la taille de l'écran, sont toujours écrits) ;
 - `chrome::ui(ui, &ChromeState)` : la barre de titre montre `pane.title()` s'il y en a un (sinon « shellingUnicorns ») ; en bas, une bande `unicorns-ui` (couleur d'avertissement de la palette) quand le panneau est `Exited` (« Le processus s'est terminé (code N). Entrée pour relancer. » ; code négatif sous Windows en hexadécimal `0x…`, « tué » sans code) ou `Failed` (« Impossible de lancer le shell : … Entrée pour réessayer. »), et une bande d'information si `missing_preferred` (« Shell « zsh » introuvable : pwsh ouvert à la place. »). La zone de la grille est ce qui reste.
 - Supprimer `demo.rs` et ses tests.
 - [ ] Tests verts (les tests de `demo` disparaissent ; ceux de `pane`, `keymap`, `wake` restent), clippy, `check-architecture.sh`. **Commit** `feat(presentation): le shell dans la fenêtre (clavier, IME, taille, réveil, fin du processus)`
@@ -284,6 +294,8 @@ Tests : une fabrique enfermée dans une `Box` ne se relit plus. Dans les tests, 
 ---
 
 ### Task 6 : vérification en vrai
+
+**Sécurité de la frappe simulée :** `SendKeys` tape dans la fenêtre au premier plan, quelle qu'elle soit. Avant **chaque** envoi, comparer `GetForegroundWindow()` au handle de la fenêtre de l'app (trouvé par l'id du processus) et **abandonner** s'ils diffèrent : ne jamais taper à l'aveugle (une frappe perdue pourrait atterrir dans le terminal de l'utilisateur). Si le premier plan ne peut pas être obtenu, le dire et laisser la vérification à l'utilisateur.
 
 - [ ] `RUSTC_WRAPPER= cargo build -p app` puis lancer `target/debug/shelling-unicorns.exe` (avec `RUST_LOG=warn,presentation=debug`, fermeture par délai). Avec un script PowerShell (`System.Windows.Forms.SendKeys` ou `WScript.Shell.SendKeys`, fenêtre mise au premier plan) : taper `Get-Location`, Entrée ; `echo licorne-$((1+1))`… n'existe pas en pwsh : taper `echo licorne; 40+2` puis Entrée ; capture d'écran ; vérifier `licorne` et `42`. Puis `exit`, Entrée : la fenêtre se ferme (code 0, `OnSuccess`).
 - [ ] Une seconde session : `cmd /c exit 3` n'est pas un shell interactif — lancer l'app, taper `exit 3` (pwsh) : la bande « terminé (code 3) » apparaît ; Entrée relance ; capture.
