@@ -24,8 +24,8 @@ pub enum GpuError {
 /// en plus) coûtait 300 à 400 ms au démarrage, et la fenêtre s'affiche
 /// environ 190 ms plus tôt qu'avec DX12 seul, dont la compilation des
 /// shaders (FXC) coûte 250 ms (médianes de 6 lancements entrelacés, AMD
-/// 780M, 18/12/2026). Puis DX12, puis OpenGL. Ailleurs, les backends par
-/// défaut.
+/// 780M, 18/12/2026). Puis DX12, puis OpenGL. Ailleurs, les backends
+/// principaux (Vulkan, Metal), puis OpenGL seulement s'ils échouent.
 #[cfg(windows)]
 const BACKEND_ORDER: &[wgpu::Backends] = &[
     wgpu::Backends::VULKAN,
@@ -33,7 +33,7 @@ const BACKEND_ORDER: &[wgpu::Backends] = &[
     wgpu::Backends::GL,
 ];
 #[cfg(not(windows))]
-const BACKEND_ORDER: &[wgpu::Backends] = &[wgpu::Backends::all()];
+const BACKEND_ORDER: &[wgpu::Backends] = &[wgpu::Backends::PRIMARY, wgpu::Backends::GL];
 
 /// L'instance, la surface de `window` et un adaptateur qui la prend en
 /// charge, sur `backends`.
