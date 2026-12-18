@@ -29,8 +29,8 @@ pub struct CellMetrics {
     pub strike: f32,
 }
 
-/// Le style d'un glyphe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Le style d'un glyphe (par défaut : ni gras ni italique).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct GlyphStyle {
     pub bold: bool,
     pub italic: bool,

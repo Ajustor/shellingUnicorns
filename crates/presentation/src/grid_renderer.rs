@@ -45,7 +45,10 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (in.kind == 0u) { return in.color; }
-    let a = pow(textureSample(atlas_tex, atlas_smp, in.uv).r, TEXT_GAMMA);
+    let coverage = textureSample(atlas_tex, atlas_smp, in.uv).r;
+    // Glyphe de police : la courbe du texte ; masque dessiné : linéaire.
+    var a = coverage;
+    if (in.kind == 1u) { a = pow(coverage, TEXT_GAMMA); }
     return vec4<f32>(in.color.rgb, in.color.a * a);
 }
 "#;
@@ -340,7 +343,7 @@ fn instance_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
 mod tests {
     use super::*;
     use crate::atlas::Upload;
-    use crate::instances::{Instance, KIND_GLYPH, KIND_SOLID};
+    use crate::instances::{Instance, KIND_GLYPH, KIND_MASK, KIND_SOLID};
     use std::sync::OnceLock;
 
     const W: u32 = 64;
@@ -571,5 +574,51 @@ mod tests {
             );
         }
         assert_eq!(pixel(&bytes, 44, 14), [255, 255, 255, 255], "pleine");
+    }
+
+    /// Un masque dessiné par nous (ombrage, bords lissés) garde son opacité
+    /// linéaire : 50 % sort à 50 %, pas 0,5^1,8.
+    #[test]
+    fn un_masque_dessine_par_nous_n_a_pas_de_gamma() {
+        let Some((device, queue)) = headless() else {
+            println!("pas d'adaptateur GPU : test des masques sauté");
+            return;
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut renderer = GridRenderer::new(device, FORMAT, 64);
+        let uploads = [Upload {
+            x: 1,
+            y: 1,
+            width: 8,
+            height: 8,
+            data: vec![128; 64],
+        }];
+        let instances = [
+            Instance {
+                pos: [0.0, 0.0],
+                size: [W as f32, H as f32],
+                uv: [0.0; 2],
+                color: [0.0, 0.0, 0.0, 1.0],
+                kind: KIND_SOLID,
+            },
+            Instance {
+                pos: [10.0, 10.0],
+                size: [8.0, 8.0],
+                uv: [1.0, 1.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+                kind: KIND_MASK,
+            },
+        ];
+        renderer.prepare(device, queue, [W, H], 64, &uploads, Some(&instances));
+        let bytes = render(device, queue, &renderer);
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "erreur de validation : {error:?}");
+        let half = pixel(&bytes, 14, 14);
+        for channel in &half[..3] {
+            assert!(
+                channel.abs_diff(128) <= 2,
+                "demi-opacité : {half:?}, attendu ≈ 128"
+            );
+        }
     }
 }

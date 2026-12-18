@@ -7,11 +7,16 @@ use bytemuck::{Pod, Zeroable};
 use crate::atlas::{GlyphAtlas, GlyphKey, Lookup};
 use crate::font::{CellMetrics, GlyphStyle, RasterGlyph};
 use crate::palette::TermPalette;
+use crate::procedural;
 
 /// Un rectangle plein.
 pub const KIND_SOLID: u32 = 0;
-/// Un glyphe : l'opacité vient de l'atlas.
+/// Un glyphe de police : l'opacité vient de l'atlas, par la courbe du
+/// texte (gamma).
 pub const KIND_GLYPH: u32 = 1;
+/// Un masque dessiné par nous (cadres, blocs, Powerline) : opacité
+/// linéaire, sans gamma (un ombrage à 50 % reste à 50 %).
+pub const KIND_MASK: u32 = 2;
 
 /// Un quad, tel que le shader le lit (40 + 4 octets, sans bourrage).
 #[repr(C)]
@@ -231,8 +236,26 @@ fn build_instances(
                 bold: cell.flags.contains(CellFlags::BOLD),
                 italic: cell.flags.contains(CellFlags::ITALIC),
             };
-            let key = GlyphKey { ch: cell.ch, style };
-            let slot = match atlas.get_or_insert(key, || raster(cell.ch, style)) {
+            // Cadres, blocs et Powerline : dessinés par nous, un seul masque
+            // quel que soit le style (jamais penché ni épaissi).
+            let drawn = procedural::draws(cell.ch);
+            let (key, kind) = if drawn {
+                (
+                    GlyphKey {
+                        ch: cell.ch,
+                        style: GlyphStyle::default(),
+                    },
+                    KIND_MASK,
+                )
+            } else {
+                (GlyphKey { ch: cell.ch, style }, KIND_GLYPH)
+            };
+            let lookup = if drawn {
+                atlas.get_or_insert(key, || procedural::mask(cell.ch, &m))
+            } else {
+                atlas.get_or_insert(key, || raster(cell.ch, style))
+            };
+            let slot = match lookup {
                 Lookup::Found(Some(slot)) => slot,
                 // Atlas plein : ce glyphe reste sans dessin, le reste suit.
                 Lookup::Found(None) | Lookup::Full => continue,
@@ -257,7 +280,7 @@ fn build_instances(
                 size: [right - left, bottom - top],
                 uv: [slot.x as f32 + (left - gx), slot.y as f32 + (top - gy)],
                 color: fg,
-                kind: KIND_GLYPH,
+                kind,
             });
         }
     }
@@ -302,12 +325,14 @@ mod tests {
     const ORIGIN: [f32; 2] = [5.0, 40.0];
 
     /// Chaque caractère visible : un masque 8×12, 1 px à droite, 12 px
-    /// au-dessus de la ligne de base ; `─` déborde (13 px de large, 2 px à
-    /// gauche).
+    /// au-dessus de la ligne de base ; `~` déborde (13 px de large, 2 px à
+    /// gauche). Les cadres (`─`) ne passent jamais par ici : dessinés par
+    /// nous.
     fn fake(ch: char, _style: GlyphStyle) -> Option<RasterGlyph> {
+        assert!(!crate::procedural::draws(ch), "{ch:?} est dessiné par nous");
         match ch {
             ' ' => None,
-            '─' => Some(RasterGlyph {
+            '~' => Some(RasterGlyph {
                 left: -2,
                 top: 6,
                 width: 13,
@@ -382,11 +407,32 @@ mod tests {
 
     #[test]
     fn un_glyphe_qui_deborde_est_coupe_au_bord_de_sa_cellule() {
-        let (out, mut atlas) = build_with_atlas(&grid(3, 1, " ─"));
+        let (out, mut atlas) = build_with_atlas(&grid(3, 1, " ~"));
         let g = kinds(&out, KIND_GLYPH)[0];
         assert_eq!(g.pos[0], 15.0);
         assert_eq!(g.size[0], 10.0);
         // L'UV avance d'autant qu'on a coupé à gauche (2 px), pas en haut.
+        let key = GlyphKey {
+            ch: '~',
+            style: GlyphStyle::REGULAR,
+        };
+        let Lookup::Found(Some(slot)) = atlas.get_or_insert(key, || panic!("déjà rangé")) else {
+            panic!("~ est dans l'atlas");
+        };
+        assert_eq!(g.uv, [slot.x as f32 + 2.0, slot.y as f32]);
+    }
+
+    #[test]
+    fn un_cadre_est_un_masque_dessine_exactement_a_sa_cellule() {
+        let mut g = grid(3, 1, " ─");
+        g.cell_mut(0, 1).expect("c").flags.insert(CellFlags::BOLD);
+        let (out, mut atlas) = build_with_atlas(&g);
+        assert!(kinds(&out, KIND_GLYPH).is_empty());
+        let masks = kinds(&out, KIND_MASK);
+        assert_eq!(masks.len(), 1);
+        assert_eq!(masks[0].pos, [15.0, 40.0]);
+        assert_eq!(masks[0].size, [M.width, M.height]);
+        // Gras ou pas, le même masque.
         let key = GlyphKey {
             ch: '─',
             style: GlyphStyle::REGULAR,
@@ -394,7 +440,7 @@ mod tests {
         let Lookup::Found(Some(slot)) = atlas.get_or_insert(key, || panic!("déjà rangé")) else {
             panic!("─ est dans l'atlas");
         };
-        assert_eq!(g.uv, [slot.x as f32 + 2.0, slot.y as f32]);
+        assert_eq!(masks[0].uv, [slot.x as f32, slot.y as f32]);
     }
 
     #[test]

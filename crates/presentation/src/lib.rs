@@ -12,6 +12,7 @@ mod keymap;
 mod mouse;
 mod palette;
 mod pane;
+mod procedural;
 mod timing;
 mod wake;
 mod window;
