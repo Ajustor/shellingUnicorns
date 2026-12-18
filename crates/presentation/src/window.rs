@@ -40,7 +40,7 @@ use crate::palette::TermPalette;
 use crate::pane::{Pane, PaneEvent, PaneState};
 use crate::timing::Steps;
 use crate::wake::Wake;
-use crate::{chrome, PresentationError, Services};
+use crate::{chrome, fonts_loader, PresentationError, Services};
 
 /// Délai au-delà duquel egui ne demande en fait pas de nouvelle image.
 const NO_REPAINT: Duration = Duration::from_secs(60 * 60);
@@ -474,15 +474,16 @@ impl Running {
         // n'attend pas (le repli vient après, à l'arrivée).
         let fonts_slot: Arc<OnceLock<Arc<dyn SystemFonts>>> = Arc::new(OnceLock::new());
         {
-            let slot = Arc::clone(&fonts_slot);
             let proxy = proxy.clone();
-            let spawned = std::thread::Builder::new()
-                .name("polices".into())
-                .spawn(move || {
-                    let _ = slot.set(load_fonts());
+            let spawned = fonts_loader::spawn(
+                load_fonts,
+                Arc::clone(&fonts_slot),
+                move || {
                     // La boucle est fermée : plus personne à prévenir.
                     let _ = proxy.send_event(UserEvent::FontsLoaded);
-                });
+                },
+                || log::error!("polices du système : le chargement a échoué, pas de repli"),
+            );
             if let Err(error) = spawned {
                 log::warn!("polices du système : fil non lancé ({error}), pas de repli");
             }

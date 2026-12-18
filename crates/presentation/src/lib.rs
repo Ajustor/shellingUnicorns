@@ -5,6 +5,7 @@
 mod atlas;
 mod chrome;
 mod font;
+mod fonts_loader;
 mod gpu;
 mod grid_renderer;
 mod instances;
