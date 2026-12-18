@@ -97,7 +97,7 @@ Cinq crates, comme dictatingUnicorns. Les dépendances pointent vers le domaine,
 
 | Couche | Contient | Ne doit jamais contenir |
 | --- | --- | --- |
-| domain | `Layout` (arbre des panneaux), `Workspace`, `Profile`, `KeyBindings`, `Config` validée, `Theme`, `UpdatePolicy` et `select_update`, en v0.4 `SshHost` et l'analyse de `ssh_config` | I/O, threads, crates externes (hors `thiserror`) |
+| domain | `Layout` (arbre des panneaux), `Workspace`, `Profile`, `KeyBindings`, `Config` validée, `Theme`, `UpdatePolicy`, `Version` et les règles de vérification et de redémarrage, en v0.4 `SshHost` et l'analyse de `ssh_config` | I/O, threads, crates externes (hors `thiserror`) |
 | application | Ports (traits), cas d'usage, erreurs applicatives | wgpu, alacritty, portable-pty, russh |
 | infrastructure | Un adaptateur par port : session locale (`alacritty_terminal` + `portable-pty`), encodage clavier VT, configuration TOML, presse-papiers, mises à jour, plus tard session SSH | Règles métier, egui |
 | presentation | Boucle winit, rendu wgpu de la grille, egui + `unicorns-ui` (onglets, palette, réglages), conversion des événements winit en intentions | Appels directs au PTY ou au réseau |
@@ -110,9 +110,9 @@ Cinq crates, comme dictatingUnicorns. Les dépendances pointent vers le domaine,
 | `TerminalSession` | `write(&[u8])`, `resize(cols, rows, cell_px)`, `snapshot_into(&mut GridBuffer)`, `scroll`, `selection`, `exit_status()` |
 | `SessionFactory` | Crée une session depuis un `Profile` (local), puis depuis un `SshHost` (v0.4). Une session SSH est une `TerminalSession` comme une autre. |
 | `ShellDetector` | Trouve le shell par défaut et les profils disponibles (pwsh, WSL, git-bash…) |
-| `ConfigStore`, `WorkspaceStore` | Lecture et écriture TOML, avec surveillance du fichier |
+| `ConfigStore` (v0.1), `WorkspaceStore` (v0.3) | Lecture TOML (valeurs brutes et problèmes de lecture, clé par clé), avec surveillance du fichier |
 | `Clipboard` | Lire et écrire le presse-papiers |
-| `ReleaseFeed`, `AssetDownloader`, `UpdateInstaller` | Mises à jour (voir plus bas) |
+| `Updates` | Mises à jour : dernière version, téléchargement vérifié, installation (voir plus bas), comme dictatingUnicorns |
 
 `GridBuffer` est un type neutre défini dans `application` : la présentation ne voit jamais les types d'`alacritty_terminal`.
 
@@ -158,7 +158,7 @@ Même mécanisme que dictatingUnicorns (modules `domain/src/update.rs`, `applica
 
 **Sécurité** : manifeste signé (Ed25519, clé privée dans le secret `UPDATE_SIGNING_KEY` du dépôt, signature par `scripts/sign-manifest.py`), SHA-256 de chaque asset, HTTPS avec les certificats du système (`ureq` feature `platform-verifier`, pour les proxys d'entreprise), option `Off` pour les postes gérés.
 
-**Tests** : `select_update` en unitaire ; cas d'usage avec `FakeReleaseFeed` et `RecordingInstaller` ; refus d'un manifeste mal signé ou d'un asset au SHA-256 faux.
+**Tests** : `Version`, `UpdatePolicy` et `should_check` en unitaire ; cas d'usage avec `FakeUpdates` ; refus d'un manifeste mal signé ou d'un asset au SHA-256 faux.
 
 ## Site, release et installeurs
 
@@ -211,7 +211,7 @@ shellingUnicorns/
 
 | Niveau | Cible | Outils | Exemples |
 | --- | --- | --- | --- |
-| Unitaire domaine | `Layout`, `KeyBindings`, `Config`, `Theme`, `select_update`, `ssh_config` | `rstest`, `insta` | Diviser puis fermer un panneau rend la place au voisin ; un raccourci en double est signalé ; une taille de police négative est refusée |
+| Unitaire domaine | `Layout`, `KeyBindings`, `Config`, `Theme`, `Version`, `ssh_config` | `rstest`, `insta` | Diviser puis fermer un panneau rend la place au voisin ; un raccourci en double est signalé ; une taille de police négative est refusée |
 | Unitaire application | Cas d'usage avec fakes | Fakes maison | `OpenSession` avec un `FakeSessionFactory` qui échoue : l'état du panneau devient « erreur » avec le message |
 | Intégration infrastructure | PTY réel, encodage VT | `#[ignore]` pour les tests lents | Lancer `echo shelling` et retrouver le texte dans la grille ; Ctrl+C → `0x03`, Alt+b → `ESC b`, flèche haut en mode application → `ESC O A` |
 | Présentation | Découpage de l'instantané en instances, atlas | `insta` | Une ligne avec fonds de couleur donne le bon nombre de quads fusionnés |

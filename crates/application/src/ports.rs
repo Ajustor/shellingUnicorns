@@ -1,0 +1,128 @@
+//! Chaque dépendance au monde extérieur, sous forme de trait.
+//! L'infrastructure les implémente ; les cas d'usage ne voient qu'eux.
+
+use std::sync::Arc;
+
+use domain::config::{ConfigIssue, RawConfig};
+use domain::grid::GridSize;
+use domain::profile::Profile;
+use domain::session::ExitStatus;
+use domain::update::Version;
+
+use crate::errors::{ClipboardError, ConfigError, SessionError, UpdateError};
+use crate::grid::GridBuffer;
+
+/// Prévient la présentation qu'une session a changé de façon visible :
+/// nouvelle sortie, fin du processus, nouveau titre. Appelé depuis les fils
+/// de la session après chaque changement, jamais pendant que son verrou
+/// interne est tenu. Doit être rapide, ne jamais bloquer, et regrouper les
+/// appels rapprochés (un drapeau atomique « déjà prévenu », remis à zéro
+/// par la présentation quand elle redessine).
+pub trait Notify: Send + Sync {
+    fn notify(&self);
+}
+
+/// Un terminal en cours : un processus derrière un PTY (ou, au jalon 8,
+/// une connexion SSH).
+pub trait TerminalSession: Send {
+    /// Envoie des octets au processus (saisie, collage). Ne bloque jamais :
+    /// l'implémentation les confie à un fil d'écriture (un collage long ne
+    /// doit pas figer l'interface).
+    fn write(&mut self, bytes: &[u8]) -> Result<(), SessionError>;
+    /// Change la taille de la grille et prévient le processus.
+    fn resize(&mut self, size: GridSize) -> Result<(), SessionError>;
+    /// Copie les lignes visibles et le curseur dans `grid` (redimensionnée
+    /// si besoin). Ne garde le verrou interne que le temps de la copie.
+    fn snapshot_into(&self, grid: &mut GridBuffer);
+    /// Le code de sortie, une fois le processus terminé. Lu après un
+    /// [`Notify`].
+    fn exit_status(&self) -> Option<ExitStatus>;
+    /// Le titre demandé par le programme (OSC 0/2), s'il y en a un. Lu
+    /// après un [`Notify`].
+    fn title(&self) -> Option<String>;
+}
+
+/// Ouvre des sessions.
+pub trait SessionFactory: Send {
+    fn open(
+        &mut self,
+        profile: &Profile,
+        size: GridSize,
+        notify: Arc<dyn Notify>,
+    ) -> Result<Box<dyn TerminalSession>, SessionError>;
+}
+
+/// Les shells présents sur ce système, le plus adapté en premier
+/// (pwsh, puis powershell, puis cmd sous Windows ; `$SHELL` ailleurs).
+pub trait ShellDetector: Send + Sync {
+    fn profiles(&self) -> Vec<Profile>;
+}
+
+/// config.toml lu : les valeurs brutes, et ce que la lecture a écarté
+/// (une valeur du mauvais type comme `font.size = "grand"`, une clé
+/// inconnue), chaque problème nommant sa clé.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReadConfig {
+    pub raw: RawConfig,
+    pub issues: Vec<ConfigIssue>,
+}
+
+/// Lit config.toml.
+pub trait ConfigStore: Send + Sync {
+    /// Le fichier lu, ou `None` s'il n'y a pas encore de fichier. Une erreur
+    /// seulement quand le fichier entier est illisible (I/O, TOML invalide).
+    fn load(&self) -> Result<Option<ReadConfig>, ConfigError>;
+}
+
+/// Le presse-papiers du système.
+pub trait Clipboard: Send {
+    fn text(&mut self) -> Result<Option<String>, ClipboardError>;
+    fn set_text(&mut self, text: &str) -> Result<(), ClipboardError>;
+}
+
+/// Une version plus récente que l'app, lue dans un manifeste dont la
+/// signature est vérifiée.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub version: Version,
+    /// Sa section du CHANGELOG.
+    pub notes: String,
+}
+
+/// Quand une mise à jour installée prend effet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    /// L'exécutable a été remplacé : au prochain lancement.
+    NextLaunch,
+    /// L'installeur se lance quand l'app se ferme (Windows, .msi).
+    OnQuit,
+}
+
+/// Une version téléchargée et vérifiée, à passer à [`Updates::install`] :
+/// il ne s'obtient normalement que par `download` (seul l'adaptateur le construit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Downloaded {
+    release: Release,
+}
+
+impl Downloaded {
+    /// Créé par l'adaptateur une fois le SHA-256 vérifié.
+    pub fn new(release: Release) -> Self {
+        Self { release }
+    }
+
+    pub fn release(&self) -> &Release {
+        &self.release
+    }
+}
+
+/// Le site des versions : ce qui est sorti, son téléchargement (vérifié)
+/// et son installation.
+pub trait Updates: Send {
+    /// La version plus récente pour cette plateforme, s'il y en a une.
+    fn latest(&mut self) -> Result<Option<Release>, UpdateError>;
+    /// Télécharge `release` et vérifie son SHA-256.
+    fn download(&mut self, release: &Release) -> Result<Downloaded, UpdateError>;
+    /// Installe ce qui a été téléchargé.
+    fn install(&mut self, downloaded: Downloaded) -> Result<Applied, UpdateError>;
+}
