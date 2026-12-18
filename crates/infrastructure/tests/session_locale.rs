@@ -97,9 +97,16 @@ fn on_tape_une_commande_on_redimensionne_puis_on_quitte() {
         };
         session.send_key(&enter).expect("entrée");
     };
-    type_text(&mut session, "echo bonjour-licorne");
+    // La réponse diffère de la saisie (expansion par le shell) : on attend
+    // bien la sortie de la commande, pas l'écho de ce qu'on a tapé.
+    let (command, reply) = if cfg!(windows) {
+        ("echo bonjour-%OS%", "bonjour-Windows_NT")
+    } else {
+        ("echo bonjour-$((40+2))", "bonjour-42")
+    };
+    type_text(&mut session, command);
     wait_for("la réponse du shell", || {
-        screen(session.as_ref()).matches("bonjour-licorne").count() >= 2
+        screen(session.as_ref()).contains(reply)
     });
 
     let larger = GridSize {
