@@ -207,13 +207,16 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(running) = self.running.as_mut() else {
             return;
         };
-        // Réarmé à chaque réveil, pas seulement au dessin : une fenêtre
-        // réduite ou cachée ne dessine pas, et la fin du processus (notifiée
-        // après une sortie) doit quand même la réveiller pour la fermer. Le
-        // travail coûteux (copie, quads) reste à l'image, bridée.
-        running.wake.consumed();
         running.session_stale = true;
         let minimized = running.window.is_minimized() == Some(true);
+        if rearm_on_event(
+            minimized,
+            running.last_frame,
+            Instant::now(),
+            running.frame_interval,
+        ) {
+            running.wake.consumed();
+        }
         if running.pane.poll_exit() == PaneEvent::Close {
             event_loop.exit();
             return;
@@ -297,6 +300,24 @@ impl ApplicationHandler<UserEvent> for App {
             _ => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
+}
+
+/// Le réveil doit-il être réarmé par l'événement de session lui-même ?
+/// Quand les images viennent, c'est l'image qui le réarme (juste avant de
+/// relire la session) : un seul réveil par image, même sous un flot. Mais
+/// une fenêtre réduite, cachée ou couverte ne reçoit pas d'image, et
+/// `WM_PAINT` n'arrive sous Windows que quand la file est vide : sans
+/// réarmement ici, la fin du processus, notifiée après une sortie, ne
+/// réveillerait plus la boucle. D'où : réduite, aucune image encore, ou
+/// pas d'image depuis plus de 4 rafraîchissements.
+fn rearm_on_event(
+    minimized: bool,
+    last_frame: Option<Instant>,
+    now: Instant,
+    frame_interval: Duration,
+) -> bool {
+    minimized
+        || last_frame.is_none_or(|last| now.saturating_duration_since(last) > frame_interval * 4)
 }
 
 /// La durée d'un rafraîchissement de `monitor`, 60 Hz si l'écran est
@@ -795,5 +816,30 @@ impl Running {
             self.renderer.free_texture(&id);
         }
         retry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: Duration = Duration::from_millis(10);
+
+    #[test]
+    fn le_reveil_est_rearme_par_l_evenement_quand_les_images_ne_viennent_pas() {
+        let now = Instant::now();
+        // Aucune image encore, ou fenêtre réduite : l'événement réarme.
+        assert!(rearm_on_event(false, None, now, FRAME));
+        assert!(rearm_on_event(true, Some(now), now, FRAME));
+        // Pas d'image depuis plus de 4 rafraîchissements (cachée, couverte).
+        assert!(rearm_on_event(false, Some(now - FRAME * 5), now, FRAME));
+    }
+
+    #[test]
+    fn les_images_qui_viennent_rearment_le_reveil_elles_memes() {
+        let now = Instant::now();
+        assert!(!rearm_on_event(false, Some(now), now, FRAME));
+        assert!(!rearm_on_event(false, Some(now - FRAME * 3), now, FRAME));
+        assert!(!rearm_on_event(false, Some(now - FRAME * 4), now, FRAME));
     }
 }
