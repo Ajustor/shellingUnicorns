@@ -1,6 +1,6 @@
 //! Le moteur GPU de la grille : un pipeline wgpu qui dessine les quads de
-//! `instances` en un seul appel instancié, avec l'atlas des glyphes en
-//! texture `R8Unorm`.
+//! `instances` en un seul appel instancié, avec l'atlas des masques en
+//! texture `R8Unorm` et celui des emoji en `Rgba8Unorm`.
 
 use crate::atlas::Upload;
 use crate::instances::Instance;
@@ -17,6 +17,7 @@ struct Globals { screen: vec2<f32>, atlas: vec2<f32> };
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var atlas_tex: texture_2d<f32>;
 @group(0) @binding(2) var atlas_smp: sampler;
+@group(0) @binding(3) var color_tex: texture_2d<f32>;
 
 struct Instance {
     @location(0) pos: vec2<f32>,
@@ -27,6 +28,7 @@ struct Instance {
 };
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
+    // En pixels de l'atlas : chaque atlas a sa taille.
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) kind: u32,
@@ -37,15 +39,23 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     let px = inst.pos + corner * inst.size;
     var out: VsOut;
     out.clip = vec4<f32>(px / globals.screen * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
-    out.uv = (inst.uv + corner * inst.size) / globals.atlas;
+    out.uv = inst.uv + corner * inst.size;
     out.color = inst.color;
     out.kind = inst.kind;
     return out;
 }
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Les deux lectures hors des branches (niveau 0 : pas de dérivées).
+    let coverage = textureSampleLevel(atlas_tex, atlas_smp, in.uv / globals.atlas, 0.0).r;
+    let color_size = vec2<f32>(textureDimensions(color_tex));
+    let texel = textureSampleLevel(color_tex, atlas_smp, in.uv / color_size, 0.0);
     if (in.kind == 0u) { return in.color; }
-    let coverage = textureSample(atlas_tex, atlas_smp, in.uv).r;
+    if (in.kind == 3u) {
+        // Prémultiplié dans l'atlas ; le mélange attend de l'alpha droit.
+        if (texel.a <= 0.0) { return vec4<f32>(0.0); }
+        return vec4<f32>(texel.rgb / texel.a, texel.a);
+    }
     // Glyphe de police : la courbe du texte ; masque dessiné : linéaire.
     var a = coverage;
     if (in.kind == 1u) { a = pow(coverage, TEXT_GAMMA); }
@@ -67,6 +77,93 @@ const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
 /// Taille d'une instance dans le tampon, en octets.
 const STRIDE: wgpu::BufferAddress = std::mem::size_of::<Instance>() as wgpu::BufferAddress;
 
+/// Un atlas pour une image : son côté et les glyphes à téléverser.
+#[derive(Debug, Clone, Copy)]
+pub struct AtlasFrame<'a> {
+    pub size: u32,
+    pub uploads: &'a [Upload],
+}
+
+impl<'a> AtlasFrame<'a> {
+    pub fn new(size: u32, uploads: &'a [Upload]) -> Self {
+        Self { size, uploads }
+    }
+}
+
+/// Une texture d'atlas et son côté.
+struct AtlasTexture {
+    texture: wgpu::Texture,
+    size: u32,
+    format: wgpu::TextureFormat,
+}
+
+impl AtlasTexture {
+    fn new(device: &wgpu::Device, size: u32, format: wgpu::TextureFormat) -> Self {
+        Self {
+            texture: atlas_texture(device, size, format),
+            size,
+            format,
+        }
+    }
+
+    /// Octets par pixel.
+    fn bytes_per_pixel(&self) -> u32 {
+        if self.format == wgpu::TextureFormat::R8Unorm {
+            1
+        } else {
+            4
+        }
+    }
+
+    /// Recrée la texture si sa taille a changé ; rend `true` alors (le
+    /// groupe de liaisons est à refaire).
+    fn resize(&mut self, device: &wgpu::Device, size: u32) -> bool {
+        if size == self.size {
+            return false;
+        }
+        // Le contenu est perdu : l'atlas CPU s'est vidé et retéléverse tout.
+        self.texture = atlas_texture(device, size, self.format);
+        self.size = size;
+        true
+    }
+
+    fn upload(&self, queue: &wgpu::Queue, uploads: &[Upload]) {
+        let bpp = self.bytes_per_pixel();
+        for upload in uploads {
+            if upload.width == 0
+                || upload.height == 0
+                || upload.data.len() < (upload.width * upload.height * bpp) as usize
+            {
+                continue;
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: upload.x,
+                        y: upload.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &upload.data,
+                // Non aligné sur 256 : permis pour write_texture.
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(upload.width * bpp),
+                    rows_per_image: Some(upload.height),
+                },
+                wgpu::Extent3d {
+                    width: upload.width,
+                    height: upload.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+}
+
 /// Instances que le tampon peut tenir au départ.
 const INITIAL_CAPACITY: u64 = 4096;
 
@@ -77,8 +174,8 @@ pub struct GridRenderer {
     sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    atlas_texture: wgpu::Texture,
-    atlas_size: u32,
+    atlas: AtlasTexture,
+    color_atlas: AtlasTexture,
     instances: wgpu::Buffer,
     /// Instances que `instances` peut tenir.
     capacity: u64,
@@ -87,8 +184,14 @@ pub struct GridRenderer {
 }
 
 impl GridRenderer {
-    /// Pipeline pour des images au format `format`, atlas carré de `atlas_size`.
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, atlas_size: u32) -> Self {
+    /// Pipeline pour des images au format `format`, atlas carrés de
+    /// `atlas_size` (masques) et `color_size` (emoji).
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        atlas_size: u32,
+        color_size: u32,
+    ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("grille"),
             source: wgpu::ShaderSource::Wgsl(shader_source().into()),
@@ -98,7 +201,8 @@ impl GridRenderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    // Le fragment y lit le côté de l'atlas des masques.
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -120,6 +224,16 @@ impl GridRenderer {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -173,12 +287,13 @@ impl GridRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let atlas_texture = atlas_texture(device, atlas_size);
+        let atlas = AtlasTexture::new(device, atlas_size, wgpu::TextureFormat::R8Unorm);
+        let color_atlas = AtlasTexture::new(device, color_size, wgpu::TextureFormat::Rgba8Unorm);
         let bind_group = bind_group(
             device,
             &bind_group_layout,
             &uniforms,
-            &atlas_texture,
+            [&atlas.texture, &color_atlas.texture],
             &sampler,
         );
         let instances = instance_buffer(device, INITIAL_CAPACITY);
@@ -188,68 +303,40 @@ impl GridRenderer {
             sampler,
             uniforms,
             bind_group,
-            atlas_texture,
-            atlas_size,
+            atlas,
+            color_atlas,
             instances,
             capacity: INITIAL_CAPACITY,
             count: 0,
         }
     }
 
-    /// Recrée la texture de l'atlas (et le groupe de liaisons) si sa taille
-    /// a changé ; téléverse les masques ; écrit les uniformes (toujours)
-    /// et les instances (tampon agrandi au besoin, par doublement ; `None`
-    /// garde celles de l'image précédente).
+    /// Recrée les textures des atlas (et le groupe de liaisons) si leur
+    /// taille a changé ; téléverse les glyphes ; écrit les uniformes
+    /// (toujours) et les instances (tampon agrandi au besoin, par
+    /// doublement ; `None` garde celles de l'image précédente).
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         screen: [u32; 2],
-        atlas_size: u32,
-        uploads: &[Upload],
+        mask: AtlasFrame<'_>,
+        color: AtlasFrame<'_>,
         instances: Option<&[Instance]>,
     ) {
-        if atlas_size != self.atlas_size {
-            // Le contenu est perdu : l'atlas CPU s'est vidé et retéléverse tout.
-            self.atlas_texture = atlas_texture(device, atlas_size);
-            self.atlas_size = atlas_size;
+        let resized = self.atlas.resize(device, mask.size);
+        if self.color_atlas.resize(device, color.size) || resized {
             self.bind_group = bind_group(
                 device,
                 &self.bind_group_layout,
                 &self.uniforms,
-                &self.atlas_texture,
+                [&self.atlas.texture, &self.color_atlas.texture],
                 &self.sampler,
             );
         }
-        for upload in uploads {
-            if upload.width == 0 || upload.height == 0 || upload.data.is_empty() {
-                continue;
-            }
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: upload.x,
-                        y: upload.y,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &upload.data,
-                // Non aligné sur 256 : permis pour write_texture.
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(upload.width),
-                    rows_per_image: Some(upload.height),
-                },
-                wgpu::Extent3d {
-                    width: upload.width,
-                    height: upload.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+        self.atlas.upload(queue, mask.uploads);
+        self.color_atlas.upload(queue, color.uploads);
+        let atlas_size = self.atlas.size;
         let atlas = atlas_size as f32;
         let globals = [screen[0] as f32, screen[1] as f32, atlas, atlas];
         queue.write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&globals));
@@ -285,7 +372,7 @@ impl GridRenderer {
     }
 }
 
-fn atlas_texture(device: &wgpu::Device, size: u32) -> wgpu::Texture {
+fn atlas_texture(device: &wgpu::Device, size: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("atlas des glyphes"),
         size: wgpu::Extent3d {
@@ -296,7 +383,7 @@ fn atlas_texture(device: &wgpu::Device, size: u32) -> wgpu::Texture {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
@@ -306,10 +393,11 @@ fn bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniforms: &wgpu::Buffer,
-    atlas: &wgpu::Texture,
+    [atlas, color]: [&wgpu::Texture; 2],
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+    let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("grille"),
         layout,
@@ -325,6 +413,10 @@ fn bind_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&color_view),
             },
         ],
     })
@@ -343,7 +435,8 @@ fn instance_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
 mod tests {
     use super::*;
     use crate::atlas::Upload;
-    use crate::instances::{Instance, KIND_GLYPH, KIND_MASK, KIND_SOLID};
+    use crate::grid_renderer::AtlasFrame;
+    use crate::instances::{Instance, KIND_COLOR, KIND_GLYPH, KIND_MASK, KIND_SOLID};
     use std::sync::OnceLock;
 
     const W: u32 = 64;
@@ -470,7 +563,7 @@ mod tests {
             return;
         };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut renderer = GridRenderer::new(device, FORMAT, 64);
+        let mut renderer = GridRenderer::new(device, FORMAT, 64, 32);
         let uploads = [Upload {
             x: 1,
             y: 1,
@@ -494,7 +587,14 @@ mod tests {
                 kind: KIND_GLYPH,
             },
         ];
-        renderer.prepare(device, queue, [W, H], 64, &uploads, Some(&instances));
+        renderer.prepare(
+            device,
+            queue,
+            [W, H],
+            AtlasFrame::new(64, &uploads),
+            AtlasFrame::new(32, &[]),
+            Some(&instances),
+        );
         let bytes = render(device, queue, &renderer);
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "erreur de validation : {error:?}");
@@ -518,7 +618,7 @@ mod tests {
             return;
         };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut renderer = GridRenderer::new(device, FORMAT, 64);
+        let mut renderer = GridRenderer::new(device, FORMAT, 64, 32);
         let uploads = [
             Upload {
                 x: 1,
@@ -559,7 +659,14 @@ mod tests {
                 kind: KIND_GLYPH,
             },
         ];
-        renderer.prepare(device, queue, [W, H], 64, &uploads, Some(&instances));
+        renderer.prepare(
+            device,
+            queue,
+            [W, H],
+            AtlasFrame::new(64, &uploads),
+            AtlasFrame::new(32, &[]),
+            Some(&instances),
+        );
         let bytes = render(device, queue, &renderer);
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "erreur de validation : {error:?}");
@@ -585,7 +692,7 @@ mod tests {
             return;
         };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut renderer = GridRenderer::new(device, FORMAT, 64);
+        let mut renderer = GridRenderer::new(device, FORMAT, 64, 32);
         let uploads = [Upload {
             x: 1,
             y: 1,
@@ -609,7 +716,14 @@ mod tests {
                 kind: KIND_MASK,
             },
         ];
-        renderer.prepare(device, queue, [W, H], 64, &uploads, Some(&instances));
+        renderer.prepare(
+            device,
+            queue,
+            [W, H],
+            AtlasFrame::new(64, &uploads),
+            AtlasFrame::new(32, &[]),
+            Some(&instances),
+        );
         let bytes = render(device, queue, &renderer);
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "erreur de validation : {error:?}");
@@ -620,5 +734,59 @@ mod tests {
                 "demi-opacité : {half:?}, attendu ≈ 128"
             );
         }
+    }
+
+    /// Un pixel d'emoji prémultiplié (200, 0, 0) à 50 % : (100, 0, 0, 128)
+    /// dans l'atlas couleur. Sur du bleu, il sort à (≈100, 0, ≈128) :
+    /// ni teinté par la couleur de l'instance, ni compté deux fois.
+    #[test]
+    fn un_pixel_couleur_premultiplie_se_melange_au_fond() {
+        let Some((device, queue)) = headless() else {
+            println!("pas d'adaptateur GPU : test de l'atlas couleur sauté");
+            return;
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // Un atlas couleur plus grand que celui des masques : ses UV ont
+        // leur propre échelle.
+        let mut renderer = GridRenderer::new(device, FORMAT, 64, 128);
+        let color = [Upload {
+            x: 90,
+            y: 70,
+            width: 4,
+            height: 4,
+            data: [100, 0, 0, 128].repeat(16),
+        }];
+        let instances = [
+            Instance {
+                pos: [0.0, 0.0],
+                size: [W as f32, H as f32],
+                uv: [0.0; 2],
+                color: [0.0, 0.0, 1.0, 1.0],
+                kind: KIND_SOLID,
+            },
+            Instance {
+                pos: [10.0, 10.0],
+                size: [4.0, 4.0],
+                uv: [90.0, 70.0],
+                color: [0.0, 1.0, 0.0, 1.0],
+                kind: KIND_COLOR,
+            },
+        ];
+        renderer.prepare(
+            device,
+            queue,
+            [W, H],
+            AtlasFrame::new(64, &[]),
+            AtlasFrame::new(128, &color),
+            Some(&instances),
+        );
+        let bytes = render(device, queue, &renderer);
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "erreur de validation : {error:?}");
+        // BGRA.
+        let [b, g, r, _] = pixel(&bytes, 11, 11);
+        assert!(r.abs_diff(100) <= 3, "rouge {r}");
+        assert!(g <= 2, "vert {g} : l'instance ne teinte pas");
+        assert!(b.abs_diff(127) <= 3, "bleu {b}");
     }
 }

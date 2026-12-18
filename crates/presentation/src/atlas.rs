@@ -91,18 +91,31 @@ impl GlyphAtlas {
     /// Le glyphe `key`, rastérisé par `raster` la première fois.
     /// `Grown` : tous les emplacements donnés avant sont périmés, et `key`
     /// n'est pas rangé. `Full` : `key` n'a pas de place (et n'en aura pas).
+    /// (Les atlas de l'app passent par [`Atlases::get_or_insert`].)
+    #[cfg(test)]
     pub fn get_or_insert(
         &mut self,
         key: GlyphKey,
         raster: impl FnOnce() -> Option<RasterGlyph>,
     ) -> Lookup {
-        if let Some(slot) = self.slots.get(&key) {
-            return Lookup::Found(*slot);
+        match self.get(&key) {
+            Some(found) => found,
+            None => self.insert(key, raster()),
         }
-        if self.refused.contains(&key) {
-            return Lookup::Full;
+    }
+
+    /// Ce que l'atlas sait de `key` : rangé, sans dessin, refusé ; `None`
+    /// s'il ne l'a jamais vu.
+    pub fn get(&self, key: &GlyphKey) -> Option<Lookup> {
+        if let Some(slot) = self.slots.get(key) {
+            return Some(Lookup::Found(*slot));
         }
-        let Some(glyph) = raster() else {
+        self.refused.contains(key).then_some(Lookup::Full)
+    }
+
+    /// Range `glyph` (déjà rastérisé) sous `key`, comme `get_or_insert`.
+    pub fn insert(&mut self, key: GlyphKey, glyph: Option<RasterGlyph>) -> Lookup {
+        let Some(glyph) = glyph else {
             self.slots.insert(key, None);
             return Lookup::Found(None);
         };
@@ -166,6 +179,45 @@ impl GlyphAtlas {
     }
 }
 
+/// Les deux atlas de la grille : les masques d'opacité (`R8Unorm`) et
+/// les glyphes en couleur, emoji (`Rgba8Unorm`, prémultiplié). Un glyphe
+/// n'est rangé que dans l'un des deux, selon ce que la rastérisation rend.
+pub struct Atlases {
+    pub mask: GlyphAtlas,
+    pub color: GlyphAtlas,
+}
+
+impl Atlases {
+    pub fn new(mask: GlyphAtlas, color: GlyphAtlas) -> Self {
+        Self { mask, color }
+    }
+
+    /// Le glyphe `key`, rastérisé par `raster` la première fois, et
+    /// `true` s'il est dans l'atlas couleur.
+    pub fn get_or_insert(
+        &mut self,
+        key: GlyphKey,
+        raster: impl FnOnce() -> Option<RasterGlyph>,
+    ) -> (Lookup, bool) {
+        if let Some(found) = self.color.get(&key) {
+            return (found, true);
+        }
+        if let Some(found) = self.mask.get(&key) {
+            return (found, false);
+        }
+        match raster() {
+            Some(glyph) if glyph.color => (self.color.insert(key, Some(glyph)), true),
+            glyph => (self.mask.insert(key, glyph), false),
+        }
+    }
+
+    /// Voir [`GlyphAtlas::forget_missing`].
+    pub fn forget_missing(&mut self) {
+        self.mask.forget_missing();
+        self.color.forget_missing();
+    }
+}
+
 fn side(n: u32) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
 }
@@ -190,6 +242,7 @@ mod tests {
             width: w,
             height: h,
             data: vec![200; (w * h) as usize],
+            color: false,
         }
     }
 

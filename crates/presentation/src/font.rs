@@ -50,9 +50,10 @@ impl GlyphStyle {
     };
 }
 
-/// Un glyphe rastérisé : un masque d'opacité de `width × height` octets,
-/// placé à `left` pixels de l'origine de la cellule et `top` pixels
-/// au-dessus de la ligne de base.
+/// Un glyphe rastérisé : un masque d'opacité de `width × height` octets
+/// (ou, `color`, des pixels RGBA prémultipliés de 4 octets), placé à
+/// `left` pixels de l'origine de la cellule et `top` pixels au-dessus de
+/// la ligne de base.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RasterGlyph {
     pub left: i32,
@@ -60,6 +61,7 @@ pub struct RasterGlyph {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+    pub color: bool,
 }
 
 /// Rastérise les glyphes d'une police à une taille donnée, avec repli
@@ -131,23 +133,27 @@ fn render(
     if image.placement.width == 0 || image.placement.height == 0 {
         return None;
     }
-    // Un glyphe en couleur (emoji) : seule son opacité est gardée.
-    let data = match image.content {
-        Content::Color => image
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|px| px[3])
-            .collect(),
-        Content::Mask | Content::SubpixelMask => image.data,
-    };
+    let color = image.content == Content::Color;
+    let mut data = image.data;
+    // Les couches COLR sont composées par swash en prémultiplié (« over »
+    // de `bitmap::blit`, vérifié par un test sur Segoe UI Emoji) ; les
+    // images PNG (sbix, CBDT) arrivent en alpha droit : prémultipliées ici,
+    // pour un seul format dans l'atlas couleur.
+    if color && matches!(image.source, Source::ColorBitmap(_)) {
+        for px in data.as_chunks_mut::<4>().0 {
+            let a = u16::from(px[3]);
+            for c in &mut px[..3] {
+                *c = ((u16::from(*c) * a + 127) / 255) as u8;
+            }
+        }
+    }
     Some(RasterGlyph {
         left: image.placement.left,
         top: image.placement.top,
         width: image.placement.width,
         height: image.placement.height,
         data,
+        color,
     })
 }
 
@@ -544,5 +550,44 @@ mod tests {
             strike: 15.0,
         };
         assert!((fit_scale(size, span, &m) - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn un_glyphe_de_police_n_est_jamais_en_couleur() {
+        let g = raster().rasterize('A', GlyphStyle::REGULAR, 1).expect("A");
+        assert!(!g.color);
+        assert_eq!(g.data.len(), (g.width * g.height) as usize);
+    }
+
+    /// Ce que swash rend pour un emoji COLR (Segoe UI Emoji) : du RGBA
+    /// prémultiplié (chaque canal ≤ alpha, et des pixels de bord colorés
+    /// à demi transparents). Sauté sans la police (hors Windows, CI).
+    #[test]
+    fn un_emoji_est_rendu_en_couleur_premultipliee() {
+        let path = std::path::Path::new("C:/Windows/Fonts/seguiemj.ttf");
+        let Ok(bytes) = std::fs::read(path) else {
+            println!("{} absente : test des emoji sauté", path.display());
+            return;
+        };
+        let mut fonts = FakeFonts::default();
+        let face = fonts.add_face("Segoe UI Emoji", false, false, false, Arc::new(bytes));
+        fonts.cover('🦄', &face);
+        let mut r = raster();
+        r.set_fonts(Arc::new(fonts));
+        let g = r.rasterize('🦄', GlyphStyle::REGULAR, 2).expect("🦄");
+        assert!(g.color);
+        assert_eq!(g.data.len(), (g.width * g.height * 4) as usize);
+        let pixels = g.data.as_chunks::<4>().0;
+        for px in pixels {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "{px:?}");
+        }
+        let edge = pixels
+            .iter()
+            .find(|px| px[3] > 0 && px[3] < 200 && px[..3].iter().any(|&c| c > 0))
+            .expect("un pixel de bord coloré à demi transparent");
+        println!("pixel de bord : {edge:?}");
+        // Tient dans ses deux cellules.
+        let m = r.metrics();
+        assert!(g.left >= 0 && g.left as f32 + g.width as f32 <= 2.0 * m.width);
     }
 }

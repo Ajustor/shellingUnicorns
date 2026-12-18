@@ -31,6 +31,7 @@ pub fn mask(ch: char, metrics: &CellMetrics) -> Option<RasterGlyph> {
         width: canvas.w,
         height: canvas.h,
         data: canvas.data,
+        color: false,
     })
 }
 

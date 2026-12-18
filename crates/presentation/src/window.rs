@@ -23,11 +23,11 @@ use winit::monitor::MonitorHandle;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
-use crate::atlas::GlyphAtlas;
+use crate::atlas::{Atlases, GlyphAtlas};
 use crate::chrome::ChromeState;
 use crate::font::{Rasterizer, EMBEDDED};
 use crate::gpu::{Acquired, Gpu};
-use crate::grid_renderer::GridRenderer;
+use crate::grid_renderer::{AtlasFrame, GridRenderer};
 use crate::instances::{Frame, Quads};
 use crate::keymap::{self, KeyParts, Route};
 use crate::mouse::{
@@ -50,6 +50,18 @@ const DEFAULT_REFRESH_MILLIHERTZ: u32 = 60_000;
 /// aussi la plus grande texture du GPU).
 const ATLAS_SIZE: u32 = 1024;
 const ATLAS_MAX_SIZE: u32 = 2048;
+
+/// Côté de l'atlas des emoji au départ : petit (en RGBA, 1024² pèse
+/// 4 Mo), il grandit au besoin jusqu'au même maximum.
+const COLOR_ATLAS_SIZE: u32 = 256;
+
+/// Des atlas vides, masques et couleur, jusqu'à `max` pixels de côté.
+fn new_atlases(max: u32) -> Atlases {
+    Atlases::new(
+        GlyphAtlas::new(ATLAS_SIZE, max),
+        GlyphAtlas::new(COLOR_ATLAS_SIZE, max),
+    )
+}
 
 /// La taille de la police en pixels physiques : `points` (configuration)
 /// × 4/3 (convention 96 ppp des terminaux) × facteur d'échelle de l'écran.
@@ -130,7 +142,7 @@ struct Running {
     fonts_slot: Arc<OnceLock<Arc<dyn SystemFonts>>>,
     /// Les polices du système, une fois arrivées.
     fonts: Option<Arc<dyn SystemFonts>>,
-    atlas: GlyphAtlas,
+    atlas: Atlases,
     /// Côté maximal de l'atlas : `ATLAS_MAX_SIZE` ou la limite du GPU.
     atlas_max: u32,
     palette: TermPalette,
@@ -527,8 +539,13 @@ impl Running {
         let frame_interval = frame_interval(monitor.as_ref());
         steps.mark("écran");
         let atlas_max = ATLAS_MAX_SIZE.min(gpu.device.limits().max_texture_dimension_2d);
-        let atlas = GlyphAtlas::new(ATLAS_SIZE, atlas_max);
-        let grid_renderer = GridRenderer::new(&gpu.device, gpu.config.format, atlas.size());
+        let atlas = new_atlases(atlas_max);
+        let grid_renderer = GridRenderer::new(
+            &gpu.device,
+            gpu.config.format,
+            atlas.mask.size(),
+            atlas.color.size(),
+        );
         steps.mark("GridRenderer");
 
         let pixels_per_point = window.scale_factor() as f32;
@@ -589,7 +606,7 @@ impl Running {
                 self.rasterizer = rasterizer;
                 // Un nouvel atlas : ni les glyphes, ni les « rien à
                 // dessiner », ni les refus ne valent à la nouvelle taille.
-                self.atlas = GlyphAtlas::new(ATLAS_SIZE, self.atlas_max);
+                self.atlas = new_atlases(self.atlas_max);
                 // Les quads pointent dans l'ancien atlas ; la taille de la
                 // grille (et du PTY) suit à la prochaine image.
                 self.quads_stale = true;
@@ -1038,13 +1055,14 @@ impl Running {
             self.quads
                 .build_with_retry(&self.grid, &frame, &mut self.atlas, &mut raster);
         }
-        let uploads = self.atlas.take_uploads();
+        let uploads = self.atlas.mask.take_uploads();
+        let color_uploads = self.atlas.color.take_uploads();
         self.grid_renderer.prepare(
             &self.gpu.device,
             &self.gpu.queue,
             [self.gpu.config.width, self.gpu.config.height],
-            self.atlas.size(),
-            &uploads,
+            AtlasFrame::new(self.atlas.mask.size(), &uploads),
+            AtlasFrame::new(self.atlas.color.size(), &color_uploads),
             rebuilt.then(|| self.quads.as_slice()),
         );
         if rebuilt {
