@@ -190,6 +190,11 @@ impl ApplicationHandler<UserEvent> for App {
                 // qu'une fenêtre cachée peut ne pas recevoir), puis elle
                 // apparaît, déjà peinte (pas d'éclair blanc ou noir).
                 self.redraw(event_loop);
+                // La première image a demandé la fermeture (shell fini
+                // aussitôt) : pas d'apparition éclair.
+                if event_loop.exiting() {
+                    return;
+                }
                 window.set_visible(true);
                 if let Some(running) = self.running.as_mut() {
                     running.steps.mark("fenêtre affichée");
