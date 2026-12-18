@@ -199,11 +199,13 @@ impl Atlases {
         key: GlyphKey,
         raster: impl FnOnce() -> Option<RasterGlyph>,
     ) -> (Lookup, bool) {
-        if let Some(found) = self.color.get(&key) {
-            return (found, true);
-        }
+        // Les masques d'abord : presque tous les glyphes y sont, une seule
+        // recherche dans ce cas.
         if let Some(found) = self.mask.get(&key) {
             return (found, false);
+        }
+        if let Some(found) = self.color.get(&key) {
+            return (found, true);
         }
         match raster() {
             Some(glyph) if glyph.color => (self.color.insert(key, Some(glyph)), true),
