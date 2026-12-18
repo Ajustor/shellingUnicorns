@@ -46,6 +46,8 @@ pub struct Pane {
     size: Option<GridSize>,
     /// La détection des shells a déjà été mesurée (journal).
     detected: bool,
+    /// Le nom du profil de la dernière session ouverte.
+    profile: Option<String>,
     /// Shell préféré introuvable (affiché par la présentation).
     pub missing_preferred: Option<String>,
 }
@@ -68,12 +70,18 @@ impl Pane {
             state: PaneState::Waiting,
             size: None,
             detected: false,
+            profile: None,
             missing_preferred: None,
         }
     }
 
     pub fn state(&self) -> &PaneState {
         &self.state
+    }
+
+    /// Le nom du profil ouvert (le dernier, après une relance).
+    pub fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
     }
 
     /// La zone a cette taille : ouvre la session la première fois,
@@ -123,6 +131,7 @@ impl Pane {
                     start.elapsed()
                 );
                 self.session = Some(opened.session);
+                self.profile = Some(opened.profile.name);
                 self.missing_preferred = opened.missing_preferred;
                 self.state = PaneState::Running;
             }
@@ -325,6 +334,7 @@ mod tests {
         assert_eq!(s.opened(), vec![("pwsh".to_string(), SIZE)]);
         assert_eq!(s.pane.state(), &PaneState::Running);
         assert_eq!(s.pane.missing_preferred, None);
+        assert_eq!(s.pane.profile(), Some("pwsh"));
     }
 
     #[test]

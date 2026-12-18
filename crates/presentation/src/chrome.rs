@@ -1,17 +1,111 @@
-//! L'interface egui de la fenêtre : barre de titre unicorns-ui, zone
-//! centrale (transparente : la grille du terminal est dessinée dessous par
-//! notre pipeline) et bords de redimensionnement.
+//! L'interface egui de la fenêtre : barre de titre unicorns-ui, bandes de
+//! fin du processus et de shell introuvable, zone centrale (transparente :
+//! la grille du terminal est dessinée dessous par notre pipeline) et bords
+//! de redimensionnement.
 
+use domain::session::ExitStatus;
 use egui::RichText;
 use unicorns_ui::title_bar::TitleBar;
 use unicorns_ui::Palette;
 
+use crate::pane::PaneState;
+
 /// Hauteur de la barre de titre, en points.
 const TITLE_BAR_HEIGHT: f32 = 36.0;
 
+/// Le titre quand le programme n'en demande pas.
+const APP_TITLE: &str = "shellingUnicorns";
+
+/// Ce que l'interface montre du panneau.
+#[derive(Debug, Clone, Default)]
+pub struct ChromeState {
+    /// Le titre demandé par le programme.
+    pub title: Option<String>,
+    /// Bande d'avertissement (fin du processus, échec du lancement).
+    pub warning: Option<String>,
+    /// Bande d'information (shell préféré introuvable).
+    pub info: Option<String>,
+}
+
+impl ChromeState {
+    /// `profile` : le shell ouvert ; `missing_preferred` : le shell préféré
+    /// introuvable.
+    pub fn new(
+        title: Option<String>,
+        state: &PaneState,
+        missing_preferred: Option<&str>,
+        profile: Option<&str>,
+    ) -> Self {
+        Self {
+            title: title.filter(|t| !t.trim().is_empty()),
+            warning: warning_text(state, cfg!(windows)),
+            info: missing_preferred.map(|missing| missing_text(missing, profile)),
+        }
+    }
+
+    /// Le titre de la barre (et de la fenêtre).
+    pub fn window_title(&self) -> &str {
+        self.title.as_deref().unwrap_or(APP_TITLE)
+    }
+}
+
+/// Le code de sortie tel qu'on l'écrit : en hexadécimal quand il est
+/// négatif sous Windows (un NTSTATUS comme `0xC000013A`).
+fn exit_code_text(code: i32, windows: bool) -> String {
+    if windows && code < 0 {
+        format!("0x{:08X}", code.cast_unsigned())
+    } else {
+        code.to_string()
+    }
+}
+
+fn exit_text(status: ExitStatus, windows: bool) -> String {
+    match status.code {
+        Some(code) => format!(
+            "Le processus s'est terminé (code {}). Entrée pour relancer.",
+            exit_code_text(code, windows)
+        ),
+        None => "Le processus a été tué. Entrée pour relancer.".to_string(),
+    }
+}
+
+/// Le texte de la bande d'avertissement, s'il y en a une.
+fn warning_text(state: &PaneState, windows: bool) -> Option<String> {
+    match state {
+        PaneState::Exited(status) => Some(exit_text(*status, windows)),
+        PaneState::Failed(message) => Some(format!(
+            "Impossible de lancer le shell : {message}. Entrée pour réessayer."
+        )),
+        PaneState::Waiting | PaneState::Running => None,
+    }
+}
+
+fn missing_text(missing: &str, profile: Option<&str>) -> String {
+    match profile {
+        Some(profile) => format!("Shell « {missing} » introuvable : {profile} ouvert à la place."),
+        None => format!("Shell « {missing} » introuvable."),
+    }
+}
+
+/// Une bande en bas de la fenêtre, le texte dans `color`.
+fn band(ui: &mut egui::Ui, id: &str, text: &str, color: egui::Color32) {
+    let p = Palette::of(ui);
+    egui::Panel::bottom(id.to_string())
+        .frame(
+            egui::Frame::NONE
+                .fill(p.panel)
+                .inner_margin(egui::Margin::symmetric(12, 6)),
+        )
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            let color = unicorns_ui::kit::readable(ui, color);
+            ui.label(RichText::new(text).color(color).strong());
+        });
+}
+
 /// Dessine une image de l'interface et rend le rectangle de la zone de la
 /// grille, en points.
-pub fn ui(ui: &mut egui::Ui) -> egui::Rect {
+pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> egui::Rect {
     let p = Palette::of(ui);
     egui::Panel::top("title bar")
         .frame(egui::Frame::NONE)
@@ -19,9 +113,15 @@ pub fn ui(ui: &mut egui::Ui) -> egui::Rect {
         .show_separator_line(false)
         .show(ui, |ui| {
             TitleBar::new(&p).height(TITLE_BAR_HEIGHT).show(ui, |ui| {
-                ui.label(RichText::new("shellingUnicorns").strong())
+                ui.label(RichText::new(state.window_title()).strong())
             });
         });
+    if let Some(warning) = &state.warning {
+        band(ui, "exit band", warning, p.warning);
+    }
+    if let Some(info) = &state.info {
+        band(ui, "info band", info, p.accent);
+    }
     let grid = egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ui, |ui| ui.max_rect())
@@ -29,4 +129,58 @@ pub fn ui(ui: &mut egui::Ui) -> egui::Rect {
     // En dernier : les bords passent au-dessus du reste de l'interface.
     unicorns_ui::window::resize_edges(ui.ctx());
     grid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::zero(0, true, "0")]
+    #[case::positif(3, true, "3")]
+    #[case::ctrl_c_windows(-1_073_741_510, true, "0xC000013A")]
+    #[case::negatif_ailleurs(-1, false, "-1")]
+    fn le_code_de_sortie(#[case] code: i32, #[case] windows: bool, #[case] expected: &str) {
+        assert_eq!(exit_code_text(code, windows), expected);
+    }
+
+    #[test]
+    fn la_bande_de_fin() {
+        assert_eq!(
+            warning_text(&PaneState::Exited(ExitStatus { code: Some(3) }), false).as_deref(),
+            Some("Le processus s'est terminé (code 3). Entrée pour relancer.")
+        );
+        assert_eq!(
+            warning_text(&PaneState::Exited(ExitStatus { code: None }), true).as_deref(),
+            Some("Le processus a été tué. Entrée pour relancer.")
+        );
+        assert_eq!(
+            warning_text(&PaneState::Failed("introuvable".into()), true).as_deref(),
+            Some("Impossible de lancer le shell : introuvable. Entrée pour réessayer.")
+        );
+        assert_eq!(warning_text(&PaneState::Running, true), None);
+        assert_eq!(warning_text(&PaneState::Waiting, true), None);
+    }
+
+    #[test]
+    fn la_bande_du_shell_introuvable() {
+        let state = ChromeState::new(None, &PaneState::Running, Some("zsh"), Some("pwsh"));
+        assert_eq!(
+            state.info.as_deref(),
+            Some("Shell « zsh » introuvable : pwsh ouvert à la place.")
+        );
+        assert_eq!(state.warning, None);
+    }
+
+    #[test]
+    fn le_titre_par_defaut() {
+        let state = ChromeState::new(None, &PaneState::Running, None, Some("pwsh"));
+        assert_eq!(state.window_title(), "shellingUnicorns");
+        let state = ChromeState::new(Some("  ".into()), &PaneState::Running, None, None);
+        assert_eq!(state.window_title(), "shellingUnicorns");
+        let state = ChromeState::new(Some("vim".into()), &PaneState::Running, None, None);
+        assert_eq!(state.window_title(), "vim");
+        assert_eq!(state.info, None);
+    }
 }

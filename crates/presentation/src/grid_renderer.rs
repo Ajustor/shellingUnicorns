@@ -180,8 +180,9 @@ impl GridRenderer {
     }
 
     /// Recrée la texture de l'atlas (et le groupe de liaisons) si sa taille
-    /// a changé ; téléverse les masques ; écrit les uniformes et les
-    /// instances (tampon agrandi au besoin, par doublement).
+    /// a changé ; téléverse les masques ; écrit les uniformes (toujours)
+    /// et les instances (tampon agrandi au besoin, par doublement ; `None`
+    /// garde celles de l'image précédente).
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -189,7 +190,7 @@ impl GridRenderer {
         screen: [u32; 2],
         atlas_size: u32,
         uploads: &[Upload],
-        instances: &[Instance],
+        instances: Option<&[Instance]>,
     ) {
         if atlas_size != self.atlas_size {
             // Le contenu est perdu : l'atlas CPU s'est vidé et retéléverse tout.
@@ -236,6 +237,10 @@ impl GridRenderer {
         let globals = [screen[0] as f32, screen[1] as f32, atlas, atlas];
         queue.write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&globals));
 
+        // `None` : les quads de l'image précédente restent dans le tampon.
+        let Some(instances) = instances else {
+            return;
+        };
         let needed = instances.len() as u64;
         if needed > self.capacity {
             let mut capacity = self.capacity.max(1);
@@ -454,7 +459,7 @@ mod tests {
                 kind: KIND_GLYPH,
             },
         ];
-        renderer.prepare(&device, &queue, [W, H], 64, &uploads, &instances);
+        renderer.prepare(&device, &queue, [W, H], 64, &uploads, Some(&instances));
         let bytes = render(&device, &queue, &renderer);
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "erreur de validation : {error:?}");

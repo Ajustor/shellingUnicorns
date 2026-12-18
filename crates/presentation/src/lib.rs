@@ -4,20 +4,13 @@
 
 mod atlas;
 mod chrome;
-mod demo;
 mod font;
 mod gpu;
 mod grid_renderer;
 mod instances;
-// Branché à la fenêtre à la Task 5 du jalon 3c.
-#[cfg_attr(not(test), allow(dead_code))]
 mod keymap;
 mod palette;
-// Branché à la fenêtre à la Task 5 du jalon 3c.
-#[cfg_attr(not(test), allow(dead_code))]
 mod pane;
-// Branché à la fenêtre à la Task 5 du jalon 3c.
-#[cfg_attr(not(test), allow(dead_code))]
 mod wake;
 mod window;
 
