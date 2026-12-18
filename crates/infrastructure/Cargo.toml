@@ -10,6 +10,13 @@ publish = false
 [dependencies]
 domain.workspace = true
 application.workspace = true
+alacritty_terminal.workspace = true
+portable-pty.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+application = { workspace = true, features = ["fakes"] }
+rstest.workspace = true
 
 [lints]
 workspace = true
