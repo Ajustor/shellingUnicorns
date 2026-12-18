@@ -2,6 +2,11 @@
 //! unicorns-ui. Pas d'eframe : on garde la main sur la boucle et le GPU
 //! (voir docs/BRIEF.md, « Choix techniques »).
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "branché à la grille en tâche 6 du jalon 3b")
+)]
+mod atlas;
 mod chrome;
 #[cfg_attr(
     not(test),
