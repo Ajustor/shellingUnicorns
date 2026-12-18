@@ -203,7 +203,12 @@ impl FromStr for KeyChord {
                 }
                 (mods, "+")
             }
-            None => trimmed.rsplit_once('+').unwrap_or(("", trimmed)),
+            // « +C » : un séparateur sans modificateur devant est une faute.
+            None => match trimmed.rsplit_once('+') {
+                Some((mods, _)) if mods.trim().is_empty() => return Err(bad()),
+                Some(parts) => parts,
+                None => ("", trimmed),
+            },
         };
         let mut mods = Mods::NONE;
         if !mods_part.trim().is_empty() {
@@ -499,6 +504,9 @@ mod tests {
     #[case("++")]
     #[case("Ctrl+++")]
     #[case("Ctrl + ")]
+    #[case("+C")]
+    #[case(" + C")]
+    #[case("Ctrl++C")]
     fn un_mauvais_raccourci_est_refuse(#[case] text: &str) {
         assert_eq!(text.parse::<KeyChord>(), Err(BadChord(text.to_string())));
     }
