@@ -44,18 +44,15 @@ const NO_REPAINT: Duration = Duration::from_secs(60 * 60);
 /// Fréquence supposée quand l'écran ne donne pas la sienne, en millihertz.
 const DEFAULT_REFRESH_MILLIHERTZ: u32 = 60_000;
 
-/// Taille de la police du terminal, en points.
-const FONT_POINTS: f32 = 13.0;
-
 /// Côté de l'atlas des glyphes au départ et au plus, en pixels (au plus
 /// aussi la plus grande texture du GPU).
 const ATLAS_SIZE: u32 = 1024;
 const ATLAS_MAX_SIZE: u32 = 2048;
 
-/// La taille de la police en pixels physiques : points × 4/3 (convention
-/// 96 ppp des terminaux) × facteur d'échelle de l'écran.
-fn font_pixels(scale_factor: f64) -> f32 {
-    FONT_POINTS * 4.0 / 3.0 * scale_factor as f32
+/// La taille de la police en pixels physiques : `points` (configuration)
+/// × 4/3 (convention 96 ppp des terminaux) × facteur d'échelle de l'écran.
+fn font_pixels(points: f32, scale_factor: f64) -> f32 {
+    points * 4.0 / 3.0 * scale_factor as f32
 }
 
 /// Ce que les sessions envoient à la boucle.
@@ -106,6 +103,8 @@ struct Running {
     last_frame: Option<Instant>,
     /// Images dessinées depuis l'ouverture (journal de debug).
     frames: u64,
+    /// La taille de la police, en points (configuration).
+    font_points: f32,
     /// La police à la taille de l'écran actuel.
     rasterizer: Rasterizer,
     atlas: GlyphAtlas,
@@ -405,7 +404,9 @@ impl Running {
 
         // Le shell d'abord : il se lance sur son fil pendant que le GPU
         // s'ouvre ici, à la taille que la première image donnera à la zone.
-        let rasterizer = Rasterizer::new(EMBEDDED, font_pixels(window.scale_factor()))?;
+        let font_points = services.config.font_size;
+        let rasterizer =
+            Rasterizer::new(EMBEDDED, font_pixels(font_points, window.scale_factor()))?;
         log::info!(
             "police : {} px, cellule {:?}",
             rasterizer.px(),
@@ -493,6 +494,7 @@ impl Running {
             monitor,
             last_frame: None,
             frames: 0,
+            font_points,
             rasterizer,
             atlas,
             atlas_max,
@@ -527,7 +529,7 @@ impl Running {
     /// Recharge la police à la nouvelle échelle de l'écran. L'atlas repart
     /// de zéro : ses glyphes ont été rastérisés à l'ancienne taille.
     fn rescale(&mut self, scale_factor: f64) {
-        match Rasterizer::new(EMBEDDED, font_pixels(scale_factor)) {
+        match Rasterizer::new(EMBEDDED, font_pixels(self.font_points, scale_factor)) {
             Ok(rasterizer) => {
                 self.rasterizer = rasterizer;
                 self.atlas = GlyphAtlas::new(ATLAS_SIZE, self.atlas_max);
@@ -1057,6 +1059,14 @@ mod tests {
     use super::*;
 
     const FRAME: Duration = Duration::from_millis(10);
+
+    #[test]
+    fn la_taille_de_la_police_en_pixels() {
+        // Points × 4/3 (96 ppp) × échelle de l'écran.
+        assert_eq!(font_pixels(12.0, 1.0), 16.0);
+        assert_eq!(font_pixels(12.0, 1.5), 24.0);
+        assert_eq!(font_pixels(13.5, 2.0), 36.0);
+    }
 
     #[test]
     fn le_reveil_est_rearme_par_l_evenement_quand_les_images_ne_viennent_pas() {
