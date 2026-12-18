@@ -13,6 +13,7 @@ application.workspace = true
 alacritty_terminal.workspace = true
 portable-pty.workspace = true
 log.workspace = true
+arboard.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
