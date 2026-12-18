@@ -20,12 +20,15 @@ pub enum GpuError {
 }
 
 /// Les backends essayés d'abord, sauf `WGPU_BACKEND` (qui l'emporte).
-/// Sous Windows, DX12 seul : initialiser aussi Vulkan et OpenGL coûte
-/// 250 à 400 ms au démarrage (mesuré ici), et la première image arrive
-/// plus tôt avec DX12. Ailleurs, les backends par défaut.
+/// Sous Windows, Vulkan seul : initialiser tous les backends (DX12 et
+/// OpenGL en plus) coûtait 300 à 400 ms au démarrage, et la fenêtre
+/// s'affiche environ 190 ms plus tôt qu'avec DX12 seul, dont la
+/// compilation des shaders (FXC) coûte 250 ms (médianes de 6 lancements
+/// entrelacés, AMD 780M, 18/12/2026). Sans Vulkan, repli sur tous les
+/// backends. Ailleurs, les backends par défaut.
 fn preferred_backends() -> wgpu::Backends {
     let default = if cfg!(windows) {
-        wgpu::Backends::DX12
+        wgpu::Backends::VULKAN
     } else {
         wgpu::Backends::default()
     };
