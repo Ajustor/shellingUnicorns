@@ -609,7 +609,8 @@ impl Running {
 
     /// Recharge la police à la nouvelle échelle de l'écran. L'atlas repart
     /// de zéro : ses glyphes ont été rastérisés à l'ancienne taille.
-    fn rescale(&mut self, scale_factor: f64) {
+    /// Rend `false` si la police n'a pas pu être chargée (l'ancienne reste).
+    fn rescale(&mut self, scale_factor: f64) -> bool {
         match self.new_rasterizer(font_pixels(self.font_points, scale_factor)) {
             Ok(rasterizer) => {
                 self.rasterizer = rasterizer;
@@ -619,8 +620,12 @@ impl Running {
                 // Les quads pointent dans l'ancien atlas ; la taille de la
                 // grille (et du PTY) suit à la prochaine image.
                 self.quads_stale = true;
+                true
             }
-            Err(error) => log::error!("police à l'échelle {scale_factor} : {error}"),
+            Err(error) => {
+                log::error!("police à l'échelle {scale_factor} : {error}");
+                false
+            }
         }
     }
 
@@ -701,8 +706,12 @@ impl Running {
         if points == self.font_points {
             return false;
         }
-        self.font_points = points;
-        self.rescale(self.window.scale_factor());
+        let previous = std::mem::replace(&mut self.font_points, points);
+        if !self.rescale(self.window.scale_factor()) {
+            // L'ancienne police reste : sa taille aussi.
+            self.font_points = previous;
+            return false;
+        }
         log::info!(
             "police : {points} pt, cellule {:?}",
             self.rasterizer.metrics()
