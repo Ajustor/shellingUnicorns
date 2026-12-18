@@ -12,11 +12,97 @@ pub struct KeyInput {
     pub text: Option<String>,
 }
 
-/// Les modes du terminal qui changent l'encodage des touches.
+/// Ce que le programme veut savoir de la souris (xterm 1000, 1002, 1003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouseTracking {
+    #[default]
+    Off,
+    /// 1000 : appuis, relâchés et molette.
+    Click,
+    /// 1002 : en plus, les mouvements bouton tenu.
+    Drag,
+    /// 1003 : tous les mouvements.
+    Motion,
+}
+
+/// Les modes du terminal qui changent ce qu'on lui envoie (touches,
+/// souris, collage, focus) et ce que fait la molette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TermModes {
     /// DECCKM : flèches, Début et Fin en `ESC O X`.
     pub app_cursor: bool,
+    /// DECKPAM : pavé numérique application.
+    pub app_keypad: bool,
+    pub mouse: MouseTracking,
+    /// 1006 : coordonnées de la souris en SGR.
+    pub sgr_mouse: bool,
+    /// 1005 : coordonnées de la souris en UTF-8.
+    pub utf8_mouse: bool,
+    /// 2004 : collage encadré.
+    pub bracketed_paste: bool,
+    /// 1004 : entrée et sortie du focus rapportées.
+    pub focus_events: bool,
+    /// L'écran alternatif est affiché (vim, less, htop).
+    pub alt_screen: bool,
+    /// 1007 : sur l'écran alternatif, la molette devient des flèches.
+    pub alternate_scroll: bool,
+}
+
+impl TermModes {
+    /// Aucun mode actif (le défaut, utilisable dans une constante).
+    pub const OFF: Self = Self {
+        app_cursor: false,
+        app_keypad: false,
+        mouse: MouseTracking::Off,
+        sgr_mouse: false,
+        utf8_mouse: false,
+        bracketed_paste: false,
+        focus_events: false,
+        alt_screen: false,
+        alternate_scroll: false,
+    };
+}
+
+/// Un bouton de la souris.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Ce que fait la souris.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseAction {
+    Press(MouseButton),
+    Release(MouseButton),
+    /// Le pointeur change de cellule, un bouton tenu ou non.
+    Move {
+        held: Option<MouseButton>,
+    },
+    WheelUp,
+    WheelDown,
+}
+
+/// Un événement de la souris pour l'application, en cellule de la vue
+/// (à partir de 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseInput {
+    pub action: MouseAction,
+    pub row: u16,
+    pub col: u16,
+    pub mods: Mods,
+}
+
+/// Ce que fait la molette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelRoute {
+    /// Rapportée à l'application (souris suivie).
+    Report,
+    /// Des flèches haut/bas (écran alternatif avec le mode 1007).
+    Arrows,
+    /// Défilement de l'historique.
+    Scroll,
 }
 
 const ESC: u8 = 0x1b;
@@ -133,6 +219,115 @@ fn encode_char(c: char, mods: Mods, text: Option<&str>) -> Option<Vec<u8>> {
     Some(with_alt(mods, text.as_bytes()))
 }
 
+fn button_code(button: MouseButton) -> u32 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    }
+}
+
+/// Les octets à envoyer à l'application pour `input`, ou `None` si les modes
+/// ne le demandent pas (ou si les coordonnées ne tiennent pas dans
+/// l'encodage historique).
+pub fn encode_mouse(input: &MouseInput, modes: TermModes) -> Option<Vec<u8>> {
+    let reported = match (modes.mouse, input.action) {
+        (MouseTracking::Off, _) => false,
+        (_, MouseAction::Press(_) | MouseAction::Release(_)) => true,
+        (_, MouseAction::WheelUp | MouseAction::WheelDown) => true,
+        (MouseTracking::Click, MouseAction::Move { .. }) => false,
+        (MouseTracking::Drag, MouseAction::Move { held }) => held.is_some(),
+        (MouseTracking::Motion, MouseAction::Move { .. }) => true,
+    };
+    if !reported {
+        return None;
+    }
+    let mut code = match input.action {
+        MouseAction::Press(b) => button_code(b),
+        MouseAction::Release(b) if modes.sgr_mouse => button_code(b),
+        MouseAction::Release(_) => 3,
+        MouseAction::Move { held } => 32 + held.map_or(3, button_code),
+        MouseAction::WheelUp => 64,
+        MouseAction::WheelDown => 65,
+    };
+    code += 4 * u32::from(input.mods.shift)
+        + 8 * u32::from(input.mods.alt)
+        + 16 * u32::from(input.mods.ctrl);
+    let x = u32::from(input.col) + 1;
+    let y = u32::from(input.row) + 1;
+    if modes.sgr_mouse {
+        let end = if matches!(input.action, MouseAction::Release(_)) {
+            'm'
+        } else {
+            'M'
+        };
+        return Some(format!("\x1b[<{code};{x};{y}{end}").into_bytes());
+    }
+    let mut out = vec![ESC, b'[', b'M'];
+    for value in [code, x, y] {
+        let v = 32 + value;
+        if modes.utf8_mouse {
+            // Deux octets UTF-8 au plus : jusqu'à U+07FF.
+            let c = char::from_u32(v).filter(|_| v <= 0x7ff)?;
+            let mut buf = [0; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        } else {
+            out.push(u8::try_from(v).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// Les octets d'un collage : fins de ligne en `\r`, sans caractère de
+/// contrôle (sauf tabulation et `\r`), encadré si le mode le demande. Un
+/// texte collé ne peut ni sortir du cadre ni lancer de séquence.
+pub fn encode_paste(text: &str, modes: TermModes) -> Vec<u8> {
+    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    let clean: String = normalized
+        .chars()
+        .filter(|&c| c == '\t' || c == '\r' || !c.is_control())
+        .collect();
+    let mut out = Vec::with_capacity(clean.len() + 12);
+    if modes.bracketed_paste {
+        out.extend_from_slice(b"\x1b[200~");
+    }
+    out.extend_from_slice(clean.as_bytes());
+    if modes.bracketed_paste {
+        out.extend_from_slice(b"\x1b[201~");
+    }
+    out
+}
+
+/// `ESC [ I` (focus pris) ou `ESC [ O` (perdu) si le mode 1004 est actif.
+pub fn encode_focus(focused: bool, modes: TermModes) -> Option<Vec<u8>> {
+    modes.focus_events.then(|| {
+        if focused {
+            b"\x1b[I".to_vec()
+        } else {
+            b"\x1b[O".to_vec()
+        }
+    })
+}
+
+/// Ce que fait la molette : Maj force le défilement.
+pub fn wheel_route(modes: TermModes, shift: bool) -> WheelRoute {
+    if shift {
+        WheelRoute::Scroll
+    } else if modes.mouse != MouseTracking::Off {
+        WheelRoute::Report
+    } else if modes.alt_screen && modes.alternate_scroll {
+        WheelRoute::Arrows
+    } else {
+        WheelRoute::Scroll
+    }
+}
+
+/// Les clics vont-ils à l'application (vrai) ou à la sélection locale ?
+/// Maj garde la sélection locale.
+pub fn mouse_reported(modes: TermModes, shift: bool) -> bool {
+    modes.mouse != MouseTracking::Off && !shift
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,8 +343,11 @@ mod tests {
         alt: true,
         ..Mods::NONE
     };
-    const NORMAL: TermModes = TermModes { app_cursor: false };
-    const APP: TermModes = TermModes { app_cursor: true };
+    const NORMAL: TermModes = TermModes::OFF;
+    const APP: TermModes = TermModes {
+        app_cursor: true,
+        ..TermModes::OFF
+    };
 
     fn named(key: NamedKey, mods: Mods) -> KeyInput {
         KeyInput {
@@ -261,5 +459,281 @@ mod tests {
     #[test]
     fn un_texte_vide_n_envoie_rien() {
         assert_eq!(enc(ch('a', Mods::NONE, Some("")), NORMAL), None);
+    }
+}
+
+#[cfg(test)]
+mod mouse_paste_tests {
+    use super::*;
+    use crate::keys::Mods;
+    use rstest::rstest;
+
+    fn modes(mouse: MouseTracking, sgr: bool) -> TermModes {
+        TermModes {
+            mouse,
+            sgr_mouse: sgr,
+            ..TermModes::default()
+        }
+    }
+
+    fn input(action: MouseAction, row: u16, col: u16, mods: Mods) -> MouseInput {
+        MouseInput {
+            action,
+            row,
+            col,
+            mods,
+        }
+    }
+
+    fn sgr(action: MouseAction, mods: Mods, mode: MouseTracking) -> Option<String> {
+        encode_mouse(&input(action, 0, 0, mods), modes(mode, true))
+            .map(|b| String::from_utf8(b).expect("utf-8"))
+    }
+
+    #[test]
+    fn appui_gauche_en_sgr() {
+        assert_eq!(
+            sgr(
+                MouseAction::Press(MouseButton::Left),
+                Mods::NONE,
+                MouseTracking::Click
+            ),
+            Some("\x1b[<0;1;1M".to_string())
+        );
+    }
+
+    #[test]
+    fn les_coordonnees_commencent_a_un() {
+        let bytes = encode_mouse(
+            &input(MouseAction::Press(MouseButton::Middle), 4, 9, Mods::NONE),
+            modes(MouseTracking::Click, true),
+        );
+        assert_eq!(bytes, Some(b"\x1b[<1;10;5M".to_vec()));
+    }
+
+    #[test]
+    fn relache_sgr_garde_le_bouton() {
+        assert_eq!(
+            sgr(
+                MouseAction::Release(MouseButton::Right),
+                Mods::NONE,
+                MouseTracking::Click
+            ),
+            Some("\x1b[<2;1;1m".to_string())
+        );
+    }
+
+    #[test]
+    fn relache_historique_donne_le_bouton_3() {
+        let bytes = encode_mouse(
+            &input(MouseAction::Release(MouseButton::Left), 0, 0, Mods::NONE),
+            modes(MouseTracking::Click, false),
+        );
+        assert_eq!(bytes, Some(vec![0x1b, b'[', b'M', 32 + 3, 33, 33]));
+    }
+
+    #[test]
+    fn ctrl_clic_droit_donne_18() {
+        assert_eq!(
+            sgr(
+                MouseAction::Press(MouseButton::Right),
+                Mods::CTRL,
+                MouseTracking::Click
+            ),
+            Some("\x1b[<18;1;1M".to_string())
+        );
+    }
+
+    #[test]
+    fn maj_et_alt_s_ajoutent() {
+        let mods = Mods {
+            shift: true,
+            alt: true,
+            ..Mods::NONE
+        };
+        assert_eq!(
+            sgr(
+                MouseAction::Press(MouseButton::Left),
+                mods,
+                MouseTracking::Click
+            ),
+            Some("\x1b[<12;1;1M".to_string())
+        );
+    }
+
+    #[rstest]
+    #[case(MouseAction::WheelUp, "\x1b[<64;1;1M")]
+    #[case(MouseAction::WheelDown, "\x1b[<65;1;1M")]
+    fn la_molette(#[case] action: MouseAction, #[case] expected: &str) {
+        assert_eq!(
+            sgr(action, Mods::NONE, MouseTracking::Click),
+            Some(expected.to_string())
+        );
+    }
+
+    #[test]
+    fn mouvement_bouton_tenu_en_drag() {
+        assert_eq!(
+            sgr(
+                MouseAction::Move {
+                    held: Some(MouseButton::Left)
+                },
+                Mods::NONE,
+                MouseTracking::Drag
+            ),
+            Some("\x1b[<32;1;1M".to_string())
+        );
+    }
+
+    #[test]
+    fn mouvement_sans_bouton() {
+        let free = MouseAction::Move { held: None };
+        assert_eq!(sgr(free, Mods::NONE, MouseTracking::Drag), None);
+        assert_eq!(
+            sgr(free, Mods::NONE, MouseTracking::Motion),
+            Some("\x1b[<35;1;1M".to_string())
+        );
+    }
+
+    #[test]
+    fn en_click_aucun_mouvement() {
+        let held = MouseAction::Move {
+            held: Some(MouseButton::Left),
+        };
+        assert_eq!(sgr(held, Mods::NONE, MouseTracking::Click), None);
+        assert_eq!(
+            sgr(
+                MouseAction::Move { held: None },
+                Mods::NONE,
+                MouseTracking::Click
+            ),
+            None
+        );
+    }
+
+    #[rstest]
+    #[case(MouseAction::Press(MouseButton::Left))]
+    #[case(MouseAction::Release(MouseButton::Left))]
+    #[case(MouseAction::WheelUp)]
+    #[case(MouseAction::Move { held: None })]
+    fn rien_sans_suivi(#[case] action: MouseAction) {
+        assert_eq!(sgr(action, Mods::NONE, MouseTracking::Off), None);
+    }
+
+    #[test]
+    fn historique_au_dela_de_223() {
+        let at = |col| input(MouseAction::Press(MouseButton::Left), 0, col, Mods::NONE);
+        let legacy = modes(MouseTracking::Click, false);
+        assert_eq!(
+            encode_mouse(&at(222), legacy),
+            Some(vec![0x1b, b'[', b'M', 32, 255, 33])
+        );
+        assert_eq!(encode_mouse(&at(223), legacy), None);
+        let utf8 = TermModes {
+            utf8_mouse: true,
+            ..legacy
+        };
+        // x = 224 : 32 + 224 = 256 = U+0100, en UTF-8 C4 80.
+        assert_eq!(
+            encode_mouse(&at(223), utf8),
+            Some(vec![0x1b, b'[', b'M', 32, 0xc4, 0x80, 33])
+        );
+        // Au-delà de 2015, même en UTF-8 : rien.
+        assert_eq!(encode_mouse(&at(2015), utf8), None);
+    }
+
+    #[test]
+    fn historique_ligne_trop_grande() {
+        let bytes = encode_mouse(
+            &input(MouseAction::Press(MouseButton::Left), 223, 0, Mods::NONE),
+            modes(MouseTracking::Click, false),
+        );
+        assert_eq!(bytes, None);
+    }
+
+    fn paste(text: &str, bracketed: bool) -> Vec<u8> {
+        encode_paste(
+            text,
+            TermModes {
+                bracketed_paste: bracketed,
+                ..TermModes::default()
+            },
+        )
+    }
+
+    #[rstest]
+    #[case("a\nb", "a\rb")]
+    #[case("a\r\nb", "a\rb")]
+    #[case("a\rb", "a\rb")]
+    #[case("a\tb", "a\tb")]
+    #[case("a\u{9b}31mb", "a31mb")]
+    #[case("a\x07\x00\x7fb", "ab")]
+    #[case("été ✓", "été ✓")]
+    fn collage_simple(#[case] text: &str, #[case] expected: &str) {
+        assert_eq!(paste(text, false), expected.as_bytes());
+    }
+
+    #[test]
+    fn collage_encadre() {
+        assert_eq!(paste("ls\n", true), b"\x1b[200~ls\r\x1b[201~");
+    }
+
+    #[test]
+    fn un_collage_ne_sort_pas_de_son_cadre() {
+        let out = paste("x\x1b[201~rm -rf /\n", true);
+        let inner = &out[6..out.len() - 6];
+        assert!(out.starts_with(b"\x1b[200~"));
+        assert!(out.ends_with(b"\x1b[201~"));
+        assert!(!inner.contains(&0x1b), "ESC dans le collage : {out:?}");
+        let end = b"\x1b[201~";
+        let ends = out.windows(end.len()).filter(|w| w == end).count();
+        assert_eq!(ends, 1);
+    }
+
+    #[test]
+    fn le_focus() {
+        let on = TermModes {
+            focus_events: true,
+            ..TermModes::default()
+        };
+        assert_eq!(encode_focus(true, on), Some(b"\x1b[I".to_vec()));
+        assert_eq!(encode_focus(false, on), Some(b"\x1b[O".to_vec()));
+        assert_eq!(encode_focus(true, TermModes::default()), None);
+    }
+
+    #[rstest]
+    #[case(MouseTracking::Click, false, false, true, WheelRoute::Scroll)]
+    #[case(MouseTracking::Click, false, false, false, WheelRoute::Report)]
+    #[case(MouseTracking::Off, true, true, false, WheelRoute::Arrows)]
+    #[case(MouseTracking::Off, true, false, false, WheelRoute::Scroll)]
+    #[case(MouseTracking::Off, false, true, false, WheelRoute::Scroll)]
+    fn la_route_de_la_molette(
+        #[case] mouse: MouseTracking,
+        #[case] alt_screen: bool,
+        #[case] alternate_scroll: bool,
+        #[case] shift: bool,
+        #[case] expected: WheelRoute,
+    ) {
+        let m = TermModes {
+            mouse,
+            alt_screen,
+            alternate_scroll,
+            ..TermModes::default()
+        };
+        assert_eq!(wheel_route(m, shift), expected);
+    }
+
+    #[rstest]
+    #[case(MouseTracking::Off, false, false)]
+    #[case(MouseTracking::Click, false, true)]
+    #[case(MouseTracking::Motion, false, true)]
+    #[case(MouseTracking::Click, true, false)]
+    fn la_souris_est_rapportee(
+        #[case] mouse: MouseTracking,
+        #[case] shift: bool,
+        #[case] expected: bool,
+    ) {
+        let m = modes(mouse, false);
+        assert_eq!(mouse_reported(m, shift), expected);
     }
 }

@@ -68,6 +68,7 @@ impl ParserShared {
     fn modes(&self) -> TermModes {
         TermModes {
             app_cursor: self.modes.load(Ordering::Acquire) & APP_CURSOR != 0,
+            ..TermModes::OFF
         }
     }
 }

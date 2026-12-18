@@ -8,4 +8,5 @@ pub mod profile;
 pub mod session;
 pub mod theme;
 pub mod update;
+pub mod view;
 pub mod vt;

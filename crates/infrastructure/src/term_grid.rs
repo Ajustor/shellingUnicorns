@@ -107,6 +107,7 @@ fn map_flags(flags: Flags) -> CellFlags {
 pub(crate) fn modes<L>(term: &Term<L>) -> TermModes {
     TermModes {
         app_cursor: term.mode().contains(TermMode::APP_CURSOR),
+        ..TermModes::OFF
     }
 }
 
