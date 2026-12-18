@@ -8,6 +8,7 @@ use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
 use domain::update::Version;
+use domain::vt::KeyInput;
 
 use crate::errors::{ClipboardError, ConfigError, SessionError, UpdateError};
 use crate::grid::GridBuffer;
@@ -29,6 +30,9 @@ pub trait TerminalSession: Send {
     /// l'implémentation les confie à un fil d'écriture (un collage long ne
     /// doit pas figer l'interface).
     fn write(&mut self, bytes: &[u8]) -> Result<(), SessionError>;
+    /// Envoie une touche, encodée selon les modes courants du terminal
+    /// (flèches en mode curseur application…). Ne bloque jamais.
+    fn send_key(&mut self, input: &KeyInput) -> Result<(), SessionError>;
     /// Change la taille de la grille et prévient le processus.
     fn resize(&mut self, size: GridSize) -> Result<(), SessionError>;
     /// Copie les lignes visibles et le curseur dans `grid` (redimensionnée
@@ -40,6 +44,9 @@ pub trait TerminalSession: Send {
     /// Le titre demandé par le programme (OSC 0/2), s'il y en a un. Lu
     /// après un [`Notify`].
     fn title(&self) -> Option<String>;
+    /// Arrête le processus (fermeture du panneau). Ne bloque pas : la fin
+    /// est signalée comme d'habitude par [`Notify`] et `exit_status`.
+    fn close(&mut self);
 }
 
 /// Ouvre des sessions.

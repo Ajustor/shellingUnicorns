@@ -6,10 +6,13 @@ use std::sync::Arc;
 use application::errors::SessionError;
 use application::fakes::{CountingNotify, FakeSessionFactory, FakeShellDetector};
 use application::grid::GridBuffer;
+use application::ports::SessionFactory;
 use application::use_cases::open_session::OpenSession;
 use domain::grid::GridSize;
+use domain::keys::{Key, Mods};
 use domain::profile::Profile;
 use domain::session::{should_close, CloseOnExit};
+use domain::vt::KeyInput;
 
 #[test]
 fn une_session_en_memoire_de_bout_en_bout() {
@@ -73,5 +76,32 @@ fn une_session_en_memoire_de_bout_en_bout() {
     assert_eq!(notify.count(), before + 1);
     let status = session.exit_status().expect("un code de sortie");
     assert!(should_close(CloseOnExit::OnSuccess, status));
+    assert_eq!(session.write(b"x"), Err(SessionError::Exited));
+}
+
+#[test]
+fn une_touche_et_la_fermeture_passent_par_la_session() {
+    let mut factory = FakeSessionFactory::default();
+    let notify = Arc::new(CountingNotify::default());
+    let mut session = factory
+        .open(
+            &Profile::new("sh", "/bin/sh"),
+            GridSize { cols: 10, rows: 2 },
+            notify.clone(),
+        )
+        .expect("ouverture");
+    let key = |c: char| KeyInput {
+        key: Key::Char(c),
+        mods: Mods::NONE,
+        text: Some(c.to_string()),
+    };
+    session.send_key(&key('o')).expect("touche");
+    session.send_key(&key('k')).expect("touche");
+    let mut grid = GridBuffer::new(GridSize { cols: 10, rows: 2 });
+    session.snapshot_into(&mut grid);
+    assert_eq!(grid.row_text(0), "ok");
+
+    session.close();
+    assert!(session.exit_status().is_some());
     assert_eq!(session.write(b"x"), Err(SessionError::Exited));
 }
