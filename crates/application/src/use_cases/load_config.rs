@@ -69,7 +69,7 @@ mod tests {
     }
 
     #[test]
-    fn un_fichier_est_valide() {
+    fn un_fichier_lu_est_valide_et_ses_valeurs_fautives_signalees() {
         let loaded = run(FakeConfigStore(Ok(Some(ReadConfig {
             raw: RawConfig {
                 font_size: Some(16.0),
@@ -112,10 +112,7 @@ mod tests {
         assert_eq!(loaded.config, Config::defaults(Platform::Linux));
         assert_eq!(
             loaded.issues,
-            vec![ConfigIssue::new(
-                "config.toml",
-                "config.toml, ligne 3 : valeur attendue"
-            )]
+            vec![ConfigIssue::new("config.toml", "ligne 3 : valeur attendue")]
         );
     }
 }

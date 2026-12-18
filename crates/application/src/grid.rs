@@ -95,6 +95,8 @@ pub struct Cursor {
     pub col: u16,
     pub shape: CursorShape,
     pub visible: bool,
+    /// Le programme demande un curseur clignotant (DECSCUSR, mode 12).
+    pub blinking: bool,
 }
 
 impl Default for Cursor {
@@ -104,6 +106,7 @@ impl Default for Cursor {
             col: 0,
             shape: CursorShape::Block,
             visible: true,
+            blinking: false,
         }
     }
 }
@@ -160,6 +163,21 @@ impl GridBuffer {
         let cols = usize::from(self.size.cols);
         let start = usize::from(row) * cols;
         self.cells.get(start..start + cols)
+    }
+
+    /// Les cellules de la ligne `row`, à remplir d'un bloc (instantané).
+    pub fn row_mut(&mut self, row: u16) -> Option<&mut [Cell]> {
+        if row >= self.size.rows {
+            return None;
+        }
+        let cols = usize::from(self.size.cols);
+        let start = usize::from(row) * cols;
+        self.cells.get_mut(start..start + cols)
+    }
+
+    /// Toutes les cellules, ligne après ligne.
+    pub fn cells(&self) -> &[Cell] {
+        &self.cells
     }
 
     /// Le texte de la ligne `row`, sans les blancs de fin ni la moitié droite
@@ -262,6 +280,33 @@ mod tests {
             cell.flags.insert(CellFlags::WIDE_SPACER);
         }
         assert_eq!(grid.row_text(0), "a漢b");
+    }
+
+    #[test]
+    fn un_curseur_par_defaut_est_visible_et_ne_clignote_pas() {
+        let cursor = Cursor::default();
+        assert!(cursor.visible);
+        assert!(!cursor.blinking);
+    }
+
+    #[test]
+    fn une_ligne_se_modifie_d_un_bloc() {
+        let mut grid = GridBuffer::new(size(3, 2));
+        let row = grid.row_mut(1).expect("ligne de test");
+        assert_eq!(row.len(), 3);
+        row[0].ch = 'a';
+        row[2].ch = 'c';
+        assert_eq!(grid.row_text(1), "a c");
+        assert_eq!(grid.row_text(0), "");
+        assert!(grid.row_mut(2).is_none());
+    }
+
+    #[test]
+    fn toutes_les_cellules_ligne_apres_ligne() {
+        let mut grid = GridBuffer::new(size(2, 2));
+        write(&mut grid, 1, "xy");
+        let chars: String = grid.cells().iter().map(|c| c.ch).collect();
+        assert_eq!(chars, "  xy");
     }
 
     #[test]

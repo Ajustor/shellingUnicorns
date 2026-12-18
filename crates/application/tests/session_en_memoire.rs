@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use application::errors::SessionError;
 use application::fakes::{CountingNotify, FakeSessionFactory, FakeShellDetector};
 use application::grid::GridBuffer;
 use application::use_cases::open_session::OpenSession;
@@ -20,15 +21,12 @@ fn une_session_en_memoire_de_bout_en_bout() {
     ]);
     let notify = Arc::new(CountingNotify::default());
 
-    let opened = match (OpenSession {
+    let opened = OpenSession {
         factory: &mut factory,
         detector: &detector,
-    })
+    }
     .execute(None, size, notify.clone())
-    {
-        Ok(opened) => opened,
-        Err(error) => panic!("la session devait s'ouvrir : {error}"),
-    };
+    .expect("la session devait s'ouvrir");
     assert_eq!(opened.profile.name, "pwsh");
     let mut session = opened.session;
 
@@ -61,15 +59,19 @@ fn une_session_en_memoire_de_bout_en_bout() {
     let handle = factory.last_handle().expect("une session ouverte");
     assert_eq!(handle.size(), larger);
 
-    // Le titre demandé par le programme remonte.
+    // Le titre demandé par le programme remonte, après un notify.
+    let before = notify.count();
     handle.set_title("~/licornes");
+    assert_eq!(notify.count(), before + 1);
     assert_eq!(session.title().as_deref(), Some("~/licornes"));
 
     // Le processus se termine : plus de saisie, et le panneau se ferme
     // selon la règle.
     assert_eq!(session.exit_status(), None);
+    let before = notify.count();
     handle.exit(0);
+    assert_eq!(notify.count(), before + 1);
     let status = session.exit_status().expect("un code de sortie");
     assert!(should_close(CloseOnExit::OnSuccess, status));
-    assert!(session.write(b"x").is_err());
+    assert_eq!(session.write(b"x"), Err(SessionError::Exited));
 }

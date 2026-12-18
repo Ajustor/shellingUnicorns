@@ -12,9 +12,12 @@ use domain::update::Version;
 use crate::errors::{ClipboardError, ConfigError, SessionError, UpdateError};
 use crate::grid::GridBuffer;
 
-/// Prévient la présentation qu'une session a produit quelque chose à
-/// dessiner. Appelé depuis le fil de lecture de la session : doit être
-/// rapide et ne jamais bloquer.
+/// Prévient la présentation qu'une session a changé de façon visible :
+/// nouvelle sortie, fin du processus, nouveau titre. Appelé depuis les fils
+/// de la session après chaque changement, jamais pendant que son verrou
+/// interne est tenu. Doit être rapide, ne jamais bloquer, et regrouper les
+/// appels rapprochés (un drapeau atomique « déjà prévenu », remis à zéro
+/// par la présentation quand elle redessine).
 pub trait Notify: Send + Sync {
     fn notify(&self);
 }
@@ -22,16 +25,20 @@ pub trait Notify: Send + Sync {
 /// Un terminal en cours : un processus derrière un PTY (ou, au jalon 8,
 /// une connexion SSH).
 pub trait TerminalSession: Send {
-    /// Envoie des octets au processus (saisie, collage).
+    /// Envoie des octets au processus (saisie, collage). Ne bloque jamais :
+    /// l'implémentation les confie à un fil d'écriture (un collage long ne
+    /// doit pas figer l'interface).
     fn write(&mut self, bytes: &[u8]) -> Result<(), SessionError>;
     /// Change la taille de la grille et prévient le processus.
     fn resize(&mut self, size: GridSize) -> Result<(), SessionError>;
     /// Copie les lignes visibles et le curseur dans `grid` (redimensionnée
     /// si besoin). Ne garde le verrou interne que le temps de la copie.
     fn snapshot_into(&self, grid: &mut GridBuffer);
-    /// Le code de sortie, une fois le processus terminé.
+    /// Le code de sortie, une fois le processus terminé. Lu après un
+    /// [`Notify`].
     fn exit_status(&self) -> Option<ExitStatus>;
-    /// Le titre demandé par le programme (OSC 0/2), s'il y en a un.
+    /// Le titre demandé par le programme (OSC 0/2), s'il y en a un. Lu
+    /// après un [`Notify`].
     fn title(&self) -> Option<String>;
 }
 
@@ -91,13 +98,31 @@ pub enum Applied {
     OnQuit,
 }
 
+/// Une version téléchargée et vérifiée, à passer à [`Updates::install`] :
+/// on ne peut pas installer sans avoir téléchargé.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Downloaded {
+    release: Release,
+}
+
+impl Downloaded {
+    /// Créé par l'adaptateur une fois le SHA-256 vérifié.
+    pub fn new(release: Release) -> Self {
+        Self { release }
+    }
+
+    pub fn release(&self) -> &Release {
+        &self.release
+    }
+}
+
 /// Le site des versions : ce qui est sorti, son téléchargement (vérifié)
 /// et son installation.
 pub trait Updates: Send {
     /// La version plus récente pour cette plateforme, s'il y en a une.
     fn latest(&mut self) -> Result<Option<Release>, UpdateError>;
-    /// Télécharge `release` et vérifie son SHA-256 ; gardé pour `install`.
-    fn download(&mut self, release: &Release) -> Result<(), UpdateError>;
+    /// Télécharge `release` et vérifie son SHA-256.
+    fn download(&mut self, release: &Release) -> Result<Downloaded, UpdateError>;
     /// Installe ce qui a été téléchargé.
-    fn install(&mut self) -> Result<Applied, UpdateError>;
+    fn install(&mut self, downloaded: Downloaded) -> Result<Applied, UpdateError>;
 }

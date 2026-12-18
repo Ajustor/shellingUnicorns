@@ -1,5 +1,6 @@
 //! Ouvrir une session : choisir le profil, lancer le shell.
 
+use std::fmt;
 use std::sync::Arc;
 
 use domain::grid::GridSize;
@@ -13,6 +14,18 @@ use crate::ports::{Notify, SessionFactory, ShellDetector, TerminalSession};
 pub struct OpenedSession {
     pub profile: Profile,
     pub session: Box<dyn TerminalSession>,
+    /// Le shell préféré de la configuration, quand il n'a pas été trouvé
+    /// (un autre a été ouvert ; la présentation le dit).
+    pub missing_preferred: Option<String>,
+}
+
+impl fmt::Debug for OpenedSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenedSession")
+            .field("profile", &self.profile)
+            .field("missing_preferred", &self.missing_preferred)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Pourquoi aucune session n'a pu s'ouvrir (montré dans le panneau).
@@ -20,10 +33,13 @@ pub struct OpenedSession {
 pub enum OpenError {
     #[error("aucun shell trouvé sur ce système")]
     NoShell,
-    #[error("profil « {profile} » : {source}")]
+    /// La cause est dans le message ; le champ ne s'appelle pas `source`
+    /// pour que thiserror n'en fasse pas aussi `Error::source()` (la cause
+    /// serait écrite deux fois dans une chaîne d'erreurs).
+    #[error("profil « {profile} » : {error}")]
     Spawn {
         profile: String,
-        source: SessionError,
+        error: SessionError,
     },
 }
 
@@ -34,7 +50,8 @@ pub struct OpenSession<'a> {
 
 impl OpenSession<'_> {
     /// Ouvre le profil `preferred` (sinon le premier shell trouvé) à la
-    /// taille `size` ; `notify` sera appelé à chaque nouvelle sortie.
+    /// taille `size` ; `notify` sera appelé à chaque changement visible
+    /// (sortie, fin du processus, titre), voir [`Notify`].
     pub fn execute(
         &mut self,
         preferred: Option<&str>,
@@ -42,18 +59,20 @@ impl OpenSession<'_> {
         notify: Arc<dyn Notify>,
     ) -> Result<OpenedSession, OpenError> {
         let profiles = self.detector.profiles();
-        let profile = pick_profile(&profiles, preferred)
-            .ok_or(OpenError::NoShell)?
-            .profile
-            .clone();
-        let session = self
-            .factory
-            .open(&profile, size, notify)
-            .map_err(|source| OpenError::Spawn {
-                profile: profile.name.clone(),
-                source,
-            })?;
-        Ok(OpenedSession { profile, session })
+        let pick = pick_profile(&profiles, preferred).ok_or(OpenError::NoShell)?;
+        let profile = pick.profile.clone();
+        let session =
+            self.factory
+                .open(&profile, size, notify)
+                .map_err(|error| OpenError::Spawn {
+                    profile: profile.name.clone(),
+                    error,
+                })?;
+        Ok(OpenedSession {
+            profile,
+            session,
+            missing_preferred: pick.missing_preferred,
+        })
     }
 }
 
@@ -86,23 +105,49 @@ mod tests {
     #[test]
     fn le_premier_shell_par_defaut() {
         let mut factory = FakeSessionFactory::default();
-        let opened = open(&mut factory, &detector(), None);
-        assert!(matches!(&opened, Ok(o) if o.profile.name == "pwsh"));
+        let opened = open(&mut factory, &detector(), None).expect("une session ouverte");
+        assert_eq!(opened.profile.name, "pwsh");
+        assert_eq!(opened.missing_preferred, None);
         assert_eq!(factory.opened(), &[("pwsh".to_string(), SIZE)]);
     }
 
     #[test]
     fn le_shell_prefere_s_il_existe() {
         let mut factory = FakeSessionFactory::default();
-        let opened = open(&mut factory, &detector(), Some("cmd"));
-        assert!(matches!(&opened, Ok(o) if o.profile.name == "cmd"));
+        let opened = open(&mut factory, &detector(), Some("cmd")).expect("une session ouverte");
+        assert_eq!(opened.profile.name, "cmd");
+        assert_eq!(opened.missing_preferred, None);
+        assert_eq!(factory.opened(), &[("cmd".to_string(), SIZE)]);
+    }
+
+    #[test]
+    fn un_shell_prefere_absent_ouvre_le_premier_et_le_dit() {
+        let mut factory = FakeSessionFactory::default();
+        let opened = open(&mut factory, &detector(), Some("zsh")).expect("une session ouverte");
+        assert_eq!(opened.profile.name, "pwsh");
+        assert_eq!(opened.missing_preferred.as_deref(), Some("zsh"));
+        assert_eq!(factory.opened(), &[("pwsh".to_string(), SIZE)]);
+    }
+
+    #[test]
+    fn une_session_ouverte_se_decrit_sans_la_session() {
+        let mut factory = FakeSessionFactory::default();
+        let opened = open(&mut factory, &detector(), Some("zsh")).expect("une session ouverte");
+        let text = format!("{opened:?}");
+        assert!(
+            text.starts_with("OpenedSession { profile: Profile {"),
+            "{text}"
+        );
+        assert!(text.contains(r#"missing_preferred: Some("zsh")"#), "{text}");
+        assert!(!text.contains("session:"), "{text}");
     }
 
     #[test]
     fn sans_shell_on_le_dit() {
         let mut factory = FakeSessionFactory::default();
-        let opened = open(&mut factory, &FakeShellDetector::default(), None);
-        assert!(matches!(opened, Err(OpenError::NoShell)));
+        let error = open(&mut factory, &FakeShellDetector::default(), None)
+            .expect_err("aucun shell à ouvrir");
+        assert_eq!(error, OpenError::NoShell);
         assert!(factory.opened().is_empty());
     }
 
@@ -111,18 +156,26 @@ mod tests {
         // Les champs `opened` et `handles` sont privés à `fakes` : pas de
         // `..Default::default()` ici, on modifie le champ public après coup.
         let mut factory = FakeSessionFactory::default();
-        factory.refuse = Some(SessionError::Spawn {
+        let refused = SessionError::Spawn {
             program: "pwsh.exe".into(),
             reason: "introuvable".into(),
-        });
-        let error = match open(&mut factory, &detector(), None) {
-            Err(error) => error,
-            Ok(_) => panic!("la session n'aurait pas dû s'ouvrir"),
         };
+        factory.refuse = Some(refused.clone());
+        let error =
+            open(&mut factory, &detector(), None).expect_err("la session n'aurait pas dû s'ouvrir");
+        assert_eq!(
+            error,
+            OpenError::Spawn {
+                profile: "pwsh".into(),
+                error: refused
+            }
+        );
         assert_eq!(
             error.to_string(),
             "profil « pwsh » : impossible de lancer « pwsh.exe » : introuvable"
         );
+        // La cause est dans le message : pas de `source()` qui la répéterait.
+        assert!(std::error::Error::source(&error).is_none());
         assert_eq!(
             OpenError::NoShell.to_string(),
             "aucun shell trouvé sur ce système"

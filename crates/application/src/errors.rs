@@ -13,12 +13,14 @@ pub enum SessionError {
     Exited,
 }
 
-/// config.toml illisible : l'app démarre alors avec les défauts.
+/// config.toml illisible : l'app démarre alors avec les défauts. Les
+/// messages ne nomment pas le fichier : `LoadConfig` les range sous la clé
+/// « config.toml ».
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConfigError {
-    #[error("config.toml illisible : {0}")]
+    #[error("illisible : {0}")]
     Io(String),
-    #[error("config.toml, ligne {line} : {message}")]
+    #[error("ligne {line} : {message}")]
     Parse { line: usize, message: String },
 }
 

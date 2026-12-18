@@ -1,6 +1,7 @@
 //! Faux en mémoire de chaque port. Un faux qui note ce qu'on lui demande
 //! rend un [`Log`], gardé par le test une fois le faux déplacé.
 
+use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -11,8 +12,8 @@ use domain::session::ExitStatus;
 use crate::errors::{ClipboardError, ConfigError, SessionError, UpdateError};
 use crate::grid::GridBuffer;
 use crate::ports::{
-    Applied, Clipboard, ConfigStore, Notify, ReadConfig, Release, SessionFactory, ShellDetector,
-    TerminalSession, Updates,
+    Applied, Clipboard, ConfigStore, Downloaded, Notify, ReadConfig, Release, SessionFactory,
+    ShellDetector, TerminalSession, Updates,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -72,22 +73,35 @@ struct Screen {
 }
 
 /// La poignée d'une fausse session, gardée par le test.
-#[derive(Debug, Clone)]
-pub struct FakeSessionHandle(Arc<Mutex<Screen>>);
+#[derive(Clone)]
+pub struct FakeSessionHandle {
+    screen: Arc<Mutex<Screen>>,
+    notify: Arc<dyn Notify>,
+}
+
+impl fmt::Debug for FakeSessionHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeSessionHandle")
+            .field("screen", &self.screen)
+            .finish_non_exhaustive()
+    }
+}
 
 impl FakeSessionHandle {
-    /// Termine le processus avec `code`.
+    /// Termine le processus avec `code`, puis prévient (verrou relâché).
     pub fn exit(&self, code: i32) {
-        lock(&self.0).exit = Some(ExitStatus { code: Some(code) });
+        lock(&self.screen).exit = Some(ExitStatus { code: Some(code) });
+        self.notify.notify();
     }
 
-    /// Le programme demande ce titre.
+    /// Le programme demande ce titre, puis prévient (verrou relâché).
     pub fn set_title(&self, title: &str) {
-        lock(&self.0).title = Some(title.to_string());
+        lock(&self.screen).title = Some(title.to_string());
+        self.notify.notify();
     }
 
     pub fn size(&self) -> GridSize {
-        lock(&self.0).size
+        lock(&self.screen).size
     }
 }
 
@@ -205,7 +219,10 @@ impl SessionFactory for FakeSessionFactory {
             title: None,
         }));
         self.opened.push((profile.name.clone(), size));
-        self.handles.push(FakeSessionHandle(Arc::clone(&screen)));
+        self.handles.push(FakeSessionHandle {
+            screen: Arc::clone(&screen),
+            notify: Arc::clone(&notify),
+        });
         Ok(Box::new(FakeSession { screen, notify }))
     }
 }
@@ -260,14 +277,17 @@ impl Clipboard for FakeClipboard {
 pub enum UpdateCall {
     Latest,
     Download(Release),
-    Install,
+    /// L'installation, avec la version du jeton reçu.
+    Install(Release),
 }
 
-/// Un site des versions avec une version (ou aucune) ; le téléchargement
-/// peut être refusé.
+/// Un site des versions avec une version (ou aucune) ; chaque étape peut
+/// échouer.
 pub struct FakeUpdates {
     release: Option<Release>,
+    pub refuse_latest: Option<UpdateError>,
     pub refuse_download: Option<UpdateError>,
+    pub refuse_install: Option<UpdateError>,
     pub applied: Applied,
     calls: Log<UpdateCall>,
 }
@@ -278,7 +298,9 @@ impl FakeUpdates {
         (
             Self {
                 release,
+                refuse_latest: None,
                 refuse_download: None,
+                refuse_install: None,
                 applied: Applied::NextLaunch,
                 calls: calls.clone(),
             },
@@ -290,19 +312,26 @@ impl FakeUpdates {
 impl Updates for FakeUpdates {
     fn latest(&mut self) -> Result<Option<Release>, UpdateError> {
         self.calls.push(UpdateCall::Latest);
-        Ok(self.release.clone())
-    }
-
-    fn download(&mut self, release: &Release) -> Result<(), UpdateError> {
-        self.calls.push(UpdateCall::Download(release.clone()));
-        match &self.refuse_download {
+        match &self.refuse_latest {
             Some(error) => Err(error.clone()),
-            None => Ok(()),
+            None => Ok(self.release.clone()),
         }
     }
 
-    fn install(&mut self) -> Result<Applied, UpdateError> {
-        self.calls.push(UpdateCall::Install);
-        Ok(self.applied)
+    fn download(&mut self, release: &Release) -> Result<Downloaded, UpdateError> {
+        self.calls.push(UpdateCall::Download(release.clone()));
+        match &self.refuse_download {
+            Some(error) => Err(error.clone()),
+            None => Ok(Downloaded::new(release.clone())),
+        }
+    }
+
+    fn install(&mut self, downloaded: Downloaded) -> Result<Applied, UpdateError> {
+        self.calls
+            .push(UpdateCall::Install(downloaded.release().clone()));
+        match &self.refuse_install {
+            Some(error) => Err(error.clone()),
+            None => Ok(self.applied),
+        }
     }
 }
