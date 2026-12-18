@@ -20,7 +20,7 @@ use crate::atlas::GlyphAtlas;
 use crate::font::{Rasterizer, EMBEDDED};
 use crate::gpu::{Acquired, Gpu};
 use crate::grid_renderer::GridRenderer;
-use crate::instances::{build_instances, Frame, Instance};
+use crate::instances::{build_with_retry, Frame, Instance};
 use crate::palette::TermPalette;
 use crate::{chrome, demo, PresentationError};
 
@@ -33,7 +33,8 @@ const DEFAULT_REFRESH_MILLIHERTZ: u32 = 60_000;
 /// Taille de la police du terminal, en points.
 const FONT_POINTS: f32 = 13.0;
 
-/// Côté de l'atlas des glyphes au départ et au plus, en pixels.
+/// Côté de l'atlas des glyphes au départ et au plus, en pixels (au plus
+/// aussi la plus grande texture du GPU).
 const ATLAS_SIZE: u32 = 1024;
 const ATLAS_MAX_SIZE: u32 = 2048;
 
@@ -72,6 +73,8 @@ struct Running {
     /// La police à la taille de l'écran actuel.
     rasterizer: Rasterizer,
     atlas: GlyphAtlas,
+    /// Côté maximal de l'atlas : `ATLAS_MAX_SIZE` ou la limite du GPU.
+    atlas_max: u32,
     palette: TermPalette,
     grid_renderer: GridRenderer,
     /// La grille affichée (démonstration jusqu'au jalon 3c).
@@ -218,7 +221,9 @@ impl Running {
         let monitor = window.current_monitor();
         let frame_interval = frame_interval(monitor.as_ref());
         let rasterizer = Rasterizer::new(EMBEDDED, font_pixels(window.scale_factor()))?;
-        let grid_renderer = GridRenderer::new(&gpu.device, gpu.config.format, ATLAS_SIZE);
+        let atlas_max = ATLAS_MAX_SIZE.min(gpu.device.limits().max_texture_dimension_2d);
+        let atlas = GlyphAtlas::new(ATLAS_SIZE, atlas_max);
+        let grid_renderer = GridRenderer::new(&gpu.device, gpu.config.format, atlas.size());
 
         Ok(Self {
             window,
@@ -231,7 +236,8 @@ impl Running {
             last_frame: None,
             frames: 0,
             rasterizer,
-            atlas: GlyphAtlas::new(ATLAS_SIZE, ATLAS_MAX_SIZE),
+            atlas,
+            atlas_max,
             palette: TermPalette::new(&Theme::unicorns()),
             grid_renderer,
             grid: GridBuffer::new(GridSize::MIN),
@@ -245,7 +251,7 @@ impl Running {
         match Rasterizer::new(EMBEDDED, font_pixels(scale_factor)) {
             Ok(rasterizer) => {
                 self.rasterizer = rasterizer;
-                self.atlas = GlyphAtlas::new(ATLAS_SIZE, ATLAS_MAX_SIZE);
+                self.atlas = GlyphAtlas::new(ATLAS_SIZE, self.atlas_max);
             }
             Err(error) => log::error!("police à l'échelle {scale_factor} : {error}"),
         }
@@ -356,28 +362,13 @@ impl Running {
         };
         let rasterizer = &mut self.rasterizer;
         let mut raster = |ch, style| rasterizer.rasterize(ch, style);
-        // L'atlas a grandi ou s'est vidé : une seconde passe range tout.
-        let built = build_instances(
+        build_with_retry(
             &self.grid,
             &frame,
             &mut self.atlas,
             &mut raster,
             &mut self.instances,
-        )
-        .or_else(|_| {
-            build_instances(
-                &self.grid,
-                &frame,
-                &mut self.atlas,
-                &mut raster,
-                &mut self.instances,
-            )
-        });
-        if built.is_err() {
-            // Les quads restants pointent vers des emplacements périmés.
-            log::warn!("atlas des glyphes trop petit pour la grille");
-            self.instances.clear();
-        }
+        );
         let uploads = self.atlas.take_uploads();
         self.grid_renderer.prepare(
             &self.gpu.device,

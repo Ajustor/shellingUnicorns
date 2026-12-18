@@ -71,6 +71,15 @@ présentation).
   `paste = "Ctrl+Shift+C"` reprend le seul raccourci de copy).
 - Comparer les noms (profils, thèmes) de la même façon partout.
 
+## Rendu de la grille (jalon 4)
+
+Relevé à la revue du 3b.
+
+- Atlas des glyphes : plein à sa taille maximale (2048 px, ou la limite du
+  GPU), il refuse les nouveaux glyphes (non dessinés, un avertissement par
+  atlas). Ajouter une éviction LRU (par image d'utilisation) pour que les
+  glyphes rares laissent la place.
+
 ## Branchement (jalon 3c)
 
 Relevé à la revue du 3a, à traiter en branchant clavier, fenêtre et session.

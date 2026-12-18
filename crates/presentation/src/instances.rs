@@ -34,8 +34,8 @@ pub struct Frame<'a> {
     pub palette: &'a TermPalette,
 }
 
-/// L'atlas a dû grandir ou se vider pendant la construction : les
-/// instances sont périmées, recommencer (une fois suffit).
+/// L'atlas a dû grandir pendant la construction : les instances sont
+/// périmées, recommencer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AtlasChanged;
 
@@ -47,6 +47,29 @@ fn solid(pos: [f32; 2], size: [f32; 2], color: [f32; 4]) -> Instance {
         color,
         kind: KIND_SOLID,
     }
+}
+
+/// Construit les quads de `grid` dans `out`, en recommençant tant que
+/// l'atlas grandit. Chaque croissance double sa taille jusqu'au maximum,
+/// donc le nombre de passes est borné ; au-delà de `MAX_PASSES` (jamais
+/// atteint en pratique), `out` est vidé plutôt que de montrer des
+/// emplacements périmés.
+pub fn build_with_retry(
+    grid: &GridBuffer,
+    frame: &Frame<'_>,
+    atlas: &mut GlyphAtlas,
+    raster: &mut dyn FnMut(char, GlyphStyle) -> Option<RasterGlyph>,
+    out: &mut Vec<Instance>,
+) {
+    /// Plus de doublements qu'il n'en faut pour passer de 1 px à `u32::MAX`.
+    const MAX_PASSES: u32 = 33;
+    for _ in 0..MAX_PASSES {
+        if build_instances(grid, frame, atlas, raster, out).is_ok() {
+            return;
+        }
+    }
+    log::warn!("atlas des glyphes : la grille n'a pas pu être construite");
+    out.clear();
 }
 
 /// Construit les quads de `grid` dans `out` (vidé d'abord), dans l'ordre de
@@ -160,8 +183,9 @@ pub fn build_instances(
             let key = GlyphKey { ch: cell.ch, style };
             let slot = match atlas.get_or_insert(key, || raster(cell.ch, style)) {
                 Lookup::Found(Some(slot)) => slot,
-                Lookup::Found(None) => continue,
-                Lookup::Grown | Lookup::Cleared => return Err(AtlasChanged),
+                // Atlas plein : ce glyphe reste sans dessin, le reste suit.
+                Lookup::Found(None) | Lookup::Full => continue,
+                Lookup::Grown => return Err(AtlasChanged),
             };
             // Le glyphe, découpé au rectangle de sa cellule.
             let gx = x0 + slot.left as f32;
@@ -388,5 +412,46 @@ mod tests {
         let palette = TermPalette::new(&Theme::unicorns());
         let out = build(&grid(3, 1, "abc"));
         assert!(out.iter().all(|i| i.color != palette.cursor()));
+    }
+
+    #[test]
+    fn un_atlas_qui_deborde_garde_les_glyphes_ranges_sans_recommencer() {
+        // 100 caractères différents ; l'atlas (32 → 64 px) n'en tient
+        // qu'une partie.
+        let mut g = GridBuffer::new(GridSize { cols: 10, rows: 10 });
+        for i in 0..100_u16 {
+            let ch = char::from_u32(0x4E00 + u32::from(i)).expect("caractère");
+            g.cell_mut(i / 10, i % 10).expect("cellule").ch = ch;
+        }
+        g.cursor.visible = false;
+        let palette = TermPalette::new(&Theme::unicorns());
+        let frame = Frame {
+            origin: ORIGIN,
+            metrics: M,
+            palette: &palette,
+        };
+        let mut atlas = GlyphAtlas::new(32, 64);
+        let calls = std::cell::Cell::new(0_u32);
+        let mut raster = |ch, style| {
+            calls.set(calls.get() + 1);
+            fake(ch, style)
+        };
+
+        let mut first = Vec::new();
+        build_with_retry(&g, &frame, &mut atlas, &mut raster, &mut first);
+        assert_eq!(atlas.size(), 64, "grandi une fois jusqu'au maximum");
+        let drawn = kinds(&first, KIND_GLYPH).len();
+        assert!(drawn > 0 && drawn < 100, "{drawn} glyphes dessinés");
+        // Une passe avant la croissance, une après : chaque caractère est
+        // rastérisé au plus deux fois.
+        assert!(calls.get() <= 200, "{} rastérisations", calls.get());
+
+        // L'image suivante : les mêmes quads, sans vider l'atlas ni rien
+        // rastériser de nouveau.
+        let before = calls.get();
+        let mut second = Vec::new();
+        build_with_retry(&g, &frame, &mut atlas, &mut raster, &mut second);
+        assert_eq!(second, first);
+        assert_eq!(calls.get(), before);
     }
 }

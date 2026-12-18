@@ -1,7 +1,7 @@
 //! L'atlas des glyphes, côté CPU : où chaque glyphe est rangé dans la
 //! texture, et ce qu'il reste à téléverser.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use etagere::{size2, AtlasAllocator};
 
@@ -43,17 +43,22 @@ pub enum Lookup {
     Found(Option<AtlasSlot>),
     /// L'atlas a grandi : texture à recréer, image à recommencer.
     Grown,
-    /// L'atlas était plein et a été vidé : image à recommencer.
-    Cleared,
+    /// L'atlas est plein à sa taille maximale : ce glyphe n'est pas dessiné
+    /// (les autres restent à leur place ; éviction au jalon 4).
+    Full,
 }
 
 /// Les emplacements des glyphes dans une texture `R8Unorm` carrée, qui
-/// grandit une fois jusqu'à `max_size` puis se vide quand elle est pleine.
+/// grandit par doublement jusqu'à `max_size`. Pleine à cette taille, elle
+/// refuse les nouveaux glyphes sans se vider : on ne la vide qu'en
+/// changeant de taille de police (nouvel atlas).
 pub struct GlyphAtlas {
     allocator: AtlasAllocator,
     size: u32,
     max_size: u32,
     slots: HashMap<GlyphKey, Option<AtlasSlot>>,
+    /// Les glyphes refusés, atlas plein : rastérisés une seule fois.
+    refused: HashSet<GlyphKey>,
     uploads: Vec<Upload>,
 }
 
@@ -62,12 +67,16 @@ pub struct GlyphAtlas {
 const PADDING: u32 = 1;
 
 impl GlyphAtlas {
+    /// Un atlas de `size` px de côté, qui peut grandir jusqu'à `max_size`
+    /// (`size` est ramené à `max_size` s'il le dépasse).
     pub fn new(size: u32, max_size: u32) -> Self {
+        let size = size.min(max_size).max(1);
         Self {
             allocator: AtlasAllocator::new(size2(side(size), side(size))),
             size,
             max_size: max_size.max(size),
             slots: HashMap::new(),
+            refused: HashSet::new(),
             uploads: Vec::new(),
         }
     }
@@ -78,8 +87,8 @@ impl GlyphAtlas {
     }
 
     /// Le glyphe `key`, rastérisé par `raster` la première fois.
-    /// `Grown` et `Cleared` : tous les emplacements donnés avant sont
-    /// périmés, et `key` n'est pas rangé.
+    /// `Grown` : tous les emplacements donnés avant sont périmés, et `key`
+    /// n'est pas rangé. `Full` : `key` n'a pas de place (et n'en aura pas).
     pub fn get_or_insert(
         &mut self,
         key: GlyphKey,
@@ -87,6 +96,9 @@ impl GlyphAtlas {
     ) -> Lookup {
         if let Some(slot) = self.slots.get(&key) {
             return Lookup::Found(*slot);
+        }
+        if self.refused.contains(&key) {
+            return Lookup::Full;
         }
         let Some(glyph) = raster() else {
             self.slots.insert(key, None);
@@ -119,12 +131,21 @@ impl GlyphAtlas {
             }
             None if self.size < self.max_size => {
                 self.size = self.size.saturating_mul(2).min(self.max_size);
-                self.reset();
+                self.allocator = AtlasAllocator::new(size2(side(self.size), side(self.size)));
+                self.slots.clear();
+                self.refused.clear();
+                self.uploads.clear();
                 Lookup::Grown
             }
             None => {
-                self.reset();
-                Lookup::Cleared
+                if self.refused.is_empty() {
+                    log::warn!(
+                        "atlas des glyphes plein ({0} × {0} px) : des caractères ne seront pas dessinés",
+                        self.size
+                    );
+                }
+                self.refused.insert(key);
+                Lookup::Full
             }
         }
     }
@@ -132,12 +153,6 @@ impl GlyphAtlas {
     /// Les masques à téléverser depuis le dernier appel.
     pub fn take_uploads(&mut self) -> Vec<Upload> {
         std::mem::take(&mut self.uploads)
-    }
-
-    fn reset(&mut self) {
-        self.allocator = AtlasAllocator::new(size2(side(self.size), side(self.size)));
-        self.slots.clear();
-        self.uploads.clear();
     }
 }
 
@@ -235,27 +250,60 @@ mod tests {
         }
     }
 
-    #[test]
-    fn plein_il_grandit_puis_il_se_vide() {
-        let mut atlas = GlyphAtlas::new(64, 128);
+    /// Remplit un atlas 64 → 128 de glyphes 30×30 (32×32 avec la marge) :
+    /// rend les emplacements gardés après la croissance et le premier
+    /// caractère refusé.
+    fn fill(atlas: &mut GlyphAtlas) -> (Vec<(GlyphKey, AtlasSlot)>, Option<GlyphKey>, bool) {
+        let mut placed = Vec::new();
         let mut grew = false;
-        let mut cleared = false;
+        let mut refused = None;
         for i in 0..200_u32 {
-            let ch = char::from_u32(0x4E00 + i).expect("caractère");
-            match atlas.get_or_insert(key(ch), || Some(glyph(30, 30))) {
-                Lookup::Found(_) => {}
+            let k = key(char::from_u32(0x4E00 + i).expect("caractère"));
+            match atlas.get_or_insert(k, || Some(glyph(30, 30))) {
+                Lookup::Found(Some(slot)) => placed.push((k, slot)),
+                Lookup::Found(None) => {}
                 Lookup::Grown => {
                     grew = true;
-                    assert_eq!(atlas.size(), 128);
+                    placed.clear();
                 }
-                Lookup::Cleared => {
-                    cleared = true;
-                    break;
+                Lookup::Full => {
+                    refused.get_or_insert(k);
                 }
             }
         }
-        assert!(grew && cleared);
+        (placed, refused, grew)
+    }
+
+    #[test]
+    fn plein_il_grandit_une_fois_puis_refuse_sans_se_vider() {
+        let mut atlas = GlyphAtlas::new(64, 128);
+        let (placed, refused, grew) = fill(&mut atlas);
+        assert!(grew);
+        assert!(refused.is_some(), "l'atlas plein refuse");
         assert_eq!(atlas.size(), 128);
-        assert!(atlas.take_uploads().is_empty());
+        assert!(!placed.is_empty());
+        // Rien n'est vidé : les glyphes rangés restent à leur place, sans
+        // nouvelle rastérisation, et leurs masques sont encore à téléverser.
+        for (k, slot) in &placed {
+            let again = atlas.get_or_insert(*k, || panic!("déjà rangé : {k:?}"));
+            assert_eq!(again, Lookup::Found(Some(*slot)));
+        }
+        assert_eq!(atlas.take_uploads().len(), placed.len());
+    }
+
+    #[test]
+    fn un_glyphe_refuse_n_est_pas_rasterise_de_nouveau() {
+        let mut atlas = GlyphAtlas::new(64, 128);
+        let (_, refused, _) = fill(&mut atlas);
+        let refused = refused.expect("un refus");
+        let mut calls = 0;
+        for _ in 0..3 {
+            let found = atlas.get_or_insert(refused, || {
+                calls += 1;
+                Some(glyph(30, 30))
+            });
+            assert_eq!(found, Lookup::Full);
+        }
+        assert_eq!(calls, 0);
     }
 }
