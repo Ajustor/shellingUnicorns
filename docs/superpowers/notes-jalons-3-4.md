@@ -216,3 +216,10 @@ Relevé à la revue du 4a (pour plus tard) :
 - GPU sous Windows : un Vulkan logiciel (llvmpipe, SwiftShader, Dozen)
   peut passer devant un DX12 matériel ; écarter les adaptateurs
   `DeviceType::Cpu` (et Dozen) avant de retenir Vulkan.
+
+## Jalon 4c (réglages)
+
+- Poids du texte : la couverture des glyphes passe par `TEXT_GAMMA`
+  (1,8, `grid_renderer.rs`), choisi par l'utilisateur contre Windows
+  Terminal avec une police de 12 points. En faire un réglage (par exemple
+  `font.gamma`), lu comme `font.size`.
