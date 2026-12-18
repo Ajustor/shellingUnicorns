@@ -19,21 +19,21 @@ pub enum GpuError {
     Unsupported,
 }
 
-/// Les backends essayés d'abord, sauf `WGPU_BACKEND` (qui l'emporte).
-/// Sous Windows, Vulkan seul : initialiser tous les backends (DX12 et
-/// OpenGL en plus) coûtait 300 à 400 ms au démarrage, et la fenêtre
-/// s'affiche environ 190 ms plus tôt qu'avec DX12 seul, dont la
-/// compilation des shaders (FXC) coûte 250 ms (médianes de 6 lancements
-/// entrelacés, AMD 780M, 18/12/2026). Sans Vulkan, repli sur tous les
-/// backends. Ailleurs, les backends par défaut.
-fn preferred_backends() -> wgpu::Backends {
-    let default = if cfg!(windows) {
-        wgpu::Backends::VULKAN
-    } else {
-        wgpu::Backends::default()
-    };
-    default.with_env()
-}
+/// Les backends essayés dans l'ordre, sans `WGPU_BACKEND`. Sous Windows,
+/// Vulkan d'abord et seul : initialiser tous les backends (DX12 et OpenGL
+/// en plus) coûtait 300 à 400 ms au démarrage, et la fenêtre s'affiche
+/// environ 190 ms plus tôt qu'avec DX12 seul, dont la compilation des
+/// shaders (FXC) coûte 250 ms (médianes de 6 lancements entrelacés, AMD
+/// 780M, 18/12/2026). Puis DX12, puis OpenGL. Ailleurs, les backends par
+/// défaut.
+#[cfg(windows)]
+const BACKEND_ORDER: &[wgpu::Backends] = &[
+    wgpu::Backends::VULKAN,
+    wgpu::Backends::DX12,
+    wgpu::Backends::GL,
+];
+#[cfg(not(windows))]
+const BACKEND_ORDER: &[wgpu::Backends] = &[wgpu::Backends::all()];
 
 /// L'instance, la surface de `window` et un adaptateur qui la prend en
 /// charge, sur `backends`.
@@ -87,18 +87,39 @@ impl Gpu {
     /// Ouvre le GPU pour `window` et configure sa surface à la taille de la
     /// fenêtre. Mode de présentation : `Mailbox` si disponible (latence
     /// faible sans déchirure), sinon `Fifo` (toujours disponible).
+    ///
+    /// `WGPU_BACKEND`, s'il est donné, est suivi strictement (son erreur est
+    /// rendue telle quelle). Sinon, les backends de [`BACKEND_ORDER`] sont
+    /// essayés l'un après l'autre, chaque essai allant jusqu'à la surface
+    /// configurée.
     pub fn new(window: Arc<Window>, steps: &mut Steps) -> Result<Self, GpuError> {
-        let size = window.inner_size();
-        let preferred = preferred_backends();
-        let (instance, surface, adapter) = match open_adapter(&window, preferred, steps) {
-            Ok(opened) => opened,
-            // Sans adaptateur sur le backend préféré : tous les backends.
-            Err(error) if preferred != wgpu::Backends::all() => {
-                log::warn!("backend {preferred:?} : {error} ; essai de tous les backends");
-                open_adapter(&window, wgpu::Backends::all(), steps)?
+        if let Some(backends) = wgpu::Backends::from_env() {
+            return Self::try_open(&window, backends, steps);
+        }
+        let mut last = GpuError::Unsupported;
+        for &backends in BACKEND_ORDER {
+            match Self::try_open(&window, backends, steps) {
+                Ok(gpu) => return Ok(gpu),
+                Err(error) => {
+                    log::warn!("GPU {backends:?} : {error}");
+                    last = error;
+                }
             }
-            Err(error) => return Err(error),
-        };
+        }
+        Err(last)
+    }
+
+    /// Ouvre tout le GPU sur `backends` : instance, surface, adaptateur,
+    /// device et surface configurée. Rien n'est gardé d'un essai raté (une
+    /// seule surface par fenêtre sur certains backends).
+    fn try_open(
+        window: &Arc<Window>,
+        backends: wgpu::Backends,
+        steps: &mut Steps,
+    ) -> Result<Self, GpuError> {
+        let window = Arc::clone(window);
+        let size = window.inner_size();
+        let (instance, surface, adapter) = open_adapter(&window, backends, steps)?;
         log::info!("adaptateur GPU : {:?}", adapter.get_info());
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
