@@ -49,40 +49,79 @@ fn solid(pos: [f32; 2], size: [f32; 2], color: [f32; 4]) -> Instance {
     }
 }
 
-/// Construit les quads de `grid` dans `out`, en recommençant tant que
-/// l'atlas grandit. Chaque croissance double sa taille jusqu'au maximum,
-/// donc le nombre de passes est borné ; au-delà de `MAX_PASSES` (jamais
-/// atteint en pratique), `out` est vidé plutôt que de montrer des
-/// emplacements périmés.
-pub fn build_with_retry(
-    grid: &GridBuffer,
-    frame: &Frame<'_>,
-    atlas: &mut GlyphAtlas,
-    raster: &mut dyn FnMut(char, GlyphStyle) -> Option<RasterGlyph>,
-    out: &mut Vec<Instance>,
-) {
-    /// Plus de doublements qu'il n'en faut pour passer de 1 px à `u32::MAX`.
-    const MAX_PASSES: u32 = 33;
-    for _ in 0..MAX_PASSES {
-        if build_instances(grid, frame, atlas, raster, out).is_ok() {
-            return;
-        }
+/// Les quads d'une image, et un tampon de travail : gardés d'une image à
+/// l'autre, ils ne sont réalloués que pour grandir.
+#[derive(Debug, Default)]
+pub struct Quads {
+    quads: Vec<Instance>,
+    /// Soulignés et barrés, dessinés après tous les glyphes.
+    decorations: Vec<Instance>,
+}
+
+impl Quads {
+    /// Les quads de la dernière construction, dans l'ordre de dessin.
+    pub fn as_slice(&self) -> &[Instance] {
+        &self.quads
     }
-    log::warn!("atlas des glyphes : la grille n'a pas pu être construite");
-    out.clear();
+
+    /// Construit les quads de `grid`, en recommençant tant que l'atlas
+    /// grandit. Chaque croissance double sa taille jusqu'au maximum, donc
+    /// le nombre de passes est borné ; au-delà de `MAX_PASSES` (jamais
+    /// atteint en pratique), rien n'est dessiné plutôt que des
+    /// emplacements périmés.
+    pub fn build_with_retry(
+        &mut self,
+        grid: &GridBuffer,
+        frame: &Frame<'_>,
+        atlas: &mut GlyphAtlas,
+        raster: &mut dyn FnMut(char, GlyphStyle) -> Option<RasterGlyph>,
+    ) {
+        /// Plus de doublements qu'il n'en faut pour passer de 1 px à
+        /// `u32::MAX`.
+        const MAX_PASSES: u32 = 33;
+        for _ in 0..MAX_PASSES {
+            if self.build(grid, frame, atlas, raster).is_ok() {
+                return;
+            }
+        }
+        log::warn!("atlas des glyphes : la grille n'a pas pu être construite");
+        self.quads.clear();
+    }
+
+    /// Une passe de construction ; `AtlasChanged` si l'atlas a grandi
+    /// entre-temps (quads périmés).
+    pub fn build(
+        &mut self,
+        grid: &GridBuffer,
+        frame: &Frame<'_>,
+        atlas: &mut GlyphAtlas,
+        raster: &mut dyn FnMut(char, GlyphStyle) -> Option<RasterGlyph>,
+    ) -> Result<(), AtlasChanged> {
+        build_instances(
+            grid,
+            frame,
+            atlas,
+            raster,
+            &mut self.quads,
+            &mut self.decorations,
+        )
+    }
 }
 
 /// Construit les quads de `grid` dans `out` (vidé d'abord), dans l'ordre de
 /// dessin : fond de la zone, fonds des cellules (fusionnés par suites),
 /// curseur bloc, glyphes, soulignés et barrés, curseurs barre et souligné.
-pub fn build_instances(
+/// `decorations` est un tampon de travail.
+fn build_instances(
     grid: &GridBuffer,
     frame: &Frame<'_>,
     atlas: &mut GlyphAtlas,
     raster: &mut dyn FnMut(char, GlyphStyle) -> Option<RasterGlyph>,
     out: &mut Vec<Instance>,
+    decorations: &mut Vec<Instance>,
 ) -> Result<(), AtlasChanged> {
     out.clear();
+    decorations.clear();
     let m = frame.metrics;
     let size = grid.size();
     let [ox, oy] = frame.origin;
@@ -154,7 +193,6 @@ pub fn build_instances(
     }
 
     // Glyphes, puis décorations.
-    let mut decorations = Vec::new();
     for row in 0..size.rows {
         let Some(cells) = grid.row(row) else { continue };
         for (col, cell) in (0..size.cols).zip(cells) {
@@ -214,7 +252,8 @@ pub fn build_instances(
             });
         }
     }
-    out.append(&mut decorations);
+    // `append` vide le tampon sans lui rendre sa mémoire.
+    out.append(decorations);
 
     if cursor_visible && !block {
         let (x, y) = (cell_x(cursor.col), cell_y(cursor.row));
@@ -283,14 +322,16 @@ mod tests {
     /// Les quads, et l'atlas où leurs glyphes sont rangés.
     fn build_with_atlas(grid: &GridBuffer) -> (Vec<Instance>, GlyphAtlas) {
         let mut atlas = GlyphAtlas::new(512, 512);
-        let mut out = Vec::new();
+        let mut quads = Quads::default();
         let frame = Frame {
             origin: ORIGIN,
             metrics: M,
             palette: &TermPalette::new(&Theme::unicorns()),
         };
-        build_instances(grid, &frame, &mut atlas, &mut fake, &mut out).expect("l'atlas suffit");
-        (out, atlas)
+        quads
+            .build(grid, &frame, &mut atlas, &mut fake)
+            .expect("l'atlas suffit");
+        (quads.as_slice().to_vec(), atlas)
     }
 
     fn kinds(out: &[Instance], kind: u32) -> Vec<&Instance> {
@@ -501,8 +542,9 @@ mod tests {
             fake(ch, style)
         };
 
-        let mut first = Vec::new();
-        build_with_retry(&g, &frame, &mut atlas, &mut raster, &mut first);
+        let mut quads = Quads::default();
+        quads.build_with_retry(&g, &frame, &mut atlas, &mut raster);
+        let first = quads.as_slice().to_vec();
         assert_eq!(atlas.size(), 64, "grandi une fois jusqu'au maximum");
         let drawn = kinds(&first, KIND_GLYPH).len();
         assert!(drawn > 0 && drawn < 100, "{drawn} glyphes dessinés");
@@ -513,9 +555,42 @@ mod tests {
         // L'image suivante : les mêmes quads, sans vider l'atlas ni rien
         // rastériser de nouveau.
         let before = calls.get();
-        let mut second = Vec::new();
-        build_with_retry(&g, &frame, &mut atlas, &mut raster, &mut second);
-        assert_eq!(second, first);
+        quads.build_with_retry(&g, &frame, &mut atlas, &mut raster);
+        assert_eq!(quads.as_slice(), first);
         assert_eq!(calls.get(), before);
+    }
+
+    #[test]
+    fn les_tampons_servent_d_une_image_a_l_autre_sans_reallouer() {
+        let mut g = grid(4, 2, "abcd");
+        for col in 0..4 {
+            g.cell_mut(0, col)
+                .expect("c")
+                .flags
+                .insert(CellFlags::UNDERLINE);
+        }
+        let palette = TermPalette::new(&Theme::unicorns());
+        let frame = Frame {
+            origin: ORIGIN,
+            metrics: M,
+            palette: &palette,
+        };
+        let mut atlas = GlyphAtlas::new(512, 512);
+        let mut quads = Quads::default();
+        quads.build_with_retry(&g, &frame, &mut atlas, &mut fake);
+        let first = quads.as_slice().to_vec();
+        let buffers = (quads.quads.as_ptr(), quads.quads.capacity());
+        let scratch = (quads.decorations.as_ptr(), quads.decorations.capacity());
+        assert!(
+            scratch.1 >= 4,
+            "les soulignés passent par le tampon de travail"
+        );
+        quads.build_with_retry(&g, &frame, &mut atlas, &mut fake);
+        assert_eq!(quads.as_slice(), first);
+        assert_eq!((quads.quads.as_ptr(), quads.quads.capacity()), buffers);
+        assert_eq!(
+            (quads.decorations.as_ptr(), quads.decorations.capacity()),
+            scratch
+        );
     }
 }

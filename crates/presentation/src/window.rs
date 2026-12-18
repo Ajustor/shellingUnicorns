@@ -20,7 +20,7 @@ use crate::atlas::GlyphAtlas;
 use crate::font::{Rasterizer, EMBEDDED};
 use crate::gpu::{Acquired, Gpu};
 use crate::grid_renderer::GridRenderer;
-use crate::instances::{build_with_retry, Frame, Instance};
+use crate::instances::{Frame, Quads};
 use crate::palette::TermPalette;
 use crate::{chrome, demo, PresentationError};
 
@@ -80,7 +80,7 @@ struct Running {
     /// La grille affichée (démonstration jusqu'au jalon 3c).
     grid: GridBuffer,
     /// Les quads de la dernière image, réutilisés d'une image à l'autre.
-    instances: Vec<Instance>,
+    quads: Quads,
 }
 
 /// Ce qu'une image demande à la boucle.
@@ -246,7 +246,7 @@ impl Running {
             palette: TermPalette::new(&Theme::unicorns()),
             grid_renderer,
             grid: GridBuffer::new(GridSize::MIN),
-            instances: Vec::new(),
+            quads: Quads::default(),
         })
     }
 
@@ -367,13 +367,8 @@ impl Running {
         };
         let rasterizer = &mut self.rasterizer;
         let mut raster = |ch, style| rasterizer.rasterize(ch, style);
-        build_with_retry(
-            &self.grid,
-            &frame,
-            &mut self.atlas,
-            &mut raster,
-            &mut self.instances,
-        );
+        self.quads
+            .build_with_retry(&self.grid, &frame, &mut self.atlas, &mut raster);
         let uploads = self.atlas.take_uploads();
         self.grid_renderer.prepare(
             &self.gpu.device,
@@ -381,7 +376,7 @@ impl Running {
             [self.gpu.config.width, self.gpu.config.height],
             self.atlas.size(),
             &uploads,
-            &self.instances,
+            self.quads.as_slice(),
         );
     }
 
