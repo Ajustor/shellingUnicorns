@@ -1,0 +1,454 @@
+//! Les touches de winit traduites en saisie du domaine ([`KeyInput`]).
+//!
+//! La touche est le caractère sans modificateur (en minuscule) ou une
+//! touche nommée ; le texte est celui que le clavier produit (Maj, AltGr,
+//! touches mortes composées). Avec Ctrl ou Alt, une lettre non ASCII
+//! (disposition non latine) cède la place à la lettre ou au chiffre de la
+//! touche physique : Ctrl+C en cyrillique envoie bien `^C`.
+
+use domain::keys::{Key as DomainKey, Mods, NamedKey as DomainNamed};
+use domain::vt::KeyInput;
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+
+/// Les morceaux d'un `KeyEvent` de winit dont la traduction a besoin (un
+/// `KeyEvent` ne se construit pas hors de winit, ces morceaux si).
+pub struct KeyParts<'a> {
+    pub logical: &'a Key,
+    /// `KeyEventExtModifierSupplement::key_without_modifiers`.
+    pub without_modifiers: &'a Key,
+    pub physical: PhysicalKey,
+    /// `KeyEvent::text`.
+    pub text: Option<&'a str>,
+    pub pressed: bool,
+}
+
+/// Les modificateurs du domaine.
+pub fn mods(state: ModifiersState) -> Mods {
+    Mods {
+        ctrl: state.control_key(),
+        shift: state.shift_key(),
+        alt: state.alt_key(),
+        logo: state.super_key(),
+    }
+}
+
+/// La saisie d'une touche pressée (ou répétée), ou `None` si elle n'en
+/// produit pas : touche relâchée, touche morte, modificateur seul, touche
+/// en cours de composition par l'IME (`Process`), touche sans nom ni texte.
+/// `state` : les modificateurs du dernier `ModifiersChanged`.
+pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState) -> Option<KeyInput> {
+    if !parts.pressed {
+        return None;
+    }
+    let mods = mods(state);
+    let key = match parts.logical {
+        Key::Named(named) => DomainKey::Named(named_key(*named)?),
+        Key::Character(logical) => {
+            let base = match parts.without_modifiers {
+                Key::Character(without) => without.as_str(),
+                _ => logical.as_str(),
+            };
+            DomainKey::Char(char_key(base, parts.physical, mods)?)
+        }
+        Key::Unidentified(_) => {
+            let text = parts.text.filter(|text| !text.is_empty())?;
+            DomainKey::Char(char_key(text, parts.physical, mods)?)
+        }
+        Key::Dead(_) => return None,
+    };
+    // Les touches nommées s'encodent d'après leur nom, jamais d'après le
+    // texte (Entrée, Tab et les blancs comme touches).
+    let text = match key {
+        DomainKey::Named(_) => None,
+        DomainKey::Char(_) => parts.text.map(str::to_string),
+    };
+    Some(KeyInput { key, mods, text })
+}
+
+/// Le caractère de la touche : le premier de `base`, en minuscule ; avec
+/// Ctrl ou Alt, la touche physique s'il n'est pas ASCII.
+fn char_key(base: &str, physical: PhysicalKey, mods: Mods) -> Option<char> {
+    let c = base.chars().next()?;
+    let c = c.to_lowercase().next().unwrap_or(c);
+    if (mods.ctrl || mods.alt) && !c.is_ascii() {
+        if let Some(latin) = physical_char(physical) {
+            return Some(latin);
+        }
+    }
+    Some(c)
+}
+
+/// La lettre ou le chiffre d'une touche physique (disposition US).
+fn physical_char(physical: PhysicalKey) -> Option<char> {
+    let PhysicalKey::Code(code) = physical else {
+        return None;
+    };
+    let c = match code {
+        KeyCode::KeyA => 'a',
+        KeyCode::KeyB => 'b',
+        KeyCode::KeyC => 'c',
+        KeyCode::KeyD => 'd',
+        KeyCode::KeyE => 'e',
+        KeyCode::KeyF => 'f',
+        KeyCode::KeyG => 'g',
+        KeyCode::KeyH => 'h',
+        KeyCode::KeyI => 'i',
+        KeyCode::KeyJ => 'j',
+        KeyCode::KeyK => 'k',
+        KeyCode::KeyL => 'l',
+        KeyCode::KeyM => 'm',
+        KeyCode::KeyN => 'n',
+        KeyCode::KeyO => 'o',
+        KeyCode::KeyP => 'p',
+        KeyCode::KeyQ => 'q',
+        KeyCode::KeyR => 'r',
+        KeyCode::KeyS => 's',
+        KeyCode::KeyT => 't',
+        KeyCode::KeyU => 'u',
+        KeyCode::KeyV => 'v',
+        KeyCode::KeyW => 'w',
+        KeyCode::KeyX => 'x',
+        KeyCode::KeyY => 'y',
+        KeyCode::KeyZ => 'z',
+        KeyCode::Digit0 => '0',
+        KeyCode::Digit1 => '1',
+        KeyCode::Digit2 => '2',
+        KeyCode::Digit3 => '3',
+        KeyCode::Digit4 => '4',
+        KeyCode::Digit5 => '5',
+        KeyCode::Digit6 => '6',
+        KeyCode::Digit7 => '7',
+        KeyCode::Digit8 => '8',
+        KeyCode::Digit9 => '9',
+        _ => return None,
+    };
+    Some(c)
+}
+
+/// Les touches nommées que le terminal connaît ; les autres (modificateurs
+/// seuls, verrouillages, médias, `Process` de l'IME…) ne donnent rien.
+fn named_key(key: NamedKey) -> Option<DomainNamed> {
+    let named = match key {
+        NamedKey::ArrowUp => DomainNamed::Up,
+        NamedKey::ArrowDown => DomainNamed::Down,
+        NamedKey::ArrowLeft => DomainNamed::Left,
+        NamedKey::ArrowRight => DomainNamed::Right,
+        NamedKey::Home => DomainNamed::Home,
+        NamedKey::End => DomainNamed::End,
+        NamedKey::PageUp => DomainNamed::PageUp,
+        NamedKey::PageDown => DomainNamed::PageDown,
+        NamedKey::Insert => DomainNamed::Insert,
+        NamedKey::Delete => DomainNamed::Delete,
+        NamedKey::Tab => DomainNamed::Tab,
+        NamedKey::Enter => DomainNamed::Enter,
+        NamedKey::Escape => DomainNamed::Escape,
+        NamedKey::Backspace => DomainNamed::Backspace,
+        NamedKey::Space => DomainNamed::Space,
+        NamedKey::F1 => DomainNamed::F(1),
+        NamedKey::F2 => DomainNamed::F(2),
+        NamedKey::F3 => DomainNamed::F(3),
+        NamedKey::F4 => DomainNamed::F(4),
+        NamedKey::F5 => DomainNamed::F(5),
+        NamedKey::F6 => DomainNamed::F(6),
+        NamedKey::F7 => DomainNamed::F(7),
+        NamedKey::F8 => DomainNamed::F(8),
+        NamedKey::F9 => DomainNamed::F(9),
+        NamedKey::F10 => DomainNamed::F(10),
+        NamedKey::F11 => DomainNamed::F(11),
+        NamedKey::F12 => DomainNamed::F(12),
+        NamedKey::F13 => DomainNamed::F(13),
+        NamedKey::F14 => DomainNamed::F(14),
+        NamedKey::F15 => DomainNamed::F(15),
+        NamedKey::F16 => DomainNamed::F(16),
+        NamedKey::F17 => DomainNamed::F(17),
+        NamedKey::F18 => DomainNamed::F(18),
+        NamedKey::F19 => DomainNamed::F(19),
+        NamedKey::F20 => DomainNamed::F(20),
+        NamedKey::F21 => DomainNamed::F(21),
+        NamedKey::F22 => DomainNamed::F(22),
+        NamedKey::F23 => DomainNamed::F(23),
+        NamedKey::F24 => DomainNamed::F(24),
+        _ => return None,
+    };
+    Some(named)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domain::keys::{Key as DKey, NamedKey as DNamed};
+    use domain::vt::{encode_key, TermModes};
+    use rstest::rstest;
+    use winit::keyboard::{
+        Key, KeyCode, ModifiersState, NamedKey, NativeKey, PhysicalKey, SmolStr,
+    };
+
+    fn ch(s: &str) -> Key {
+        Key::Character(SmolStr::new(s))
+    }
+
+    fn named(key: NamedKey) -> Key {
+        Key::Named(key)
+    }
+
+    const NONE: ModifiersState = ModifiersState::empty();
+    const CTRL: ModifiersState = ModifiersState::CONTROL;
+    const SHIFT: ModifiersState = ModifiersState::SHIFT;
+    const ALT: ModifiersState = ModifiersState::ALT;
+    const LOGO: ModifiersState = ModifiersState::SUPER;
+    const CTRL_ALT: ModifiersState = CTRL.union(ALT);
+
+    fn input(key: DKey, mods: Mods, text: Option<&str>) -> Option<KeyInput> {
+        Some(KeyInput {
+            key,
+            mods,
+            text: text.map(str::to_string),
+        })
+    }
+
+    fn convert(
+        logical: &Key,
+        without: &Key,
+        physical: KeyCode,
+        text: Option<&str>,
+        pressed: bool,
+        state: ModifiersState,
+    ) -> Option<KeyInput> {
+        let parts = KeyParts {
+            logical,
+            without_modifiers: without,
+            physical: PhysicalKey::Code(physical),
+            text,
+            pressed,
+        };
+        to_input(&parts, state)
+    }
+
+    #[rstest]
+    #[case::fleche_haut(
+        named(NamedKey::ArrowUp),
+        named(NamedKey::ArrowUp),
+        KeyCode::ArrowUp,
+        None,
+        NONE,
+        input(DKey::Named(DNamed::Up), Mods::NONE, None)
+    )]
+    #[case::f5(
+        named(NamedKey::F5),
+        named(NamedKey::F5),
+        KeyCode::F5,
+        None,
+        NONE,
+        input(DKey::Named(DNamed::F(5)), Mods::NONE, None)
+    )]
+    #[case::f24(
+        named(NamedKey::F24),
+        named(NamedKey::F24),
+        KeyCode::F24,
+        None,
+        NONE,
+        input(DKey::Named(DNamed::F(24)), Mods::NONE, None)
+    )]
+    #[case::retour_arriere(
+        named(NamedKey::Backspace),
+        named(NamedKey::Backspace),
+        KeyCode::Backspace,
+        Some("\u{8}"),
+        NONE,
+        input(DKey::Named(DNamed::Backspace), Mods::NONE, None)
+    )]
+    #[case::entree_avec_alt(named(NamedKey::Enter), named(NamedKey::Enter), KeyCode::Enter, Some("\r"), ALT,
+        input(DKey::Named(DNamed::Enter), Mods { alt: true, ..Mods::NONE }, None))]
+    #[case::tab(
+        named(NamedKey::Tab),
+        named(NamedKey::Tab),
+        KeyCode::Tab,
+        Some("\t"),
+        NONE,
+        input(DKey::Named(DNamed::Tab), Mods::NONE, None)
+    )]
+    #[case::espace(
+        named(NamedKey::Space),
+        named(NamedKey::Space),
+        KeyCode::Space,
+        Some(" "),
+        NONE,
+        input(DKey::Named(DNamed::Space), Mods::NONE, None)
+    )]
+    #[case::echap(
+        named(NamedKey::Escape),
+        named(NamedKey::Escape),
+        KeyCode::Escape,
+        None,
+        NONE,
+        input(DKey::Named(DNamed::Escape), Mods::NONE, None)
+    )]
+    #[case::page_suivante(
+        named(NamedKey::PageDown),
+        named(NamedKey::PageDown),
+        KeyCode::PageDown,
+        None,
+        NONE,
+        input(DKey::Named(DNamed::PageDown), Mods::NONE, None)
+    )]
+    #[case::lettre(
+        ch("a"),
+        ch("a"),
+        KeyCode::KeyA,
+        Some("a"),
+        NONE,
+        input(DKey::Char('a'), Mods::NONE, Some("a"))
+    )]
+    #[case::majuscule(
+        ch("A"),
+        ch("a"),
+        KeyCode::KeyA,
+        Some("A"),
+        SHIFT,
+        input(DKey::Char('a'), Mods::SHIFT, Some("A"))
+    )]
+    #[case::ctrl_c_sans_texte(
+        ch("c"),
+        ch("c"),
+        KeyCode::KeyC,
+        None,
+        CTRL,
+        input(DKey::Char('c'), Mods::CTRL, None)
+    )]
+    #[case::ctrl_c_avec_texte(
+        ch("c"),
+        ch("c"),
+        KeyCode::KeyC,
+        Some("c"),
+        CTRL,
+        input(DKey::Char('c'), Mods::CTRL, Some("c"))
+    )]
+    #[case::altgr_e_windows(ch("€"), ch("e"), KeyCode::KeyE, Some("€"), CTRL_ALT,
+        input(DKey::Char('e'), Mods { ctrl: true, alt: true, ..Mods::NONE }, Some("€")))]
+    #[case::cyrillique_ctrl_c(
+        ch("с"),
+        ch("с"),
+        KeyCode::KeyC,
+        None,
+        CTRL,
+        input(DKey::Char('c'), Mods::CTRL, None)
+    )]
+    #[case::cyrillique_alt_c(ch("с"), ch("с"), KeyCode::KeyC, Some("с"), ALT,
+        input(DKey::Char('c'), Mods { alt: true, ..Mods::NONE }, Some("с")))]
+    #[case::azerty_ctrl_a_grave(
+        ch("à"),
+        ch("à"),
+        KeyCode::Digit0,
+        None,
+        CTRL,
+        input(DKey::Char('0'), Mods::CTRL, None)
+    )]
+    #[case::lettre_non_ascii_sans_ctrl(
+        ch("é"),
+        ch("é"),
+        KeyCode::Digit2,
+        Some("é"),
+        NONE,
+        input(DKey::Char('é'), Mods::NONE, Some("é"))
+    )]
+    #[case::cyrillique_sans_ctrl(
+        ch("с"),
+        ch("с"),
+        KeyCode::KeyC,
+        Some("с"),
+        NONE,
+        input(DKey::Char('с'), Mods::NONE, Some("с"))
+    )]
+    #[case::touche_morte(Key::Dead(Some('^')), ch("^"), KeyCode::BracketLeft, None, NONE, None)]
+    #[case::maj_seule(
+        named(NamedKey::Shift),
+        named(NamedKey::Shift),
+        KeyCode::ShiftLeft,
+        None,
+        SHIFT,
+        None
+    )]
+    #[case::ime_en_cours(
+        named(NamedKey::Process),
+        named(NamedKey::Process),
+        KeyCode::KeyA,
+        None,
+        NONE,
+        None
+    )]
+    #[case::non_identifiee_avec_texte(
+        Key::Unidentified(NativeKey::Unidentified),
+        Key::Unidentified(NativeKey::Unidentified),
+        KeyCode::Backslash,
+        Some("ç"),
+        NONE,
+        input(DKey::Char('ç'), Mods::NONE, Some("ç"))
+    )]
+    #[case::non_identifiee_sans_texte(
+        Key::Unidentified(NativeKey::Unidentified),
+        Key::Unidentified(NativeKey::Unidentified),
+        KeyCode::Backslash,
+        None,
+        NONE,
+        None
+    )]
+    #[case::logo_c(
+        ch("c"),
+        ch("c"),
+        KeyCode::KeyC,
+        None,
+        LOGO,
+        input(DKey::Char('c'), Mods::LOGO, None)
+    )]
+    fn une_touche_pressee(
+        #[case] logical: Key,
+        #[case] without: Key,
+        #[case] physical: KeyCode,
+        #[case] text: Option<&str>,
+        #[case] state: ModifiersState,
+        #[case] expected: Option<KeyInput>,
+    ) {
+        assert_eq!(
+            convert(&logical, &without, physical, text, true, state),
+            expected
+        );
+    }
+
+    #[test]
+    fn une_touche_relachee_ne_donne_rien() {
+        let a = ch("a");
+        assert_eq!(convert(&a, &a, KeyCode::KeyA, Some("a"), false, NONE), None);
+    }
+
+    #[test]
+    fn les_modificateurs_de_winit() {
+        assert_eq!(mods(NONE), Mods::NONE);
+        assert_eq!(
+            mods(CTRL | SHIFT | ALT | LOGO),
+            Mods {
+                ctrl: true,
+                shift: true,
+                alt: true,
+                logo: true
+            }
+        );
+    }
+
+    #[test]
+    fn ctrl_c_en_cyrillique_envoie_etx() {
+        let c = ch("с");
+        let input = convert(&c, &c, KeyCode::KeyC, Some("с"), true, CTRL).expect("une saisie");
+        assert_eq!(encode_key(&input, TermModes::default()), Some(vec![0x03]));
+    }
+
+    #[test]
+    fn altgr_e_envoie_l_euro() {
+        let (logical, without) = (ch("€"), ch("e"));
+        let input = convert(&logical, &without, KeyCode::KeyE, Some("€"), true, CTRL_ALT)
+            .expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some("€".as_bytes().to_vec())
+        );
+    }
+}

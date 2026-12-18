@@ -9,6 +9,9 @@ mod font;
 mod gpu;
 mod grid_renderer;
 mod instances;
+// Branché à la fenêtre à la Task 5 du jalon 3c.
+#[cfg_attr(not(test), allow(dead_code))]
+mod keymap;
 mod palette;
 // Branché à la fenêtre à la Task 5 du jalon 3c.
 #[cfg_attr(not(test), allow(dead_code))]
