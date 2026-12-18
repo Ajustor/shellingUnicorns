@@ -102,12 +102,23 @@ Relevé à la revue du 3b.
   crates. Si le coût se voit (police principale du système, texte CJK
   abondant), une projection gardée demanderait une petite crate à part
   autorisée à l'`unsafe`, ou une copie des petites polices.
-- Le premier raté de `covering` lit la cmap de toutes les faces (≈ 250
-  sous Windows, ≈ 80 ms en debug) sur le fil de l'interface ; mémorisé
-  ensuite. Un écran de caractères inconnus tous différents le paierait
-  par caractère : à déplacer sur un fil si on le voit.
+- La couverture (cmap) de chaque face est indexée au chargement, sur le
+  fil des polices : `covering` ne fait plus que des recherches
+  dichotomiques, sans lecture de fichier.
 - Le gras « réel » d'une famille est une face de poids ≥ 600 (SemiBold
   compte) ; l'italique, toute face non droite au poids le plus proche.
+- Revue du 4b, pour plus tard :
+  - une icône qui déborde dans la cellule suivante est dessinée par-dessus
+    le curseur bloc posé sur ce blanc ;
+  - avec `font_family`, la première image utilise l'embarquée puis bascule
+    (un éclair de police et un redimensionnement du PTY au démarrage) ;
+  - après un changement de taille, la géométrie de la souris garde les
+    anciennes cellules jusqu'à l'image suivante (un événement) ;
+  - mélange prémultiplié (`PREMULTIPLIED_ALPHA_BLENDING`) plutôt que la
+    division dans le shader, si les bords d'emoji le demandent ;
+  - `with_data` : fontdb projette les fichiers avec de l'`unsafe` interne ;
+    sous Unix, un fichier tronqué pendant la projection donne un SIGBUS.
+    « Sans unsafe dans nos crates » ne veut pas dire sans risque.
 
 ## Branchement (jalon 3c)
 
