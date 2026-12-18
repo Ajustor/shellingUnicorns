@@ -124,3 +124,31 @@ Relevé à la revue du 3a, à traiter en branchant clavier, fenêtre et session.
   session fermée est rapportée « tuée » (`code: None`) partout. Un code
   Windows (NTSTATUS) est gardé bit à bit : l'afficher en hexadécimal quand
   il est négatif (`0xC000013A` pour Ctrl+C).
+
+Relevé à la revue du 3b (rendu de la grille) :
+
+- Images egui seules (survol, barre de titre) : ne pas refaire
+  `Quads::build_with_retry` ni `write_buffer` quand la génération de la
+  grille et la zone (origine, taille, métriques) n'ont pas changé.
+- `build_instances` appelle `cell_colors` deux fois par cellule (fonds puis
+  glyphes) : fusionner les deux passes, ou garder les couleurs résolues.
+- Recherche des glyphes : `HashMap` avec SipHash à chaque cellule. Passer à
+  FxHash, ou une table directe pour l'ASCII imprimable × 4 styles.
+- Préchauffer l'atlas avec l'ASCII imprimable × 4 styles à l'ouverture et
+  après un changement d'échelle (pas de rastérisation pendant les
+  premières images).
+- Ne jamais redimensionner la session à une zone dégénérée : fenêtre
+  réduite (taille nulle), zone plus petite qu'une cellule. Garder la
+  dernière taille valide.
+- Échelle : la taille de la police suit `window.scale_factor()`, la zone
+  de la grille suit `pixels_per_point` d'egui. Dériver les deux du même
+  `pixels_per_point` (le zoom d'egui, Ctrl +/−, les désaccorde sinon), ou
+  couper le zoom clavier d'egui (il avalerait ces touches).
+- Poids du texte : si le texte paraît trop fin ou trop gras (surface non
+  sRGB, mélange linéaire du masque), appliquer une courbe gamma/contraste
+  à l'opacité dans le shader.
+- Curseur creux (contour) quand la fenêtre n'a pas le focus.
+- Polices de repli et emoji en couleur : aujourd'hui, un glyphe en couleur
+  ne garde que son opacité (dessiné dans la couleur du texte) et un
+  caractère absent de la police n'est pas dessiné (`漢字` de la
+  démonstration).
