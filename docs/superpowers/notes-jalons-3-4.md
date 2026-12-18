@@ -62,3 +62,11 @@ présentation).
   appelé à la fermeture de l'app.
 - `OpenedSession.missing_preferred` : dire dans le panneau que le shell
   préféré n'a pas été trouvé et lequel a été ouvert.
+- Clavier (présentation) : envoyer Tab, Entrée et les blancs comme touches
+  nommées, jamais comme `Key::Char` (l'aller-retour texte ne vaut que pour
+  les caractères visibles et l'espace).
+- Configuration : les noms d'actions (`keys.copy`) sont sensibles à la casse,
+  comme les clés TOML. Signaler (information) une action qui finit sans
+  aucun raccourci alors que l'utilisateur ne l'a pas demandé (exemple :
+  `paste = "Ctrl+Shift+C"` reprend le seul raccourci de copy).
+- Comparer les noms (profils, thèmes) de la même façon partout.

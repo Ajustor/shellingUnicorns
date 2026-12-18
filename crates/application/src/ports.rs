@@ -99,7 +99,7 @@ pub enum Applied {
 }
 
 /// Une version téléchargée et vérifiée, à passer à [`Updates::install`] :
-/// on ne peut pas installer sans avoir téléchargé.
+/// il ne s'obtient normalement que par `download` (seul l'adaptateur le construit).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Downloaded {
     release: Release,
