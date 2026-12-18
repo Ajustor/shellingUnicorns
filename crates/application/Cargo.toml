@@ -7,8 +7,18 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Les faux en mémoire de chaque port, pour les tests des autres crates.
+fakes = []
+
 [dependencies]
 domain.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+# Les tests d'intégration (tests/) utilisent les faux.
+application = { path = ".", features = ["fakes"] }
 
 [lints]
 workspace = true
