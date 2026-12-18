@@ -70,3 +70,43 @@ présentation).
   aucun raccourci alors que l'utilisateur ne l'a pas demandé (exemple :
   `paste = "Ctrl+Shift+C"` reprend le seul raccourci de copy).
 - Comparer les noms (profils, thèmes) de la même façon partout.
+
+## Branchement (jalon 3c)
+
+Relevé à la revue du 3a, à traiter en branchant clavier, fenêtre et session.
+
+- Clavier, AltGr : l'heuristique de `encode_char` (Ctrl+Alt avec un texte
+  imprimable différent de la touche → le texte seul) vise Windows. Sous
+  macOS, Ctrl+Option produit aussi un texte : faux positif possible. Fixer
+  une politique `option_as_alt` (Option envoie `ESC` + touche, ou le
+  caractère composé), réglable, et ne pas appliquer l'heuristique AltGr
+  hors Windows.
+- Clavier, dispositions non latines : Ctrl+C en cyrillique arrive avec
+  `Key::Char('с')` ; `control_byte` ne le connaît pas. Retomber sur la
+  touche physique (`physical_key` de winit, disposition US) pour les
+  combinaisons Ctrl/Alt.
+- `TermModes` ne porte que `app_cursor`. Manquent : pavé numérique
+  application (`APP_KEYPAD`), collage entre crochets (`BRACKETED_PASTE`,
+  pour `write` du collage), focus (`FOCUS_IN_OUT`) et souris
+  (`MOUSE_*`, `SGR_MOUSE`). Les publier comme `app_cursor` (bits de
+  l'`AtomicU8` après chaque paquet).
+- `Notify` : le fil d'analyse notifie une fois par paquet traité ; sous un
+  flot continu cela fait des milliers d'appels par seconde. La présentation
+  doit regrouper (drapeau atomique « déjà prévenu », remis à zéro au dessin,
+  puis un seul `EventLoopProxy::send_event`).
+- Événements du `Term` encore ignorés par l'écouteur : `ColorRequest`
+  (OSC 4/10/11 : répondre avec les couleurs du thème) et
+  `TextAreaSizeRequest` (CSI 14 t : taille en pixels). Y répondre par
+  `PtyWrite` une fois le thème et la taille des cellules connus.
+- macOS : lancer le shell de connexion (`-l`, ou `argv[0]` préfixé de `-`)
+  pour lire `.zprofile` ; la détection pourrait lire `/etc/shells` plutôt
+  que de deviner dans le `PATH`.
+- Curseur : `Cursor` n'a pas de largeur ; sur un caractère large, le
+  dessiner sur deux cellules en lisant le drapeau `WIDE` de sa cellule.
+- Encodage VT, lacunes connues : Alt+Maj+Tab (envoie `ESC [ Z` sans `ESC`
+  de tête), F13–F24 (rien n'est envoyé), mode LNM (Entrée devrait envoyer
+  `\r\n` quand il est actif).
+- Fermeture : sous Unix, SIGHUP au groupe puis SIGKILL après 2 s ; une
+  session fermée est rapportée « tuée » (`code: None`) partout. Un code
+  Windows (NTSTATUS) est gardé bit à bit : l'afficher en hexadécimal quand
+  il est négatif (`0xC000013A` pour Ctrl+C).
