@@ -89,10 +89,10 @@ fn map_flags(flags: Flags) -> CellFlags {
         (Flags::STRIKEOUT, CellFlags::STRIKE),
         (Flags::HIDDEN, CellFlags::HIDDEN),
         (Flags::WIDE_CHAR, CellFlags::WIDE),
-        (
-            Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
-            CellFlags::WIDE_SPACER,
-        ),
+        // Pas `LEADING_WIDE_CHAR_SPACER` : c'est la case vide laissée en fin
+        // de ligne quand un caractère large passe à la ligne suivante, pas
+        // la moitié droite d'un caractère large.
+        (Flags::WIDE_CHAR_SPACER, CellFlags::WIDE_SPACER),
     ];
     let mut out = CellFlags::empty();
     for (theirs, ours) in pairs {
@@ -154,13 +154,21 @@ pub(crate) fn snapshot<L: EventListener>(term: &Term<L>, grid: &mut GridBuffer) 
         AlacShape::Beam => CursorShape::Bar,
         AlacShape::Block | AlacShape::HollowBlock | AlacShape::Hidden => CursorShape::Block,
     };
-    match point_to_viewport(offset, cursor.point) {
-        Some(point) if cursor.shape != AlacShape::Hidden => {
-            grid.cursor.row = u16::try_from(point.line).unwrap_or(u16::MAX);
-            grid.cursor.col = u16::try_from(point.column.0).unwrap_or(u16::MAX);
+    // Hors de la vue (historique remonté), le curseur n'est pas dessiné.
+    let on_screen = point_to_viewport(offset, cursor.point)
+        .filter(|_| cursor.shape != AlacShape::Hidden)
+        .and_then(|point| {
+            let row = u16::try_from(point.line).ok()?;
+            let col = u16::try_from(point.column.0).ok()?;
+            (row < size.rows && col < size.cols).then_some((row, col))
+        });
+    match on_screen {
+        Some((row, col)) => {
+            grid.cursor.row = row;
+            grid.cursor.col = col;
             grid.cursor.visible = true;
         }
-        _ => grid.cursor.visible = false,
+        None => grid.cursor.visible = false,
     }
 }
 
@@ -168,6 +176,7 @@ pub(crate) fn snapshot<L: EventListener>(term: &Term<L>, grid: &mut GridBuffer) 
 mod tests {
     use super::*;
     use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::grid::Scroll;
     use alacritty_terminal::term::Config;
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
     use application::grid::{CellColor, CellFlags, CursorShape};
@@ -255,6 +264,30 @@ mod tests {
         assert!(grid.cursor.blinking);
         let grid = grid_of(&term(10, 1, b"\x1b[?25l"));
         assert!(!grid.cursor.visible);
+    }
+
+    #[test]
+    fn le_curseur_hors_de_la_vue_est_cache() {
+        let mut t = term(10, 3, b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7");
+        assert!(grid_of(&t).cursor.visible);
+        t.scroll_display(Scroll::Delta(3));
+        let grid = grid_of(&t);
+        assert_eq!(grid.row_text(0), "2");
+        assert!(!grid.cursor.visible);
+    }
+
+    #[test]
+    fn la_case_vide_avant_un_caractere_large_renvoye_a_la_ligne_n_est_pas_une_moitie() {
+        let grid = grid_of(&term(4, 2, "abc漢".as_bytes()));
+        let end = grid.cell(0, 3).expect("cellule").flags;
+        assert!(!end.contains(CellFlags::WIDE_SPACER));
+        assert!(!end.contains(CellFlags::WIDE));
+        assert!(grid
+            .cell(1, 0)
+            .expect("cellule")
+            .flags
+            .contains(CellFlags::WIDE));
+        assert_eq!(grid.row_text(1), "漢");
     }
 
     #[test]
