@@ -233,7 +233,11 @@ fn build_instances(
                 Lookup::Found(None) | Lookup::Full => continue,
                 Lookup::Grown => return Err(AtlasChanged),
             };
-            // Le glyphe, découpé au rectangle de sa cellule.
+            // Le glyphe, découpé au rectangle de sa cellule (deux pour un
+            // caractère large). Voulu : ce qui dépasse à droite (pente de
+            // l'italique, épaississement du gras) ou à gauche est coupé,
+            // pour qu'une cellule ne déborde jamais sur sa voisine, qui
+            // peut être redessinée sans elle.
             let gx = x0 + slot.left as f32;
             let gy = y0 + m.baseline - slot.top as f32;
             let left = gx.max(x0);

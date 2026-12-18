@@ -139,6 +139,8 @@ impl Rasterizer {
         if style.bold {
             render.embolden(self.px / 24.0);
         }
+        // Gras et italique peuvent dépasser la cellule à droite : le
+        // dépassement est coupé au dessin (`instances`), voulu.
         if style.italic {
             render.transform(Some(Transform::skew(
                 Angle::from_degrees(12.0),
