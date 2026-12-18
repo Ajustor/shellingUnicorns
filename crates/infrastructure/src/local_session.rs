@@ -20,7 +20,10 @@ use application::ports::{Notify, SessionFactory, TerminalSession};
 use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
-use domain::vt::{encode_key, KeyInput, TermModes};
+use domain::view::{Scroll, SelectOp};
+use domain::vt::{
+    encode_focus, encode_key, encode_mouse, encode_paste, KeyInput, MouseInput, TermModes,
+};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
 use crate::term_grid::{modes, snapshot, TermDims};
@@ -396,6 +399,37 @@ impl TerminalSession for LocalSession {
     fn send_key(&mut self, input: &KeyInput) -> Result<(), SessionError> {
         // Sans le verrou du `Term` : l'interface ne l'attend jamais ici.
         match encode_key(input, self.shared.modes()) {
+            Some(bytes) => self.write(&bytes),
+            None => Ok(()),
+        }
+    }
+
+    // Provisoire (jalon 4a, tâche 2) : branché pour de bon à la tâche 3.
+    fn modes(&self) -> TermModes {
+        self.shared.modes()
+    }
+
+    fn scroll(&mut self, _scroll: Scroll) {}
+
+    fn select(&mut self, _op: SelectOp) {}
+
+    fn selection_text(&self) -> Option<String> {
+        None
+    }
+
+    fn send_mouse(&mut self, input: &MouseInput) -> Result<(), SessionError> {
+        match encode_mouse(input, self.shared.modes()) {
+            Some(bytes) => self.write(&bytes),
+            None => Ok(()),
+        }
+    }
+
+    fn paste(&mut self, text: &str) -> Result<(), SessionError> {
+        self.write(&encode_paste(text, self.shared.modes()))
+    }
+
+    fn focus_changed(&mut self, focused: bool) -> Result<(), SessionError> {
+        match encode_focus(focused, self.shared.modes()) {
             Some(bytes) => self.write(&bytes),
             None => Ok(()),
         }

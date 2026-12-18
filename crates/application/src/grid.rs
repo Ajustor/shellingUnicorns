@@ -33,6 +33,8 @@ impl CellFlags {
     pub const WIDE: Self = Self(1 << 7);
     /// La moitié droite d'un caractère large : rien à dessiner.
     pub const WIDE_SPACER: Self = Self(1 << 8);
+    /// Dans la sélection (posé par l'instantané).
+    pub const SELECTED: Self = Self(1 << 9);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -111,12 +113,22 @@ impl Default for Cursor {
     }
 }
 
+/// Où en est la vue dans l'historique.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScrollState {
+    /// Lignes de l'historique au-dessus de la vue (0 : en bas).
+    pub offset: u32,
+    /// Lignes de l'historique en tout.
+    pub history: u32,
+}
+
 /// Les lignes visibles d'une session, ligne par ligne.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GridBuffer {
     size: GridSize,
     cells: Vec<Cell>,
     pub cursor: Cursor,
+    pub scroll: ScrollState,
 }
 
 impl GridBuffer {
@@ -125,6 +137,7 @@ impl GridBuffer {
             size,
             cells: vec![Cell::default(); area(size)],
             cursor: Cursor::default(),
+            scroll: ScrollState::default(),
         }
     }
 
@@ -139,12 +152,14 @@ impl GridBuffer {
         self.cells.clear();
         self.cells.resize(area(size), Cell::default());
         self.cursor = Cursor::default();
+        self.scroll = ScrollState::default();
     }
 
     /// Vide la grille sans changer sa taille.
     pub fn clear(&mut self) {
         self.cells.fill(Cell::default());
         self.cursor = Cursor::default();
+        self.scroll = ScrollState::default();
     }
 
     pub fn cell(&self, row: u16, col: u16) -> Option<&Cell> {
@@ -318,5 +333,36 @@ mod tests {
         flags.remove(CellFlags::BOLD);
         assert!(!flags.contains(CellFlags::BOLD));
         assert_eq!(CellFlags::default(), CellFlags::empty());
+    }
+
+    #[test]
+    fn la_selection_a_son_propre_bit() {
+        let all = [
+            CellFlags::BOLD,
+            CellFlags::ITALIC,
+            CellFlags::UNDERLINE,
+            CellFlags::INVERSE,
+            CellFlags::DIM,
+            CellFlags::STRIKE,
+            CellFlags::HIDDEN,
+            CellFlags::WIDE,
+            CellFlags::WIDE_SPACER,
+        ];
+        for flag in all {
+            assert!(!flag.contains(CellFlags::SELECTED));
+        }
+        assert_eq!(CellFlags::SELECTED, CellFlags(1 << 9));
+    }
+
+    #[test]
+    fn une_grille_neuve_est_en_bas_sans_historique() {
+        let mut grid = GridBuffer::new(size(4, 2));
+        assert_eq!(grid.scroll, ScrollState::default());
+        grid.scroll = ScrollState {
+            offset: 3,
+            history: 9,
+        };
+        grid.clear();
+        assert_eq!(grid.scroll, ScrollState::default());
     }
 }
