@@ -3,6 +3,7 @@
 
 use application::grid::{CellFlags, CursorShape, GridBuffer};
 use bytemuck::{Pod, Zeroable};
+use domain::unicode::private_use;
 
 use crate::atlas::{Atlases, GlyphKey, Lookup};
 use crate::font::{CellMetrics, GlyphStyle, RasterGlyph};
@@ -55,11 +56,6 @@ fn solid(pos: [f32; 2], size: [f32; 2], color: [f32; 4]) -> Instance {
         color,
         kind: KIND_SOLID,
     }
-}
-
-/// La zone privée d'Unicode : les icônes des Nerd Fonts.
-fn private_use(ch: char) -> bool {
-    matches!(ch, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..)
 }
 
 /// La cellule est un blanc où une icône peut déborder.

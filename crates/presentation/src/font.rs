@@ -1,5 +1,6 @@
 //! La police du terminal : métriques de cellule et rastérisation des glyphes.
 
+use domain::unicode::private_use;
 use std::collections::HashMap;
 use std::sync::Arc;
 use swash::scale::image::Content;
@@ -212,11 +213,6 @@ fn cell_metrics(font: FontRef<'_>, requested: f32) -> Result<(f32, CellMetrics),
             strike: inside(scaled.strikeout_offset),
         },
     ))
-}
-
-/// La zone privée d'Unicode : les icônes des Nerd Fonts.
-fn private_use(ch: char) -> bool {
-    matches!(ch, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..)
 }
 
 /// Le facteur (au plus 1) qui fait tenir un glyphe de `size` pixels dans

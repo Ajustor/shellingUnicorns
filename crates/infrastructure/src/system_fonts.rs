@@ -5,6 +5,7 @@
 //! temps d'une lecture (`with_face_data`). La projection durable
 //! (`make_shared_face_data`) est `unsafe`, interdit dans nos crates.
 
+use domain::unicode::private_use;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -40,11 +41,6 @@ pub const PREFERRED: &[&str] = &[
     "DejaVu Sans",
     "Symbols Nerd Font",
 ];
-
-/// La zone privée d'Unicode : les icônes des Nerd Fonts.
-fn private_use(ch: char) -> bool {
-    matches!(ch, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..)
-}
 
 /// Les polices du système, derrière le port [`SystemFonts`].
 pub struct FontdbFonts {
