@@ -3,6 +3,7 @@
 //! la grille du terminal est dessinée dessous par notre pipeline) et bords
 //! de redimensionnement.
 
+use domain::grid::{CellSize, GridSize};
 use domain::session::ExitStatus;
 use egui::RichText;
 use unicorns_ui::title_bar::TitleBar;
@@ -85,6 +86,21 @@ fn missing_text(missing: &str, profile: Option<&str>) -> String {
         Some(profile) => format!("Shell « {missing} » introuvable : {profile} ouvert à la place."),
         None => format!("Shell « {missing} » introuvable."),
     }
+}
+
+/// La taille de la grille avant toute image, pour lancer le shell tôt :
+/// la fenêtre (`inner`, pixels physiques) moins la barre de titre, à
+/// l'échelle `pixels_per_point`, sans bande. Calculée comme la zone de la
+/// première image (arrondis compris), pour que le shell n'ait pas à être
+/// redimensionné juste après. `None` si moins d'une cellule.
+pub fn grid_size_estimate(
+    inner: [u32; 2],
+    pixels_per_point: f32,
+    cell: CellSize,
+) -> Option<GridSize> {
+    let width = inner[0] as f32;
+    let height = inner[1] as f32 - (TITLE_BAR_HEIGHT * pixels_per_point).round();
+    (width >= cell.width && height >= cell.height).then(|| GridSize::fit(width, height, cell))
 }
 
 /// Une bande en bas de la fenêtre, le texte dans `color`.
@@ -171,6 +187,27 @@ mod tests {
             Some("Shell « zsh » introuvable : pwsh ouvert à la place.")
         );
         assert_eq!(state.warning, None);
+    }
+
+    #[test]
+    fn la_grille_estimee_avant_la_premiere_image() {
+        let cell = CellSize {
+            width: 15.0,
+            height: 30.0,
+        };
+        // 1440 × 900 px à 150 % : barre de titre de 54 px, reste 846 px.
+        assert_eq!(
+            grid_size_estimate([1440, 900], 1.5, cell),
+            Some(GridSize { cols: 96, rows: 28 })
+        );
+        assert_eq!(
+            grid_size_estimate([960, 600], 1.0, cell),
+            Some(GridSize { cols: 64, rows: 18 })
+        );
+        // Fenêtre sans taille (réduite) ou plus petite qu'une cellule.
+        assert_eq!(grid_size_estimate([0, 0], 1.0, cell), None);
+        assert_eq!(grid_size_estimate([10, 600], 1.0, cell), None);
+        assert_eq!(grid_size_estimate([960, 50], 1.0, cell), None);
     }
 
     #[test]
