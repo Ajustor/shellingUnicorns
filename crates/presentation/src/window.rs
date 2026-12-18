@@ -25,7 +25,9 @@ use winit::window::{Window, WindowId};
 
 use crate::atlas::{Atlases, GlyphAtlas};
 use crate::chrome::ChromeState;
-use crate::font::{Rasterizer, EMBEDDED};
+use crate::font::{
+    choose_primary, missing_font_text, PrimaryChoice, Rasterizer, Variants, EMBEDDED,
+};
 use crate::gpu::{Acquired, Gpu};
 use crate::grid_renderer::{AtlasFrame, GridRenderer};
 use crate::instances::{Frame, Quads};
@@ -142,6 +144,12 @@ struct Running {
     fonts_slot: Arc<OnceLock<Arc<dyn SystemFonts>>>,
     /// Les polices du système, une fois arrivées.
     fonts: Option<Arc<dyn SystemFonts>>,
+    /// La famille de la configuration (`None` : l'embarquée).
+    font_family: Option<String>,
+    /// La police principale du système, une fois trouvée.
+    primary: Option<Variants>,
+    /// La bande d'information de la police (famille introuvable).
+    font_info: Option<String>,
     atlas: Atlases,
     /// Côté maximal de l'atlas : `ATLAS_MAX_SIZE` ou la limite du GPU.
     atlas_max: u32,
@@ -564,6 +572,9 @@ impl Running {
             rasterizer,
             fonts_slot,
             fonts: None,
+            font_family: config.font_family.clone(),
+            primary: None,
+            font_info: None,
             atlas,
             atlas_max,
             palette: TermPalette::new(&config.theme),
@@ -598,11 +609,8 @@ impl Running {
     /// Recharge la police à la nouvelle échelle de l'écran. L'atlas repart
     /// de zéro : ses glyphes ont été rastérisés à l'ancienne taille.
     fn rescale(&mut self, scale_factor: f64) {
-        match Rasterizer::new(EMBEDDED, font_pixels(self.font_points, scale_factor)) {
-            Ok(mut rasterizer) => {
-                if let Some(fonts) = &self.fonts {
-                    rasterizer.set_fonts(Arc::clone(fonts));
-                }
+        match self.new_rasterizer(font_pixels(self.font_points, scale_factor)) {
+            Ok(rasterizer) => {
                 self.rasterizer = rasterizer;
                 // Un nouvel atlas : ni les glyphes, ni les « rien à
                 // dessiner », ni les refus ne valent à la nouvelle taille.
@@ -615,8 +623,28 @@ impl Running {
         }
     }
 
-    /// Les polices du système sont arrivées : le repli est branché, et ce
-    /// que l'atlas n'avait pas pu dessiner est redemandé. Rend `true` si
+    /// La police à `px` pixels par em : la principale du système si elle a
+    /// été trouvée (l'embarquée si elle devient illisible), avec le repli.
+    fn new_rasterizer(&self, px: f32) -> Result<Rasterizer, PresentationError> {
+        if let (Some(variants), Some(fonts)) = (&self.primary, &self.fonts) {
+            match Rasterizer::system(Arc::clone(fonts), variants.clone(), px) {
+                Ok(rasterizer) => return Ok(rasterizer),
+                Err(error) => log::warn!(
+                    "police « {} » : {error}, police embarquée utilisée",
+                    variants.regular.family
+                ),
+            }
+        }
+        let mut rasterizer = Rasterizer::new(EMBEDDED, px)?;
+        if let Some(fonts) = &self.fonts {
+            rasterizer.set_fonts(Arc::clone(fonts));
+        }
+        Ok(rasterizer)
+    }
+
+    /// Les polices du système sont arrivées : le repli est branché, ce que
+    /// l'atlas n'avait pas pu dessiner est redemandé, et la police de la
+    /// configuration remplace l'embarquée (une seule fois). Rend `true` si
     /// l'image est à refaire.
     fn fonts_loaded(&mut self) -> bool {
         let Some(fonts) = self.fonts_slot.get().cloned() else {
@@ -627,9 +655,42 @@ impl Running {
             self.steps.total().as_secs_f64() * 1000.0
         );
         self.rasterizer.set_fonts(Arc::clone(&fonts));
-        self.fonts = Some(fonts);
+        self.fonts = Some(Arc::clone(&fonts));
         self.atlas.forget_missing();
         self.quads_stale = true;
+        match choose_primary(&*fonts, self.font_family.as_deref()) {
+            PrimaryChoice::Embedded => {}
+            PrimaryChoice::System(variants) => {
+                if !variants.regular.monospaced {
+                    log::warn!(
+                        "police « {} » : pas à chasse fixe, les caractères peuvent mal tenir dans les cellules",
+                        variants.regular.family
+                    );
+                }
+                log::info!(
+                    "police « {} » (gras {}, italique {})",
+                    variants.regular.family,
+                    if variants.bold.is_some() {
+                        "réel"
+                    } else {
+                        "synthétique"
+                    },
+                    if variants.italic.is_some() {
+                        "réelle"
+                    } else {
+                        "synthétique"
+                    },
+                );
+                self.primary = Some(variants);
+                // Nouvelles cellules : même chemin qu'un changement
+                // d'échelle (atlas neufs, grille et PTY redimensionnés).
+                self.rescale(self.window.scale_factor());
+            }
+            PrimaryChoice::Missing(family) => {
+                log::warn!("police « {family} » introuvable : police embarquée utilisée");
+                self.font_info = Some(missing_font_text(&family));
+            }
+        }
         true
     }
 
@@ -931,7 +992,8 @@ impl Running {
             self.pane.missing_preferred.as_deref(),
             self.pane.profile(),
         )
-        .with_scroll(self.grid.scroll);
+        .with_scroll(self.grid.scroll)
+        .with_info(self.font_info.as_deref());
         if chrome_state.window_title() != self.title {
             self.title = chrome_state.window_title().to_string();
             self.window.set_title(&self.title);

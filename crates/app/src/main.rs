@@ -30,7 +30,15 @@ fn main() -> anyhow::Result<()> {
     // binaire est `shelling_unicorns`, pas `app`).
     log::info!("shellingUnicorns {} : démarrage", env!("CARGO_PKG_VERSION"));
     // La configuration TOML arrive au jalon 4 : les défauts d'ici là.
-    let config = Config::defaults(platform());
+    let mut config = Config::defaults(platform());
+    // Débogage, en attendant la configuration TOML (4c) : la police
+    // principale par son nom de famille.
+    if let Ok(family) = std::env::var("SHELLING_UNICORNS_FONT") {
+        let family = family.trim();
+        if !family.is_empty() {
+            config.font_family = Some(family.to_string());
+        }
+    }
     let services = presentation::Services {
         sessions: Box::new(LocalSessionFactory {
             scrollback: usize::try_from(config.scrollback).unwrap_or(usize::MAX),

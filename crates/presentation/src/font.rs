@@ -6,7 +6,7 @@ use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Angle, Format, Transform};
 
-use application::ports::SystemFonts;
+use application::ports::{FaceQuery, FontFace, SystemFonts};
 use swash::{CacheKey, FontRef};
 use thiserror::Error;
 
@@ -67,7 +67,7 @@ pub struct RasterGlyph {
 /// Rastérise les glyphes d'une police à une taille donnée, avec repli
 /// sur les polices du système pour les caractères qu'elle n'a pas.
 pub struct Rasterizer {
-    font: FontRef<'static>,
+    primary: Primary,
     context: ScaleContext,
     px: f32,
     metrics: CellMetrics,
@@ -80,6 +80,138 @@ pub struct Rasterizer {
     /// (tests du repli avec la seule police embarquée).
     #[cfg(test)]
     hidden: Vec<char>,
+}
+
+/// La police principale : l'embarquée, ou une police du système choisie
+/// dans la configuration (ses octets prêtés à chaque appel).
+enum Primary {
+    Embedded(FontRef<'static>),
+    System(Variants),
+}
+
+/// Les faces d'une police principale du système : la régulière, et les
+/// vraies variantes que la famille a (les autres styles sont synthétisés).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variants {
+    pub regular: FontFace,
+    pub bold: Option<FontFace>,
+    pub italic: Option<FontFace>,
+    pub bold_italic: Option<FontFace>,
+}
+
+impl Variants {
+    /// La face pour `style`, et ce qui reste à synthétiser.
+    fn pick(&self, style: GlyphStyle) -> (&FontFace, GlyphStyle) {
+        let none = GlyphStyle::default();
+        let bold = GlyphStyle {
+            bold: true,
+            italic: false,
+        };
+        let italic = GlyphStyle {
+            bold: false,
+            italic: true,
+        };
+        match (style.bold, style.italic) {
+            (true, true) => {
+                if let Some(face) = &self.bold_italic {
+                    (face, none)
+                } else if let Some(face) = &self.bold {
+                    (face, italic)
+                } else if let Some(face) = &self.italic {
+                    (face, bold)
+                } else {
+                    (&self.regular, style)
+                }
+            }
+            (true, false) => self
+                .bold
+                .as_ref()
+                .map_or((&self.regular, style), |f| (f, none)),
+            (false, true) => self
+                .italic
+                .as_ref()
+                .map_or((&self.regular, style), |f| (f, none)),
+            (false, false) => (&self.regular, none),
+        }
+    }
+}
+
+/// La police principale à utiliser, selon la configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrimaryChoice {
+    /// Pas de famille configurée : l'embarquée.
+    Embedded,
+    /// La famille configurée, trouvée.
+    System(Variants),
+    /// La famille configurée est introuvable : l'embarquée, et un message.
+    Missing(String),
+}
+
+/// Cherche la famille `family` (configuration) parmi les polices du
+/// système, avec ses vraies variantes grasse et italique.
+pub fn choose_primary(fonts: &dyn SystemFonts, family: Option<&str>) -> PrimaryChoice {
+    let Some(family) = family else {
+        return PrimaryChoice::Embedded;
+    };
+    let query = |bold, italic| {
+        fonts.family(&FaceQuery {
+            family,
+            bold,
+            italic,
+        })
+    };
+    match query(false, false) {
+        Some(regular) => PrimaryChoice::System(Variants {
+            regular,
+            bold: query(true, false),
+            italic: query(false, true),
+            bold_italic: query(true, true),
+        }),
+        None => PrimaryChoice::Missing(family.to_string()),
+    }
+}
+
+/// Le texte de la bande d'information quand la famille est introuvable.
+pub fn missing_font_text(family: &str) -> String {
+    format!("Police « {family} » introuvable : Cascadia Mono PL utilisée.")
+}
+
+/// La taille de rastérisation et la cellule de `font` à environ
+/// `requested` pixels par em : la taille est ajustée pour que l'avance
+/// tombe sur un nombre entier de pixels (la cellule fait alors exactement
+/// l'avance, sans joint entre deux caractères de cadre voisins, à toute
+/// échelle d'écran).
+fn cell_metrics(font: FontRef<'_>, requested: f32) -> Result<(f32, CellMetrics), FontError> {
+    let units_per_em = f32::from(font.metrics(&[]).units_per_em);
+    let advance_units = font
+        .glyph_metrics(&[])
+        .advance_width(font.charmap().map('M'));
+    if !(units_per_em > 0.0 && advance_units > 0.0) {
+        return Err(FontError);
+    }
+    let width = (advance_units * requested / units_per_em).round().max(1.0);
+    let px = width * units_per_em / advance_units;
+    let scaled = font.metrics(&[]).scale(px);
+    let height = (scaled.ascent + scaled.descent + scaled.leading)
+        .ceil()
+        .max(1.0);
+    let baseline = (scaled.ascent + scaled.leading / 2.0).round();
+    let stroke = scaled.stroke_size.round().clamp(1.0, height);
+    // Les décalages de la police partent de la ligne de base, vers le
+    // haut ; on les veut depuis le haut de la cellule, trait compris
+    // dans la cellule.
+    let inside = |offset: f32| (baseline - offset).round().clamp(0.0, height - stroke);
+    Ok((
+        px,
+        CellMetrics {
+            width,
+            height,
+            baseline,
+            stroke,
+            underline: inside(scaled.underline_offset),
+            strike: inside(scaled.strikeout_offset),
+        },
+    ))
 }
 
 /// La zone privée d'Unicode : les icônes des Nerd Fonts.
@@ -158,49 +290,57 @@ fn render(
 }
 
 impl Rasterizer {
-    /// La police `data` à environ `requested` pixels par em : la taille est
-    /// ajustée pour que l'avance tombe sur un nombre entier de pixels (la
-    /// cellule fait alors exactement l'avance, sans joint entre deux
-    /// caractères de cadre voisins, à toute échelle d'écran).
+    /// La police embarquée (ou toute police en mémoire) `data` à environ
+    /// `requested` pixels par em (voir [`cell_metrics`]).
     pub fn new(data: &'static [u8], requested: f32) -> Result<Self, FontError> {
         let font = FontRef::from_index(data, 0).ok_or(FontError)?;
-        let units_per_em = f32::from(font.metrics(&[]).units_per_em);
-        let advance_units = font
-            .glyph_metrics(&[])
-            .advance_width(font.charmap().map('M'));
-        if !(units_per_em > 0.0 && advance_units > 0.0) {
-            return Err(FontError);
-        }
-        let width = (advance_units * requested / units_per_em).round().max(1.0);
-        let px = width * units_per_em / advance_units;
-        let scaled = font.metrics(&[]).scale(px);
-        let height = (scaled.ascent + scaled.descent + scaled.leading)
-            .ceil()
-            .max(1.0);
-        let baseline = (scaled.ascent + scaled.leading / 2.0).round();
-        let stroke = scaled.stroke_size.round().clamp(1.0, height);
-        // Les décalages de la police partent de la ligne de base, vers le
-        // haut ; on les veut depuis le haut de la cellule, trait compris
-        // dans la cellule.
-        let inside = |offset: f32| (baseline - offset).round().clamp(0.0, height - stroke);
-        let metrics = CellMetrics {
-            width,
-            height,
-            baseline,
-            stroke,
-            underline: inside(scaled.underline_offset),
-            strike: inside(scaled.strikeout_offset),
-        };
-        Ok(Self {
-            font,
+        let (px, metrics) = cell_metrics(font, requested)?;
+        Ok(Self::with_primary(
+            Primary::Embedded(font),
+            px,
+            metrics,
+            None,
+        ))
+    }
+
+    /// Une police principale du système, à environ `requested` pixels par
+    /// em ; ses octets sont prêtés par `fonts` à chaque rastérisation.
+    pub fn system(
+        fonts: Arc<dyn SystemFonts>,
+        variants: Variants,
+        requested: f32,
+    ) -> Result<Self, FontError> {
+        let mut measured = Err(FontError);
+        fonts.with_data(&variants.regular, &mut |data, index| {
+            measured = FontRef::from_index(data, index as usize)
+                .ok_or(FontError)
+                .and_then(|font| cell_metrics(font, requested));
+        });
+        let (px, metrics) = measured?;
+        Ok(Self::with_primary(
+            Primary::System(variants),
+            px,
+            metrics,
+            Some(fonts),
+        ))
+    }
+
+    fn with_primary(
+        primary: Primary,
+        px: f32,
+        metrics: CellMetrics,
+        fonts: Option<Arc<dyn SystemFonts>>,
+    ) -> Self {
+        Self {
+            primary,
             context: ScaleContext::new(),
             px,
             metrics,
-            fonts: None,
+            fonts,
             fallback_keys: HashMap::new(),
             #[cfg(test)]
             hidden: Vec::new(),
-        })
+        }
     }
 
     pub fn metrics(&self) -> CellMetrics {
@@ -223,22 +363,64 @@ impl Rasterizer {
         self.hidden.extend_from_slice(chars);
     }
 
-    /// Le glyphe de `ch` dans la principale, 0 si elle ne l'a pas.
-    fn primary_glyph(&self, ch: char) -> u16 {
+    /// Le glyphe de `ch` par la principale : `None` si elle ne l'a pas
+    /// (au repli alors), `Some(None)` si elle l'a sans rien à dessiner.
+    fn rasterize_primary(&mut self, ch: char, style: GlyphStyle) -> Option<Option<RasterGlyph>> {
         #[cfg(test)]
         if self.hidden.contains(&ch) {
-            return 0;
+            return None;
         }
-        self.font.charmap().map(ch)
+        match &self.primary {
+            Primary::Embedded(font) => {
+                let font = *font;
+                let glyph = font.charmap().map(ch);
+                (glyph != 0).then(|| render(&mut self.context, font, glyph, self.px, style, true))
+            }
+            Primary::System(variants) => {
+                let (face, synthetic) = variants.pick(style);
+                let (face, regular) = (face.clone(), variants.regular.clone());
+                // La variante n'a pas le caractère : la régulière, style
+                // synthétisé.
+                self.rasterize_face(&face, ch, synthetic).or_else(|| {
+                    (face != regular)
+                        .then(|| self.rasterize_face(&regular, ch, style))
+                        .flatten()
+                })
+            }
+        }
+    }
+
+    /// Le glyphe de `ch` dans la face du système `face`, comme
+    /// [`Self::rasterize_primary`].
+    fn rasterize_face(
+        &mut self,
+        face: &FontFace,
+        ch: char,
+        style: GlyphStyle,
+    ) -> Option<Option<RasterGlyph>> {
+        let fonts = Arc::clone(self.fonts.as_ref()?);
+        let key = *self.fallback_keys.entry(face.id).or_default();
+        let (context, px) = (&mut self.context, self.px);
+        let mut out = None;
+        fonts.with_data(face, &mut |data, index| {
+            let Some(mut font) = FontRef::from_index(data, index as usize) else {
+                return;
+            };
+            font.key = key;
+            let glyph = font.charmap().map(ch);
+            if glyph != 0 {
+                out = Some(render(context, font, glyph, px, style, true));
+            }
+        });
+        out
     }
 
     /// Le masque de `ch` sur `span` cellules (2 : caractère large, ou icône
     /// suivie d'un blanc), ou `None` s'il n'y a rien à dessiner (espace,
     /// caractère absent de la principale et des polices du système).
     pub fn rasterize(&mut self, ch: char, style: GlyphStyle, span: u8) -> Option<RasterGlyph> {
-        let glyph = self.primary_glyph(ch);
-        if glyph != 0 {
-            return render(&mut self.context, self.font, glyph, self.px, style, true);
+        if let Some(found) = self.rasterize_primary(ch, style) {
+            return found;
         }
         let fonts = Arc::clone(self.fonts.as_ref()?);
         let face = fonts.covering(ch)?;
@@ -589,5 +771,85 @@ mod tests {
         // Tient dans ses deux cellules.
         let m = r.metrics();
         assert!(g.left >= 0 && g.left as f32 + g.width as f32 <= 2.0 * m.width);
+    }
+
+    /// Un faux système où « Ma Police » existe en régulier (et en gras si
+    /// `bold`), sur les octets de la police embarquée.
+    fn system_with(bold: bool) -> FakeFonts {
+        let mut fonts = FakeFonts::default();
+        fonts.add_face("Ma Police", false, false, true, Arc::new(EMBEDDED));
+        if bold {
+            fonts.add_face("Ma Police", true, false, true, Arc::new(EMBEDDED));
+        }
+        fonts
+    }
+
+    #[test]
+    fn une_famille_trouvee_devient_la_principale() {
+        let fonts = system_with(true);
+        let PrimaryChoice::System(variants) = choose_primary(&fonts, Some("ma police")) else {
+            panic!("famille trouvée");
+        };
+        assert_eq!(variants.regular.family, "Ma Police");
+        assert!(variants.bold.is_some());
+        assert_eq!(variants.italic, None);
+        assert_eq!(choose_primary(&fonts, None), PrimaryChoice::Embedded);
+    }
+
+    #[test]
+    fn une_famille_introuvable_garde_l_embarquee_avec_un_message() {
+        let fonts = system_with(false);
+        assert_eq!(
+            choose_primary(&fonts, Some("Absente")),
+            PrimaryChoice::Missing("Absente".into())
+        );
+        assert_eq!(
+            missing_font_text("Absente"),
+            "Police « Absente » introuvable : Cascadia Mono PL utilisée."
+        );
+    }
+
+    #[test]
+    fn la_principale_du_systeme_dessine_et_a_les_memes_cellules() {
+        let fonts: Arc<dyn SystemFonts> = Arc::new(system_with(false));
+        let PrimaryChoice::System(variants) = choose_primary(&*fonts, Some("Ma Police")) else {
+            panic!("famille trouvée");
+        };
+        let requested = 13.0 * 4.0 / 3.0;
+        let mut r = Rasterizer::system(Arc::clone(&fonts), variants, requested).expect("lisible");
+        // Mêmes octets que l'embarquée : mêmes cellules, mêmes glyphes.
+        assert_eq!(r.metrics(), raster().metrics());
+        assert_eq!(
+            r.rasterize('A', GlyphStyle::REGULAR, 1),
+            raster().rasterize('A', GlyphStyle::REGULAR, 1)
+        );
+    }
+
+    /// Avec une vraie face grasse, le gras n'est pas épaissi par nous (les
+    /// faces du faux ont les mêmes octets : autant d'encre) ; sans, il
+    /// l'est.
+    #[rstest::rstest]
+    fn le_gras_reel_est_pris_dans_la_famille(#[values(true, false)] real_bold: bool) {
+        let fonts: Arc<dyn SystemFonts> = Arc::new(system_with(real_bold));
+        let PrimaryChoice::System(variants) = choose_primary(&*fonts, Some("Ma Police")) else {
+            panic!("famille trouvée");
+        };
+        let mut r = Rasterizer::system(fonts, variants, 13.0 * 4.0 / 3.0).expect("lisible");
+        let regular = r.rasterize('H', GlyphStyle::REGULAR, 1).expect("H");
+        let bold = r
+            .rasterize(
+                'H',
+                GlyphStyle {
+                    bold: true,
+                    italic: false,
+                },
+                1,
+            )
+            .expect("H gras");
+        if real_bold {
+            assert_eq!(ink(&bold), ink(&regular), "la face grasse, sans synthèse");
+        } else {
+            assert!(ink(&bold) > ink(&regular), "gras synthétique");
+        }
     }
 }
