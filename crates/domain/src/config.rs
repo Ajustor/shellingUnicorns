@@ -1,0 +1,345 @@
+//! La configuration validée, à partir des valeurs brutes de config.toml.
+
+use std::fmt;
+use std::ops::RangeInclusive;
+
+use crate::keys::{KeyBindings, Platform};
+use crate::session::CloseOnExit;
+use crate::theme::Theme;
+use crate::update::UpdatePolicy;
+
+/// Tailles de police permises, en points.
+pub const FONT_SIZE_RANGE: RangeInclusive<f32> = 6.0..=72.0;
+pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+/// Lignes d'historique permises (au-delà, la mémoire part trop vite).
+pub const MAX_SCROLLBACK: u32 = 100_000;
+pub const DEFAULT_SCROLLBACK: u32 = 10_000;
+
+/// Les valeurs telles que lues dans config.toml, toutes facultatives,
+/// au type du TOML. Les raccourcis sont des paires (action, raccourci) dans
+/// l'ordre du fichier.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RawConfig {
+    pub font_family: Option<String>,
+    pub font_size: Option<f64>,
+    pub scrollback: Option<i64>,
+    pub theme: Option<String>,
+    pub shell: Option<String>,
+    pub close_on_exit: Option<String>,
+    pub copy_on_select: Option<bool>,
+    pub right_click_paste: Option<bool>,
+    pub updates: Option<String>,
+    pub keys: Vec<(String, String)>,
+}
+
+/// La configuration de l'app, chaque valeur valide.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    /// `None` : la police embarquée.
+    pub font_family: Option<String>,
+    pub font_size: f32,
+    pub scrollback: u32,
+    pub theme: Theme,
+    /// Nom du profil préféré ; `None` : le shell par défaut du système.
+    pub shell: Option<String>,
+    pub close_on_exit: CloseOnExit,
+    pub copy_on_select: bool,
+    pub right_click_paste: bool,
+    pub updates: UpdatePolicy,
+    pub keys: KeyBindings,
+}
+
+/// Une valeur de la configuration remplacée par son défaut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigIssue {
+    /// La clé dans config.toml (`font.size`, `keys`…).
+    pub key: String,
+    pub message: String,
+}
+
+impl ConfigIssue {
+    pub fn new(key: &str, message: impl Into<String>) -> Self {
+        Self {
+            key: key.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ConfigIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} : {}", self.key, self.message)
+    }
+}
+
+/// Un texte vide ou blanc veut dire « la valeur par défaut ».
+fn non_blank(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+impl Config {
+    pub fn defaults(platform: Platform) -> Self {
+        Self {
+            font_family: None,
+            font_size: DEFAULT_FONT_SIZE,
+            scrollback: DEFAULT_SCROLLBACK,
+            theme: Theme::unicorns(),
+            shell: None,
+            close_on_exit: CloseOnExit::default(),
+            copy_on_select: false,
+            right_click_paste: platform == Platform::Windows,
+            updates: UpdatePolicy::default(),
+            keys: KeyBindings::defaults(platform),
+        }
+    }
+
+    /// Valide `raw` : chaque valeur correcte est prise, chaque valeur
+    /// fautive est remplacée par son défaut et signalée.
+    pub fn from_raw(raw: &RawConfig, platform: Platform) -> (Self, Vec<ConfigIssue>) {
+        let mut config = Self::defaults(platform);
+        let mut issues = Vec::new();
+
+        if let Some(family) = &raw.font_family {
+            config.font_family = non_blank(family);
+        }
+        if let Some(size) = raw.font_size {
+            // Les tailles permises sont exactes en f32.
+            let points = size as f32;
+            if size.is_finite() && FONT_SIZE_RANGE.contains(&points) {
+                config.font_size = points;
+            } else {
+                issues.push(ConfigIssue::new(
+                    "font.size",
+                    format!(
+                        "{size} hors de {} à {}, {DEFAULT_FONT_SIZE} gardé",
+                        FONT_SIZE_RANGE.start(),
+                        FONT_SIZE_RANGE.end()
+                    ),
+                ));
+            }
+        }
+        if let Some(lines) = raw.scrollback {
+            match u32::try_from(lines) {
+                Ok(n) if n <= MAX_SCROLLBACK => config.scrollback = n,
+                _ => issues.push(ConfigIssue::new(
+                    "scrollback",
+                    format!("{lines} hors de 0 à {MAX_SCROLLBACK}, {DEFAULT_SCROLLBACK} gardé"),
+                )),
+            }
+        }
+        if let Some(name) = &raw.theme {
+            match Theme::builtin(name) {
+                Some(theme) => config.theme = theme,
+                None => issues.push(ConfigIssue::new(
+                    "theme",
+                    format!(
+                        "thème « {} » inconnu, « {} » gardé",
+                        name.trim(),
+                        Theme::DEFAULT_NAME
+                    ),
+                )),
+            }
+        }
+        if let Some(shell) = &raw.shell {
+            config.shell = non_blank(shell);
+        }
+        if let Some(text) = &raw.close_on_exit {
+            match text.parse() {
+                Ok(policy) => config.close_on_exit = policy,
+                Err(error) => issues.push(ConfigIssue::new("close_on_exit", error.to_string())),
+            }
+        }
+        if let Some(on) = raw.copy_on_select {
+            config.copy_on_select = on;
+        }
+        if let Some(on) = raw.right_click_paste {
+            config.right_click_paste = on;
+        }
+        if let Some(text) = &raw.updates {
+            match text.parse() {
+                Ok(policy) => config.updates = policy,
+                Err(error) => issues.push(ConfigIssue::new("updates", error.to_string())),
+            }
+        }
+        let (keys, key_issues) = KeyBindings::with_overrides(platform, &raw.keys);
+        config.keys = keys;
+        issues.extend(
+            key_issues
+                .into_iter()
+                .map(|issue| ConfigIssue::new("keys", issue.to_string())),
+        );
+
+        (config, issues)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::{Action, KeyChord};
+    use rstest::rstest;
+
+    fn load(raw: RawConfig) -> (Config, Vec<ConfigIssue>) {
+        Config::from_raw(&raw, Platform::Linux)
+    }
+
+    fn keys_of(issues: &[ConfigIssue]) -> Vec<&str> {
+        issues.iter().map(|i| i.key.as_str()).collect()
+    }
+
+    #[test]
+    fn une_configuration_vide_donne_les_defauts_sans_probleme() {
+        let (config, issues) = load(RawConfig::default());
+        assert_eq!(config, Config::defaults(Platform::Linux));
+        assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn les_defauts() {
+        let config = Config::defaults(Platform::Linux);
+        assert_eq!(config.font_family, None);
+        assert_eq!(config.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(config.scrollback, DEFAULT_SCROLLBACK);
+        assert_eq!(config.theme, Theme::unicorns());
+        assert_eq!(config.shell, None);
+        assert_eq!(config.close_on_exit, CloseOnExit::OnSuccess);
+        assert!(!config.copy_on_select);
+        assert!(!config.right_click_paste);
+        assert_eq!(config.updates, UpdatePolicy::Automatic);
+        assert_eq!(config.keys, KeyBindings::defaults(Platform::Linux));
+    }
+
+    #[test]
+    fn sous_windows_le_clic_droit_colle() {
+        assert!(Config::defaults(Platform::Windows).right_click_paste);
+    }
+
+    #[test]
+    fn des_valeurs_correctes_sont_gardees() {
+        let (config, issues) = load(RawConfig {
+            font_family: Some(" Cascadia Code ".into()),
+            font_size: Some(15.5),
+            scrollback: Some(50_000),
+            theme: Some("Unicorns".into()),
+            shell: Some(" fish ".into()),
+            close_on_exit: Some("never".into()),
+            copy_on_select: Some(true),
+            right_click_paste: Some(true),
+            updates: Some("off".into()),
+            keys: vec![("copy".into(), "Ctrl+Insert".into())],
+        });
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(config.font_family.as_deref(), Some("Cascadia Code"));
+        assert_eq!(config.font_size, 15.5);
+        assert_eq!(config.scrollback, 50_000);
+        assert_eq!(config.shell.as_deref(), Some("fish"));
+        assert_eq!(config.close_on_exit, CloseOnExit::Never);
+        assert!(config.copy_on_select);
+        assert!(config.right_click_paste);
+        assert_eq!(config.updates, UpdatePolicy::Off);
+        let insert: KeyChord = "Ctrl+Insert".parse().expect("raccourci valide");
+        assert_eq!(config.keys.lookup(&insert), Some(Action::Copy));
+    }
+
+    #[rstest]
+    #[case(6.0)]
+    #[case(72.0)]
+    fn les_bornes_de_la_taille_de_police_sont_permises(#[case] size: f64) {
+        let (config, issues) = load(RawConfig {
+            font_size: Some(size),
+            ..RawConfig::default()
+        });
+        assert!(issues.is_empty());
+        assert_eq!(f64::from(config.font_size), size);
+    }
+
+    #[rstest]
+    #[case(5.9)]
+    #[case(72.5)]
+    #[case(-12.0)]
+    #[case(f64::NAN)]
+    #[case(f64::INFINITY)]
+    fn une_taille_de_police_hors_bornes_garde_le_defaut(#[case] size: f64) {
+        let (config, issues) = load(RawConfig {
+            font_size: Some(size),
+            ..RawConfig::default()
+        });
+        assert_eq!(config.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(keys_of(&issues), vec!["font.size"]);
+    }
+
+    #[rstest]
+    #[case(-1)]
+    #[case(100_001)]
+    #[case(i64::MAX)]
+    fn un_historique_hors_bornes_garde_le_defaut(#[case] lines: i64) {
+        let (config, issues) = load(RawConfig {
+            scrollback: Some(lines),
+            ..RawConfig::default()
+        });
+        assert_eq!(config.scrollback, DEFAULT_SCROLLBACK);
+        assert_eq!(keys_of(&issues), vec!["scrollback"]);
+    }
+
+    #[rstest]
+    #[case(0)]
+    #[case(100_000)]
+    fn les_bornes_de_l_historique_sont_permises(#[case] lines: i64) {
+        let (config, issues) = load(RawConfig {
+            scrollback: Some(lines),
+            ..RawConfig::default()
+        });
+        assert!(issues.is_empty());
+        assert_eq!(i64::from(config.scrollback), lines);
+    }
+
+    #[test]
+    fn chaque_valeur_fautive_est_signalee_par_sa_cle() {
+        let (config, issues) = load(RawConfig {
+            theme: Some("solarized".into()),
+            close_on_exit: Some("parfois".into()),
+            updates: Some("jamais".into()),
+            keys: vec![("copier".into(), "Ctrl+C".into())],
+            ..RawConfig::default()
+        });
+        assert_eq!(config, Config::defaults(Platform::Linux));
+        assert_eq!(
+            keys_of(&issues),
+            vec!["theme", "close_on_exit", "updates", "keys"]
+        );
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case("   ")]
+    fn une_police_ou_un_shell_vide_veut_dire_le_defaut(#[case] text: &str) {
+        let (config, issues) = load(RawConfig {
+            font_family: Some(text.into()),
+            shell: Some(text.into()),
+            ..RawConfig::default()
+        });
+        assert!(issues.is_empty());
+        assert_eq!(config.font_family, None);
+        assert_eq!(config.shell, None);
+    }
+
+    #[test]
+    fn les_messages_nomment_la_cle_et_la_valeur() {
+        let (_, issues) = load(RawConfig {
+            font_size: Some(100.0),
+            scrollback: Some(-5),
+            theme: Some("solarized".into()),
+            ..RawConfig::default()
+        });
+        let messages: Vec<String> = issues.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            vec![
+                "font.size : 100 hors de 6 à 72, 13 gardé",
+                "scrollback : -5 hors de 0 à 100000, 10000 gardé",
+                "theme : thème « solarized » inconnu, « unicorns » gardé",
+            ]
+        );
+    }
+}
