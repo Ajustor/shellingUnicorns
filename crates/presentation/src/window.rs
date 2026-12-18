@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use application::grid::GridBuffer;
 use application::ports::Notify;
 use domain::grid::{CellSize, GridSize};
-use domain::keys::{KeyBindings, KeyChord};
+use domain::keys::KeyBindings;
 use egui::{ViewportEvent, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -26,7 +26,7 @@ use crate::font::{Rasterizer, EMBEDDED};
 use crate::gpu::{Acquired, Gpu};
 use crate::grid_renderer::GridRenderer;
 use crate::instances::{Frame, Quads};
-use crate::keymap::{self, KeyParts};
+use crate::keymap::{self, KeyParts, Route};
 use crate::palette::TermPalette;
 use crate::pane::{Pane, PaneEvent, PaneState};
 use crate::timing::Steps;
@@ -446,9 +446,14 @@ impl Running {
         let Some(input) = keymap::to_input(&parts, self.modifiers) else {
             return false;
         };
-        if let Some(action) = self.keys.lookup(&KeyChord::new(input.mods, input.key)) {
-            log::debug!("raccourci {action} : les actions arrivent au jalon 4");
-            return false;
+        match keymap::route(&self.keys, &input) {
+            Route::Shell => {}
+            // Aucune action n'est implémentée au jalon 3 : `route` ne rend
+            // jamais ce cas pour l'instant.
+            Route::Action(action) => {
+                log::debug!("action {action}");
+                return false;
+            }
         }
         let running = *self.pane.state() == PaneState::Running;
         self.pane.key(&input);

@@ -6,7 +6,9 @@
 //! (disposition non latine) cède la place à la lettre ou au chiffre de la
 //! touche physique : Ctrl+C en cyrillique envoie bien `^C`.
 
-use domain::keys::{Key as DomainKey, Mods, NamedKey as DomainNamed};
+use domain::keys::{
+    Action, Key as DomainKey, KeyBindings, KeyChord, Mods, NamedKey as DomainNamed,
+};
 use domain::vt::KeyInput;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
@@ -20,6 +22,42 @@ pub struct KeyParts<'a> {
     /// `KeyEvent::text`.
     pub text: Option<&'a str>,
     pub pressed: bool,
+}
+
+/// Où va une touche : au shell, ou à une action de l'app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    Shell,
+    Action(Action),
+}
+
+/// Une touche liée à une action ne quitte le shell que si l'action existe
+/// déjà ; sinon (Ctrl+0, Maj+Inser…) elle va au shell comme avant.
+pub fn route(bindings: &KeyBindings, input: &KeyInput) -> Route {
+    match bindings.lookup(&KeyChord::new(input.mods, input.key)) {
+        Some(action) if implemented(action) => Route::Action(action),
+        Some(action) => {
+            log::debug!("raccourci {action} pas encore implémenté : la touche va au shell");
+            Route::Shell
+        }
+        None => Route::Shell,
+    }
+}
+
+/// Les actions que l'app sait faire. Le jalon 4 ajoute les siennes ici.
+pub fn implemented(action: Action) -> bool {
+    match action {
+        Action::Copy
+        | Action::Paste
+        | Action::ScrollPageUp
+        | Action::ScrollPageDown
+        | Action::ScrollToTop
+        | Action::ScrollToBottom
+        | Action::FontLarger
+        | Action::FontSmaller
+        | Action::FontReset
+        | Action::OpenSettings => false,
+    }
 }
 
 /// Les modificateurs du domaine.
@@ -176,7 +214,7 @@ fn named_key(key: NamedKey) -> Option<DomainNamed> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::keys::{Key as DKey, NamedKey as DNamed};
+    use domain::keys::{Action, Key as DKey, KeyBindings, NamedKey as DNamed, Platform};
     use domain::vt::{encode_key, TermModes};
     use rstest::rstest;
     use winit::keyboard::{
@@ -432,6 +470,36 @@ mod tests {
                 logo: true
             }
         );
+    }
+
+    fn shell_key(key: DKey, mods: Mods) -> KeyInput {
+        KeyInput {
+            key,
+            mods,
+            text: None,
+        }
+    }
+
+    #[rstest]
+    #[case::ctrl_0(DKey::Char('0'), Mods::CTRL)]
+    #[case::ctrl_moins(DKey::Char('-'), Mods::CTRL)]
+    #[case::ctrl_egal(DKey::Char('='), Mods::CTRL)]
+    #[case::ctrl_virgule(DKey::Char(','), Mods::CTRL)]
+    #[case::maj_inser(DKey::Named(DNamed::Insert), Mods::SHIFT)]
+    #[case::maj_debut(DKey::Named(DNamed::Home), Mods::SHIFT)]
+    #[case::maj_page_haut(DKey::Named(DNamed::PageUp), Mods::SHIFT)]
+    #[case::ctrl_maj_c(DKey::Char('c'), Mods::CTRL_SHIFT)]
+    #[case::ctrl_c(DKey::Char('c'), Mods::CTRL)]
+    fn sans_action_implementee_la_touche_va_au_shell(#[case] key: DKey, #[case] mods: Mods) {
+        let bindings = KeyBindings::defaults(Platform::Windows);
+        assert_eq!(route(&bindings, &shell_key(key, mods)), Route::Shell);
+    }
+
+    #[test]
+    fn aucune_action_n_est_encore_implementee() {
+        for action in Action::ALL {
+            assert!(!implemented(action), "{action}");
+        }
     }
 
     #[test]
