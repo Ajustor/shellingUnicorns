@@ -10,6 +10,9 @@ mod gpu;
 mod grid_renderer;
 mod instances;
 mod palette;
+// Branché à la fenêtre à la Task 5 du jalon 3c.
+#[cfg_attr(not(test), allow(dead_code))]
+mod wake;
 mod window;
 
 use winit::event_loop::{ControlFlow, EventLoop};
