@@ -63,6 +63,7 @@ pub enum NamedKey {
     Enter,
     Escape,
     Space,
+    Backspace,
     Up,
     Down,
     Left,
@@ -79,7 +80,7 @@ pub enum Key {
 }
 
 /// Les noms des touches nommées, tels qu'on les écrit (F1-F24 à part).
-const NAMES: [(&str, NamedKey); 14] = [
+const NAMES: [(&str, NamedKey); 15] = [
     ("PageUp", NamedKey::PageUp),
     ("PageDown", NamedKey::PageDown),
     ("Home", NamedKey::Home),
@@ -90,6 +91,7 @@ const NAMES: [(&str, NamedKey); 14] = [
     ("Enter", NamedKey::Enter),
     ("Escape", NamedKey::Escape),
     ("Space", NamedKey::Space),
+    ("Backspace", NamedKey::Backspace),
     ("Up", NamedKey::Up),
     ("Down", NamedKey::Down),
     ("Left", NamedKey::Left),
@@ -519,6 +521,7 @@ mod tests {
     #[case("Ctrl+Shift+Alt+Super+F12")]
     #[case("Space")]
     #[case("Shift+Up")]
+    #[case("Ctrl+Backspace")]
     fn un_raccourci_s_ecrit_comme_il_se_lit(#[case] text: &str) {
         assert_eq!(chord(text).to_string(), text);
     }
