@@ -124,13 +124,15 @@ mod tests {
             .join(&name);
         fs::create_dir_all(&absolute).expect("dossier");
         fs::write(absolute.join("outil.exe"), b"").expect("fichier");
-        assert!(relative.join("outil.exe").is_file());
-        assert_eq!(find_in(&[relative, PathBuf::new()], "outil.exe"), None);
-        assert_eq!(
-            find_in(std::slice::from_ref(&absolute), "outil.exe"),
-            Some(absolute.join("outil.exe"))
-        );
+        // Tout calculer, ranger, puis vérifier : un échec ne laisse rien
+        // dans l'arbre du dépôt.
+        let reachable = relative.join("outil.exe").is_file();
+        let from_relative = find_in(&[relative, PathBuf::new()], "outil.exe");
+        let from_absolute = find_in(std::slice::from_ref(&absolute), "outil.exe");
         let _ = fs::remove_dir_all(&absolute);
+        assert!(reachable);
+        assert_eq!(from_relative, None);
+        assert_eq!(from_absolute, Some(absolute.join("outil.exe")));
     }
 
     #[test]
