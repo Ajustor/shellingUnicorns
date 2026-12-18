@@ -15,6 +15,19 @@ use domain::keys::{Key, NamedKey};
 use domain::session::{should_close, CloseOnExit, ExitStatus};
 use domain::vt::KeyInput;
 
+/// Le message d'un fil d'ouverture arrêté sans résultat (panique).
+const OPENING_THREAD_STOPPED: &str = "le fil d'ouverture s'est arrêté";
+
+/// Réveille la fenêtre en quittant le fil d'ouverture, résultat envoyé ou
+/// panique : la fenêtre relit alors le canal (résultat, ou fil arrêté).
+struct NotifyOnDrop(Arc<dyn Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify();
+    }
+}
+
 /// Saisies gardées au plus pendant l'ouverture (au-delà, jetées).
 pub const MAX_QUEUED: usize = 1024;
 
@@ -150,6 +163,9 @@ impl Pane {
         let spawned = thread::Builder::new()
             .name("ouverture du shell".into())
             .spawn(move || {
+                // Après l'envoi (dernier lâché) : réveillée, la fenêtre
+                // trouve le résultat.
+                let _wake = NotifyOnDrop(Arc::clone(&notify));
                 let start = Instant::now();
                 // Gardée en cache par l'adaptateur : seule la première coûte.
                 let count = shells.profiles().len();
@@ -172,11 +188,10 @@ impl Pane {
                         start.elapsed()
                     );
                 }
-                // Le panneau a pu disparaître : la session est alors lâchée
-                // (et son processus arrêté) ici.
-                if sender.send(opened).is_ok() {
-                    // Après l'envoi : réveillée, la fenêtre trouve le résultat.
-                    notify.notify();
+                // Le panneau a pu disparaître pendant l'ouverture : la
+                // session est alors fermée ici.
+                if let Err(mpsc::SendError(Ok(mut orphan))) = sender.send(opened) {
+                    orphan.session.close();
                 }
             });
         match spawned {
@@ -199,18 +214,19 @@ impl Pane {
             return;
         };
         let opened = match opening.result.try_recv() {
-            Ok(opened) => opened,
+            Ok(Ok(opened)) => Ok(opened),
+            Ok(Err(error)) => Err(error.to_string()),
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err(OpenError::NoShell),
+            Err(TryRecvError::Disconnected) => Err(OPENING_THREAD_STOPPED.to_string()),
         };
         let opened_size = opening.size;
         self.opening = None;
         match opened {
             Ok(opened) => self.opened(opened, opened_size),
-            Err(error) => {
-                log::warn!("ouverture de la session : {error}");
+            Err(message) => {
+                log::warn!("ouverture de la session : {message}");
                 self.queued.clear();
-                self.state = PaneState::Failed(error.to_string());
+                self.state = PaneState::Failed(message);
             }
         }
     }
@@ -329,6 +345,8 @@ impl Pane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chrome::ChromeState;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Condvar, Mutex};
     use std::time::Duration;
 
@@ -366,6 +384,8 @@ mod tests {
     struct Shared {
         factory: Arc<Mutex<FakeSessionFactory>>,
         gate: Arc<Gate>,
+        /// La prochaine ouverture panique (fil d'ouverture arrêté).
+        panics: Arc<AtomicBool>,
     }
 
     impl SessionFactory for Shared {
@@ -376,6 +396,9 @@ mod tests {
             notify: Arc<dyn Notify>,
         ) -> Result<Box<dyn TerminalSession>, SessionError> {
             self.gate.wait();
+            if self.panics.load(Ordering::SeqCst) {
+                panic!("fabrique en panne (voulu par le test)");
+            }
             self.factory
                 .lock()
                 .expect("fabrique")
@@ -387,6 +410,7 @@ mod tests {
         pane: Pane,
         factory: Arc<Mutex<FakeSessionFactory>>,
         gate: Arc<Gate>,
+        panics: Arc<AtomicBool>,
         notify: Arc<CountingNotify>,
     }
 
@@ -423,6 +447,7 @@ mod tests {
     ) -> Setup {
         let factory = Arc::new(Mutex::new(factory));
         let gate = Arc::new(Gate::default());
+        let panics = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(CountingNotify::default());
         let shells = FakeShellDetector(vec![
             Profile::new("pwsh", "pwsh.exe"),
@@ -432,6 +457,7 @@ mod tests {
             Box::new(Shared {
                 factory: Arc::clone(&factory),
                 gate: Arc::clone(&gate),
+                panics: Arc::clone(&panics),
             }),
             Box::new(shells),
             preferred.map(str::to_string),
@@ -442,6 +468,7 @@ mod tests {
             pane,
             factory,
             gate,
+            panics,
             notify,
         }
     }
@@ -778,16 +805,75 @@ mod tests {
     }
 
     #[test]
-    fn la_file_d_attente_est_bornee() {
+    fn la_file_d_attente_est_bornee_et_garde_les_premieres_dans_l_ordre() {
         let mut s = setup(CloseOnExit::OnSuccess);
         s.gate.set_closed(true);
-        s.pane.set_size(SIZE);
-        for _ in 0..MAX_QUEUED + 10 {
-            s.pane.key(&char_key('q'));
+        // Une ligne assez large pour tout voir.
+        let wide = GridSize {
+            cols: 2048,
+            rows: 2,
+        };
+        s.pane.set_size(wide);
+        let letter = |i: usize| char::from(b'a' + (i % 26) as u8);
+        for i in 0..MAX_QUEUED + 10 {
+            s.pane.key(&char_key(letter(i)));
         }
         assert_eq!(s.pane.queued_len(), MAX_QUEUED);
         s.gate.set_closed(false);
         s.settle();
         assert_eq!(s.pane.queued_len(), 0);
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        s.pane.refresh(&mut grid);
+        let expected: String = (0..MAX_QUEUED).map(letter).collect();
+        assert_eq!(grid.row_text(0).trim_end(), expected);
+    }
+
+    #[test]
+    fn un_fil_d_ouverture_qui_panique_donne_failed_et_reveille() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        s.panics.store(true, Ordering::SeqCst);
+        s.pane.set_size(SIZE);
+        s.settle();
+        assert_eq!(
+            s.pane.state(),
+            &PaneState::Failed("le fil d'ouverture s'est arrêté".into())
+        );
+        assert!(s.notify.count() > 0, "la fenêtre doit être réveillée");
+        let state = ChromeState::new(None, s.pane.state(), None, None);
+        assert!(state
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("le fil d'ouverture s'est arrêté")));
+
+        // La fabrique reste utilisable (verrou empoisonné repris).
+        s.panics.store(false, Ordering::SeqCst);
+        s.pane.key(&enter());
+        s.settle();
+        assert_eq!(s.pane.state(), &PaneState::Running);
+    }
+
+    #[test]
+    fn un_panneau_lache_pendant_l_ouverture_ferme_la_session_ouverte_ensuite() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        s.gate.set_closed(true);
+        s.pane.set_size(SIZE);
+        let Setup {
+            pane,
+            factory,
+            gate,
+            ..
+        } = s;
+        drop(pane);
+        gate.set_closed(false);
+        let mut closed = None;
+        for _ in 0..5000 {
+            let handle = factory.lock().expect("fabrique").last_handle();
+            if let Some(status) = handle.and_then(|h| h.exit_status()) {
+                closed = Some(status);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(closed, Some(ExitStatus { code: None }));
     }
 }

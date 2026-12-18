@@ -104,6 +104,11 @@ impl FakeSessionHandle {
     pub fn size(&self) -> GridSize {
         lock(&self.screen).size
     }
+
+    /// La fin du processus : `code: None` après `close`.
+    pub fn exit_status(&self) -> Option<ExitStatus> {
+        lock(&self.screen).exit
+    }
 }
 
 /// Une session qui renvoie en écho ce qu'on lui écrit.
