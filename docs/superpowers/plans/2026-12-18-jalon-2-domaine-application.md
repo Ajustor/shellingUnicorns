@@ -14,6 +14,12 @@
 
 **Fini quand :** tous les tests passent (domaine et application), la couverture du domaine dépasse 90 % (`cargo llvm-cov -p domain --fail-under-lines 90` en CI), et `application/tests/session_en_memoire.rs` ouvre une fausse session, y écrit et lit sa grille.
 
+**Limites connues, laissées au jalon 3 (ne pas les signaler en relecture, ne pas les construire ici) :** le contrat `TerminalSession`/`GridBuffer` sera complété quand l'API d'`alacritty_terminal` sera en main.
+- `Cell.ch` est un seul `char` : les marques combinantes et les emoji composés (ZWJ) seront perdus jusqu'à ce qu'une cellule puisse porter un graphème.
+- Pas de suivi des lignes modifiées (lignes sales) dans `GridBuffer`.
+- Pas de `scroll`, de `selection` ni de taille de cellule en pixels dans `TerminalSession`.
+- La saisie est en octets bruts : l'encodage des touches selon les modes du terminal (curseur application, etc.) viendra avec l'infrastructure.
+
 ---
 
 ## Structure des fichiers
@@ -583,6 +589,8 @@ Règles des remplacements, dans l'ordre des entrées :
 3. La première entrée valide d'une action efface ses raccourcis par défaut ; chaque entrée suivante lui ajoute un raccourci.
 4. Un raccourci déjà pris par le défaut d'une autre action lui est repris sans message ; déjà pris par une entrée précédente pour une autre action, il est signalé et la première entrée gagne.
 
+Règle de recherche (`lookup`) : sur un clavier AZERTY, `0`, `+` ou `=` demandent Maj, et la présentation recevra Ctrl+Maj+0. Si la combinaison exacte n'a pas d'action, que Maj est enfoncée et que la touche est un caractère qui n'est pas une lettre, on réessaie sans Maj. Les lettres ne sont jamais concernées : Ctrl+C reste au shell.
+
 **Files:**
 - Create: `crates/domain/src/keys.rs`
 - Modify: `crates/domain/src/lib.rs` (ajouter `pub mod keys;`)
@@ -670,6 +678,13 @@ mod tests {
     #[case(Platform::Linux, "Ctrl++", Some(Action::FontLarger))]
     #[case(Platform::Linux, "Ctrl+=", Some(Action::FontLarger))]
     #[case(Platform::Linux, "Shift+PageUp", Some(Action::ScrollPageUp))]
+    #[case(Platform::Linux, "Ctrl+Shift+0", Some(Action::FontReset))]
+    #[case(Platform::Linux, "Ctrl+Shift++", Some(Action::FontLarger))]
+    #[case(Platform::Windows, "Ctrl+Shift+=", Some(Action::FontLarger))]
+    #[case(Platform::MacOs, "Shift+Cmd+0", Some(Action::FontReset))]
+    #[case(Platform::Linux, "Ctrl+Shift+C", Some(Action::Copy))]
+    #[case(Platform::Linux, "Ctrl+C", None)]
+    #[case(Platform::Linux, "Ctrl+Shift+X", None)]
     fn les_raccourcis_par_defaut(
         #[case] platform: Platform,
         #[case] text: &str,
@@ -1127,9 +1142,26 @@ impl KeyBindings {
         }
     }
 
-    /// L'action de `chord`, s'il en a une.
+    /// L'action de `chord`, s'il en a une. Sans action exacte, un caractère
+    /// qui n'est pas une lettre est recherché aussi sans Maj (sur AZERTY,
+    /// `0` et `+` demandent Maj) ; une lettre jamais.
     pub fn lookup(&self, chord: &KeyChord) -> Option<Action> {
-        self.by_chord.get(chord).copied()
+        if let Some(action) = self.by_chord.get(chord) {
+            return Some(*action);
+        }
+        match chord.key {
+            Key::Char(c) if chord.mods.shift && !c.is_alphabetic() => {
+                let unshifted = KeyChord::new(
+                    Mods {
+                        shift: false,
+                        ..chord.mods
+                    },
+                    chord.key,
+                );
+                self.by_chord.get(&unshifted).copied()
+            }
+            _ => None,
+        }
     }
 
     /// Les raccourcis de `action`, triés par leur écriture.
@@ -1205,7 +1237,7 @@ Note sur `Key::parse` : `u8::from_str` accepte un `+` initial (`"+5"`) ; le test
 - [ ] **Step 4 : Les voir passer**
 
 Run: `RUSTC_WRAPPER= cargo test -p domain keys`
-Expected: PASS (50 tests : 11 + 7 + 7 + 1 + 11 + 3 + 1 + 1 + 3 + 1 + 1 + 1 + 1 + 1).
+Expected: PASS (57 tests : 11 + 7 + 7 + 1 + 18 + 3 + 1 + 1 + 3 + 1 + 1 + 1 + 1 + 1).
 
 - [ ] **Step 5 : Commit**
 
@@ -2263,7 +2295,7 @@ pub enum UpdateError {
 
 use std::sync::Arc;
 
-use domain::config::RawConfig;
+use domain::config::{ConfigIssue, RawConfig};
 use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
@@ -2311,10 +2343,20 @@ pub trait ShellDetector: Send + Sync {
     fn profiles(&self) -> Vec<Profile>;
 }
 
+/// config.toml lu : les valeurs brutes, et ce que la lecture a écarté
+/// (une valeur du mauvais type comme `font.size = "grand"`, une clé
+/// inconnue), chaque problème nommant sa clé.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReadConfig {
+    pub raw: RawConfig,
+    pub issues: Vec<ConfigIssue>,
+}
+
 /// Lit config.toml.
 pub trait ConfigStore: Send + Sync {
-    /// Les valeurs brutes, ou `None` s'il n'y a pas encore de fichier.
-    fn load(&self) -> Result<Option<RawConfig>, ConfigError>;
+    /// Le fichier lu, ou `None` s'il n'y a pas encore de fichier. Une erreur
+    /// seulement quand le fichier entier est illisible (I/O, TOML invalide).
+    fn load(&self) -> Result<Option<ReadConfig>, ConfigError>;
 }
 
 /// Le presse-papiers du système.
@@ -2362,7 +2404,6 @@ pub trait Updates: Send {
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use domain::config::RawConfig;
 use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
@@ -2370,7 +2411,7 @@ use domain::session::ExitStatus;
 use crate::errors::{ClipboardError, ConfigError, SessionError, UpdateError};
 use crate::grid::GridBuffer;
 use crate::ports::{
-    Applied, Clipboard, ConfigStore, Notify, Release, SessionFactory, ShellDetector,
+    Applied, Clipboard, ConfigStore, Notify, ReadConfig, Release, SessionFactory, ShellDetector,
     TerminalSession, Updates,
 };
 
@@ -2579,12 +2620,13 @@ impl ShellDetector for FakeShellDetector {
     }
 }
 
-/// Un config.toml en mémoire : absent, présent, ou illisible.
+/// Un config.toml en mémoire : absent, lu (avec ses problèmes de lecture),
+/// ou illisible.
 #[derive(Debug)]
-pub struct FakeConfigStore(pub Result<Option<RawConfig>, ConfigError>);
+pub struct FakeConfigStore(pub Result<Option<ReadConfig>, ConfigError>);
 
 impl ConfigStore for FakeConfigStore {
-    fn load(&self) -> Result<Option<RawConfig>, ConfigError> {
+    fn load(&self) -> Result<Option<ReadConfig>, ConfigError> {
         self.0.clone()
     }
 }
@@ -2722,6 +2764,7 @@ mod tests {
     use super::*;
     use crate::errors::ConfigError;
     use crate::fakes::FakeConfigStore;
+    use crate::ports::ReadConfig;
     use domain::config::RawConfig;
 
     fn run(store: FakeConfigStore) -> LoadedConfig {
@@ -2741,14 +2784,34 @@ mod tests {
 
     #[test]
     fn un_fichier_est_valide() {
-        let loaded = run(FakeConfigStore(Ok(Some(RawConfig {
-            font_size: Some(16.0),
-            theme: Some("solarized".into()),
-            ..RawConfig::default()
+        let loaded = run(FakeConfigStore(Ok(Some(ReadConfig {
+            raw: RawConfig {
+                font_size: Some(16.0),
+                theme: Some("solarized".into()),
+                ..RawConfig::default()
+            },
+            issues: Vec::new(),
         }))));
         assert_eq!(loaded.config.font_size, 16.0);
         assert_eq!(loaded.issues.len(), 1);
         assert_eq!(loaded.issues[0].key, "theme");
+    }
+
+    #[test]
+    fn les_problemes_de_lecture_passent_avant_ceux_de_validation() {
+        let loaded = run(FakeConfigStore(Ok(Some(ReadConfig {
+            raw: RawConfig {
+                theme: Some("solarized".into()),
+                ..RawConfig::default()
+            },
+            issues: vec![ConfigIssue::new(
+                "font.size",
+                "nombre attendu, « grand » ignoré",
+            )],
+        }))));
+        let keys: Vec<&str> = loaded.issues.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, vec!["font.size", "theme"]);
+        assert_eq!(loaded.config.font_size, Config::defaults(Platform::Linux).font_size);
     }
 
     #[test]
@@ -2956,8 +3019,10 @@ impl LoadConfig<'_> {
                 config: Config::defaults(self.platform),
                 issues: Vec::new(),
             },
-            Ok(Some(raw)) => {
-                let (config, issues) = Config::from_raw(&raw, self.platform);
+            Ok(Some(read)) => {
+                let (config, invalid) = Config::from_raw(&read.raw, self.platform);
+                let mut issues = read.issues;
+                issues.extend(invalid);
                 LoadedConfig { config, issues }
             }
             Err(error) => LoadedConfig {
@@ -3073,7 +3138,7 @@ impl CheckForUpdate<'_> {
 - [ ] **Step 4 : Les voir passer**
 
 Run: `RUSTC_WRAPPER= cargo test -p application`
-Expected: PASS (7 grille + 3 + 4 + 5 = 19 tests).
+Expected: PASS (7 grille + 4 + 4 + 5 = 20 tests).
 
 - [ ] **Step 5 : Commit**
 
@@ -3185,7 +3250,7 @@ RUSTC_WRAPPER= cargo clippy --workspace --all-targets --all-features -- -D warni
 RUSTC_WRAPPER= cargo test --workspace
 RUSTC_WRAPPER= bash scripts/check-architecture.sh
 ```
-Expected: tout passe. `cargo test --workspace` : domaine 15 + 12 + 8 + 14 + 6 + 50 + 25 + 20 = 150 tests, application 19 + 1.
+Expected: tout passe. `cargo test --workspace` : domaine 15 + 12 + 8 + 14 + 6 + 57 + 25 + 20 = 157 tests, application 20 + 1.
 
 - [ ] **Step 4 : Commit**
 
