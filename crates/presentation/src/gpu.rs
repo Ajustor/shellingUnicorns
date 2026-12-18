@@ -19,6 +19,43 @@ pub enum GpuError {
     Unsupported,
 }
 
+/// Les backends essayés d'abord, sauf `WGPU_BACKEND` (qui l'emporte).
+/// Sous Windows, DX12 seul : initialiser aussi Vulkan et OpenGL coûte
+/// 250 à 400 ms au démarrage (mesuré ici), et la première image arrive
+/// plus tôt avec DX12. Ailleurs, les backends par défaut.
+fn preferred_backends() -> wgpu::Backends {
+    let default = if cfg!(windows) {
+        wgpu::Backends::DX12
+    } else {
+        wgpu::Backends::default()
+    };
+    default.with_env()
+}
+
+/// L'instance, la surface de `window` et un adaptateur qui la prend en
+/// charge, sur `backends`.
+fn open_adapter(
+    window: &Arc<Window>,
+    backends: wgpu::Backends,
+    steps: &mut Steps,
+) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter), GpuError> {
+    let mut descriptor =
+        wgpu::InstanceDescriptor::new_with_display_handle(Box::new(Arc::clone(window))).with_env();
+    descriptor.backends = backends;
+    let instance = wgpu::Instance::new(descriptor);
+    steps.mark("instance wgpu");
+    let surface = instance.create_surface(Arc::clone(window))?;
+    steps.mark("surface créée");
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        force_fallback_adapter: false,
+        compatible_surface: Some(&surface),
+        ..Default::default()
+    }))?;
+    steps.mark("adaptateur");
+    Ok((instance, surface, adapter))
+}
+
 /// Ce que donne la surface quand on lui demande une image.
 pub enum Acquired {
     /// L'image où dessiner, à présenter ensuite.
@@ -48,21 +85,17 @@ impl Gpu {
     /// fenêtre. Mode de présentation : `Mailbox` si disponible (latence
     /// faible sans déchirure), sinon `Fifo` (toujours disponible).
     pub fn new(window: Arc<Window>, steps: &mut Steps) -> Result<Self, GpuError> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
-                Box::new(Arc::clone(&window)),
-            ));
-        steps.mark("instance wgpu");
         let size = window.inner_size();
-        let surface = instance.create_surface(Arc::clone(&window))?;
-        steps.mark("surface créée");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))?;
-        steps.mark("adaptateur");
+        let preferred = preferred_backends();
+        let (instance, surface, adapter) = match open_adapter(&window, preferred, steps) {
+            Ok(opened) => opened,
+            // Sans adaptateur sur le backend préféré : tous les backends.
+            Err(error) if preferred != wgpu::Backends::all() => {
+                log::warn!("backend {preferred:?} : {error} ; essai de tous les backends");
+                open_adapter(&window, wgpu::Backends::all(), steps)?
+            }
+            Err(error) => return Err(error),
+        };
         log::info!("adaptateur GPU : {:?}", adapter.get_info());
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
