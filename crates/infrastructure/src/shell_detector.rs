@@ -25,15 +25,25 @@ fn path_dirs() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Le premier `dirs/<file>` qui existe.
+/// Le premier `dirs/<file>` qui existe. Les dossiers vides ou relatifs
+/// sont ignorés : ils se liraient depuis le dossier courant.
 fn find_in(dirs: &[PathBuf], file: &str) -> Option<PathBuf> {
     dirs.iter()
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(file))
         .find(|path| path.is_file())
 }
 
 fn profile(name: &str, path: &Path) -> Profile {
     Profile::new(name, path.to_string_lossy())
+}
+
+/// Le cmd que nomme `%ComSpec%`, quand il n'est pas dans le `PATH`.
+#[cfg(windows)]
+fn comspec() -> Option<PathBuf> {
+    std::env::var_os("ComSpec")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
 }
 
 #[cfg(windows)]
@@ -45,7 +55,11 @@ fn detect() -> Vec<Profile> {
         ("powershell", "powershell.exe"),
         ("cmd", "cmd.exe"),
     ] {
-        if let Some(path) = find_in(&dirs, file) {
+        let found_path = match find_in(&dirs, file) {
+            None if name == "cmd" => comspec(),
+            other => other,
+        };
+        if let Some(path) = found_path {
             let mut p = profile(name, &path);
             if name != "cmd" {
                 p.args.push("-NoLogo".into());
@@ -97,6 +111,26 @@ mod tests {
         );
         assert_eq!(find_in(&[a], "absent.exe"), None);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn les_dossiers_relatifs_ou_vides_du_path_sont_ignores() {
+        // Un dossier relatif se lirait depuis le dossier courant : un
+        // programme posé là ne doit pas être pris pour un shell.
+        let name = format!("su-relatif-{}", std::process::id());
+        let relative = std::path::PathBuf::from(&name);
+        let absolute = std::env::current_dir()
+            .expect("dossier courant")
+            .join(&name);
+        fs::create_dir_all(&absolute).expect("dossier");
+        fs::write(absolute.join("outil.exe"), b"").expect("fichier");
+        assert!(relative.join("outil.exe").is_file());
+        assert_eq!(find_in(&[relative, PathBuf::new()], "outil.exe"), None);
+        assert_eq!(
+            find_in(std::slice::from_ref(&absolute), "outil.exe"),
+            Some(absolute.join("outil.exe"))
+        );
+        let _ = fs::remove_dir_all(&absolute);
     }
 
     #[test]
