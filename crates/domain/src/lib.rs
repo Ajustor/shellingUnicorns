@@ -2,3 +2,4 @@
 
 pub mod color;
 pub mod grid;
+pub mod theme;
