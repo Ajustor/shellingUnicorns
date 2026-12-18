@@ -290,7 +290,15 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
             }
-            WindowEvent::Focused(focused) => running.pane.focus_changed(*focused),
+            WindowEvent::Focused(focused) => {
+                // Un relâché peut ne jamais arriver une fois le focus perdu
+                // (Alt+Tab pendant un tirer) : rien ne reste tenu.
+                if !focused {
+                    let commands = running.pointer.cancel();
+                    running.run_mouse(commands);
+                }
+                running.pane.focus_changed(*focused);
+            }
             _ => {}
         }
         // RedrawRequested ne passe pas par egui-winit : il y répond « à
@@ -556,7 +564,7 @@ impl Running {
             return false;
         };
         let pane = &self.pane;
-        let has_selection = || pane.selection_text().is_some();
+        let has_selection = || pane.has_selection();
         match keymap::route(&self.keys, &input, keymap::implemented, has_selection) {
             Route::Shell => {}
             Route::Action(action) => {
@@ -646,7 +654,13 @@ impl Running {
                     .press(button, at, mods, self.pane.modes(), Instant::now())
             }
             ElementState::Released if self.pointer.is_held() => {
-                self.pointer.release(button, at, mods)
+                let mut commands = self.pointer.release(button, at, mods);
+                // Relâché hors de la grille : plus rien ne reste tenu (les
+                // autres boutons rapportés sont relâchés aussi).
+                if !self.over_grid(&geometry, pos) {
+                    commands.extend(self.pointer.cancel());
+                }
+                commands
             }
             _ => return false,
         };

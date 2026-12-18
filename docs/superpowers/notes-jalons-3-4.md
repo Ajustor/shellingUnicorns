@@ -191,9 +191,10 @@ Relevé en faisant le 4a ; reste à faire.
   (`?2004h`) l'est, et ConPTY demande lui-même le focus (`?1004h`). Les
   programmes qui lisent la souris par l'API console (ou via WSL) restent à
   vérifier à la main.
-- Le pointeur tenu (appui sur la grille) n'est relâché que par le relâché
-  du même bouton : si la fenêtre perd le focus pendant un tirer, le
-  prochain clic le libère (pas d'annulation explicite).
+- Le pointeur tenu (appui sur la grille) est abandonné quand la fenêtre
+  perd le focus ou qu'un relâché arrive hors de la grille
+  (`Pointer::cancel`) : les boutons tenus pour l'application lui sont
+  rapportés relâchés.
 - Sous X11, le presse-papiers (`SystemClipboard`) sert le texte copié tant
   qu'il existe : il vit autant que la fenêtre ; un gestionnaire de
   presse-papiers le garde après la fermeture.

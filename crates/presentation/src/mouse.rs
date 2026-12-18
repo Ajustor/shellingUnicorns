@@ -131,6 +131,10 @@ impl WheelAccumulator {
         if !lines.is_finite() {
             return 0;
         }
+        // Changement de sens : la fraction de l'autre sens est oubliée.
+        if self.pending * lines < 0.0 {
+            self.pending = 0.0;
+        }
         self.pending += lines;
         // Une petite marge : 0,2 + 0,2 + 0,2… arrive bien à une ligne.
         let whole = (self.pending + self.pending.signum() * 1e-4).trunc();
@@ -168,11 +172,25 @@ pub enum Command {
     },
 }
 
-/// Un bouton tenu et où vont ses événements, fixé à l'appui.
+/// Les boutons tenus et où vont leurs événements, fixé au premier appui.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Held {
+    /// Le bouton du premier appui (celui de la sélection locale).
     button: MouseButton,
     to_app: bool,
+    /// Pour l'application : tous les boutons tenus ([`bit`]), chacun
+    /// rapporté à son relâché.
+    mask: u8,
+}
+
+const BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
+
+fn bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Right => 4,
+    }
 }
 
 /// L'aiguillage de la souris : un appui fixe la destination (application
@@ -228,17 +246,22 @@ impl Pointer {
         modes: TermModes,
         now: Instant,
     ) -> Vec<Command> {
-        match self.held {
+        match self.held.as_mut() {
             // Un autre bouton pendant un appui rapporté : rapporté aussi.
-            Some(Held { to_app: true, .. }) => {
-                return vec![report(MouseAction::Press(button), at, mods)]
+            Some(held) if held.to_app => {
+                held.mask |= bit(button);
+                return vec![report(MouseAction::Press(button), at, mods)];
             }
             // Pendant une sélection locale : ignoré.
             Some(_) => return Vec::new(),
             None => {}
         }
         let to_app = mouse_reported(modes, mods.shift);
-        self.held = Some(Held { button, to_app });
+        self.held = Some(Held {
+            button,
+            to_app,
+            mask: bit(button),
+        });
         self.last = Some(at);
         if to_app {
             return vec![report(MouseAction::Press(button), at, mods)];
@@ -263,6 +286,7 @@ impl Pointer {
             Some(Held {
                 button,
                 to_app: true,
+                ..
             }) => {
                 if same_cell(self.last, at) {
                     return Vec::new();
@@ -273,6 +297,7 @@ impl Pointer {
             Some(Held {
                 button: MouseButton::Left,
                 to_app: false,
+                ..
             }) => {
                 if self.last == Some(at) {
                     return Vec::new();
@@ -295,11 +320,12 @@ impl Pointer {
     }
 
     pub fn release(&mut self, button: MouseButton, at: ViewPoint, mods: Mods) -> Vec<Command> {
-        let Some(held) = self.held else {
+        let Some(held) = self.held.as_mut() else {
             return Vec::new();
         };
         if held.to_app {
-            if held.button == button {
+            held.mask &= !bit(button);
+            if held.mask == 0 {
                 self.held = None;
             }
             return vec![report(MouseAction::Release(button), at, mods)];
@@ -313,6 +339,25 @@ impl Pointer {
         } else {
             Vec::new()
         }
+    }
+
+    /// Abandonne ce qui est tenu (fenêtre qui perd le focus, relâché hors
+    /// de la grille) : les boutons tenus pour l'application lui sont
+    /// rapportés relâchés au dernier point, une sélection locale s'arrête
+    /// là où elle est.
+    pub fn cancel(&mut self) -> Vec<Command> {
+        let Some(held) = self.held.take() else {
+            return Vec::new();
+        };
+        if !held.to_app {
+            return Vec::new();
+        }
+        let at = self.last.unwrap_or_default();
+        BUTTONS
+            .into_iter()
+            .filter(|&b| held.mask & bit(b) != 0)
+            .map(|b| report(MouseAction::Release(b), at, Mods::NONE))
+            .collect()
     }
 
     /// `lines` entières de molette (positif : vers le haut).
@@ -702,5 +747,68 @@ mod tests {
         assert!(p.is_held());
         p.release(MouseButton::Left, a, Mods::NONE);
         assert!(!p.is_held());
+    }
+
+    #[test]
+    fn annuler_relache_ce_qui_va_a_l_application() {
+        let mut p = pointer(false, false);
+        let a = vp(2, 3, Side::Left);
+        let b = vp(2, 6, Side::Left);
+        let left = MouseButton::Left;
+        p.press(left, a, Mods::NONE, CLICK, Instant::now());
+        p.moved(b, Mods::NONE, CLICK);
+        assert_eq!(
+            p.cancel(),
+            vec![report(MouseAction::Release(left), b, Mods::NONE)]
+        );
+        assert!(!p.is_held());
+        assert_eq!(p.cancel(), vec![], "rien de tenu : rien à annuler");
+    }
+
+    #[test]
+    fn annuler_une_selection_locale_ne_rapporte_rien() {
+        let mut p = pointer(true, false);
+        let a = vp(0, 0, Side::Left);
+        p.press(MouseButton::Left, a, Mods::NONE, LOCAL, Instant::now());
+        assert_eq!(p.cancel(), vec![]);
+        assert!(!p.is_held());
+        assert_eq!(p.moved(vp(1, 1, Side::Left), Mods::NONE, LOCAL), vec![]);
+    }
+
+    #[test]
+    fn chaque_bouton_tenu_pour_l_application_est_relache() {
+        let mut p = pointer(false, false);
+        let a = vp(0, 0, Side::Left);
+        let (left, right) = (MouseButton::Left, MouseButton::Right);
+        p.press(left, a, Mods::NONE, CLICK, Instant::now());
+        p.press(right, a, Mods::NONE, CLICK, Instant::now());
+        assert_eq!(
+            p.release(left, a, Mods::NONE),
+            vec![report(MouseAction::Release(left), a, Mods::NONE)]
+        );
+        assert!(p.is_held(), "le bouton droit est encore tenu");
+        assert_eq!(
+            p.release(right, a, Mods::NONE),
+            vec![report(MouseAction::Release(right), a, Mods::NONE)]
+        );
+        assert!(!p.is_held());
+        // Annuler avec deux boutons tenus : deux relâchés.
+        p.press(left, a, Mods::NONE, CLICK, Instant::now());
+        p.press(right, a, Mods::NONE, CLICK, Instant::now());
+        assert_eq!(
+            p.cancel(),
+            vec![
+                report(MouseAction::Release(left), a, Mods::NONE),
+                report(MouseAction::Release(right), a, Mods::NONE)
+            ]
+        );
+    }
+
+    #[test]
+    fn la_molette_oublie_la_fraction_quand_elle_change_de_sens() {
+        let mut wheel = WheelAccumulator::default();
+        assert_eq!(wheel.lines(WheelDelta::Pixels(10.0), 16.0), 0);
+        assert_eq!(wheel.lines(WheelDelta::Pixels(-10.0), 16.0), 0);
+        assert_eq!(wheel.lines(WheelDelta::Pixels(-6.0), 16.0), -1);
     }
 }

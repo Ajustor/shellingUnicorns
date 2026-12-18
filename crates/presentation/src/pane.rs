@@ -168,6 +168,13 @@ impl Pane {
                 // Après l'envoi (dernier lâché) : réveillée, la fenêtre
                 // trouve le résultat.
                 let _wake = NotifyOnDrop(Arc::clone(&notify));
+                // Rangé ici, après le réveil : les variables sont lâchées
+                // dans l'ordre inverse, donc l'expéditeur avant le réveil,
+                // même en cas de panique. Capturé seulement, il serait
+                // lâché avec la fermeture, après le réveil : la fenêtre
+                // trouverait le canal encore ouvert et vide, croirait
+                // l'ouverture en cours, et rien ne la réveillerait plus.
+                let sender = sender;
                 let start = Instant::now();
                 // Gardée en cache par l'adaptateur : seule la première coûte.
                 let count = shells.profiles().len();
@@ -367,6 +374,14 @@ impl Pane {
         match (&self.state, &self.session) {
             (PaneState::Running, Some(session)) => session.selection_text(),
             _ => None,
+        }
+    }
+
+    /// Une sélection non vide existe (session en cours seulement).
+    pub fn has_selection(&self) -> bool {
+        match (&self.state, &self.session) {
+            (PaneState::Running, Some(session)) => session.has_selection(),
+            _ => false,
         }
     }
 
@@ -1055,5 +1070,64 @@ mod tests {
             grid.row_text(0)
         );
         assert_eq!(s.handle().inputs(), [FakeInput::Paste("bc".into())]);
+    }
+
+    #[test]
+    fn la_selection_existe_sans_en_lire_le_texte() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        assert!(!s.pane.has_selection());
+        s.pane.set_size(GridSize { cols: 10, rows: 2 });
+        s.settle();
+        s.handle().print("abc");
+        assert!(!s.pane.has_selection());
+        s.pane.select(SelectOp::Start {
+            at: at(0, 0),
+            kind: SelectKind::Line,
+        });
+        assert!(s.pane.has_selection());
+    }
+
+    /// Un `Notify` lent : il note qu'il a été appelé, puis tarde à rendre
+    /// la main (comme une boucle d'événements chargée).
+    struct SlowNotify(AtomicBool);
+
+    impl Notify for SlowNotify {
+        fn notify(&self) {
+            self.0.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    /// Réveillée par un fil d'ouverture qui a paniqué, la fenêtre doit
+    /// trouver le canal déjà fermé : sinon elle croit l'ouverture en cours
+    /// et plus rien ne la réveille.
+    #[test]
+    fn apres_une_panique_le_reveil_trouve_le_canal_ferme() {
+        let factory = Arc::new(Mutex::new(FakeSessionFactory::default()));
+        let notify = Arc::new(SlowNotify(AtomicBool::new(false)));
+        let mut pane = Pane::new(
+            Box::new(Shared {
+                factory,
+                gate: Arc::new(Gate::default()),
+                panics: Arc::new(AtomicBool::new(true)),
+            }),
+            Box::new(FakeShellDetector(vec![Profile::new("pwsh", "pwsh.exe")])),
+            None,
+            CloseOnExit::OnSuccess,
+            Arc::clone(&notify) as Arc<dyn Notify>,
+        );
+        pane.set_size(SIZE);
+        for _ in 0..5000 {
+            if notify.0.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(notify.0.load(Ordering::SeqCst), "pas de réveil");
+        pane.poll_open();
+        assert_eq!(
+            pane.state(),
+            &PaneState::Failed(OPENING_THREAD_STOPPED.into())
+        );
     }
 }
