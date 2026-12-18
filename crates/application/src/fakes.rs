@@ -14,8 +14,8 @@ use domain::vt::{encode_key, encode_paste, KeyInput, MouseInput, TermModes};
 use crate::errors::{ClipboardError, ConfigError, SessionError, UpdateError};
 use crate::grid::{CellFlags, GridBuffer, ScrollState};
 use crate::ports::{
-    Applied, Clipboard, ConfigStore, Downloaded, Notify, ReadConfig, Release, SessionFactory,
-    ShellDetector, TerminalSession, Updates,
+    Applied, Clipboard, ConfigStore, Downloaded, FaceQuery, FontFace, Notify, ReadConfig, Release,
+    SessionFactory, ShellDetector, SystemFonts, TerminalSession, Updates,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -610,6 +610,94 @@ impl Updates for FakeUpdates {
         match &self.refuse_install {
             Some(error) => Err(error.clone()),
             None => Ok(self.applied),
+        }
+    }
+}
+
+/// Les octets d'une police de test, partagés.
+pub type FakeFontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// Des polices du système en mémoire : des faces (octets fournis par le
+/// test), les caractères que chacune « contient » pour `covering`, et le
+/// journal des appels à `covering`.
+#[derive(Default)]
+pub struct FakeFonts {
+    faces: Vec<(FontFace, bool, bool, FakeFontBytes)>,
+    covers: Vec<(char, u64)>,
+    covering_calls: Log<char>,
+}
+
+impl fmt::Debug for FakeFonts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeFonts")
+            .field(
+                "faces",
+                &self.faces.iter().map(|face| &face.0).collect::<Vec<_>>(),
+            )
+            .field("covers", &self.covers)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FakeFonts {
+    /// Ajoute une face de `family` (gras, italique) aux octets `data`.
+    pub fn add_face(
+        &mut self,
+        family: &str,
+        bold: bool,
+        italic: bool,
+        monospaced: bool,
+        data: FakeFontBytes,
+    ) -> FontFace {
+        let face = FontFace {
+            id: self.faces.len() as u64,
+            index: 0,
+            family: family.to_string(),
+            monospaced,
+        };
+        self.faces.push((face.clone(), bold, italic, data));
+        face
+    }
+
+    /// `covering(ch)` rendra `face`.
+    pub fn cover(&mut self, ch: char, face: &FontFace) {
+        self.covers.push((ch, face.id));
+    }
+
+    /// Les caractères demandés à `covering`, dans l'ordre.
+    pub fn covering_calls(&self) -> Log<char> {
+        self.covering_calls.clone()
+    }
+}
+
+impl SystemFonts for FakeFonts {
+    fn family(&self, query: &FaceQuery<'_>) -> Option<FontFace> {
+        self.faces
+            .iter()
+            .find(|(face, bold, italic, _)| {
+                face.family.eq_ignore_ascii_case(query.family)
+                    && *bold == query.bold
+                    && *italic == query.italic
+            })
+            .map(|(face, ..)| face.clone())
+    }
+
+    fn covering(&self, ch: char) -> Option<FontFace> {
+        self.covering_calls.push(ch);
+        let id = self.covers.iter().find(|(c, _)| *c == ch)?.1;
+        self.faces
+            .iter()
+            .find(|(face, ..)| face.id == id)
+            .map(|(face, ..)| face.clone())
+    }
+
+    fn with_data(&self, face: &FontFace, read: &mut dyn FnMut(&[u8], u32)) -> bool {
+        match self.faces.iter().find(|(f, ..)| f.id == face.id) {
+            Some((f, _, _, data)) => {
+                read((**data).as_ref(), f.index);
+                true
+            }
+            None => false,
         }
     }
 }

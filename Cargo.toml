@@ -38,6 +38,10 @@ portable-pty = "0.9"
 nix = { version = "0.28", default-features = false, features = ["signal"] }
 # Texte seulement (pas d'images) ; Wayland par le protocole data-control.
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+# Polices du système : découverte (fontdb, fichiers projetés en mémoire par
+# sa feature memmap, jamais copiés) et lecture de la cmap (ttf-parser).
+fontdb = "0.24"
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
