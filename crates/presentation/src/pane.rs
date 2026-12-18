@@ -341,7 +341,6 @@ impl Pane {
     }
 
     /// Les modes du terminal (les défauts hors d'une session en cours).
-    #[allow(dead_code)] // Branché dans la fenêtre au commit suivant.
     pub fn modes(&self) -> TermModes {
         match (&self.state, &self.session) {
             (PaneState::Running, Some(session)) => session.modes(),
@@ -357,7 +356,6 @@ impl Pane {
     }
 
     /// Commence, étend ou efface la sélection (session en cours seulement).
-    #[allow(dead_code)] // Branché dans la fenêtre au commit suivant.
     pub fn select(&mut self, op: SelectOp) {
         if let Some(session) = self.running() {
             session.select(op);
@@ -374,7 +372,6 @@ impl Pane {
 
     /// Un événement souris pour l'application (session en cours
     /// seulement : il n'a de sens qu'au moment où il arrive).
-    #[allow(dead_code)] // Branché dans la fenêtre au commit suivant.
     pub fn mouse(&mut self, input: &MouseInput) {
         if let Some(session) = self.running() {
             if let Err(error) = session.send_mouse(input) {
@@ -399,7 +396,6 @@ impl Pane {
     }
 
     /// La fenêtre prend ou perd le focus (session en cours seulement).
-    #[allow(dead_code)] // Branché dans la fenêtre au commit suivant.
     pub fn focus_changed(&mut self, focused: bool) {
         if let Some(session) = self.running() {
             if let Err(error) = session.focus_changed(focused) {

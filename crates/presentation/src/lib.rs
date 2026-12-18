@@ -9,8 +9,6 @@ mod gpu;
 mod grid_renderer;
 mod instances;
 mod keymap;
-// Branché dans la fenêtre au commit suivant.
-#[allow(dead_code)]
 mod mouse;
 mod palette;
 mod pane;

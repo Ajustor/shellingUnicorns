@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 use application::grid::GridBuffer;
 use application::ports::{Clipboard, Notify};
 use domain::grid::{CellSize, GridSize};
-use domain::keys::{Action, KeyBindings};
-use domain::view::Scroll;
+use domain::keys::{Action, Key, KeyBindings, Mods, NamedKey};
+use domain::view::{Scroll, SelectOp};
+use domain::vt::{KeyInput, MouseButton};
 use egui::{ViewportEvent, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, KeyEvent, WindowEvent};
+use winit::event::{ElementState, Ime, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::monitor::MonitorHandle;
@@ -28,6 +29,9 @@ use crate::gpu::{Acquired, Gpu};
 use crate::grid_renderer::GridRenderer;
 use crate::instances::{Frame, Quads};
 use crate::keymap::{self, KeyParts, Route};
+use crate::mouse::{
+    on_resize_edge, Command, GridGeometry, Pointer, PointerSettings, WheelAccumulator, WheelDelta,
+};
 use crate::palette::TermPalette;
 use crate::pane::{Pane, PaneEvent, PaneState};
 use crate::timing::Steps;
@@ -121,6 +125,13 @@ struct Running {
     keys: KeyBindings,
     /// Le presse-papiers du système.
     clipboard: Box<dyn Clipboard>,
+    /// L'aiguillage de la souris sur la grille.
+    pointer: Pointer,
+    wheel: WheelAccumulator,
+    /// La dernière position du pointeur (pixels physiques).
+    cursor_px: Option<[f32; 2]>,
+    /// Les pixels par point de la dernière image.
+    pixels_per_point: f32,
     /// Les modificateurs du dernier `ModifiersChanged`.
     modifiers: ModifiersState,
     /// La session est à relire (sortie, fin, ouverture finie, touche hors
@@ -261,6 +272,25 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
             WindowEvent::ModifiersChanged(modifiers) => running.modifiers = modifiers.state(),
+            // La souris sur la grille va au terminal ; ailleurs (barre de
+            // titre, bords, bandes), à egui.
+            WindowEvent::CursorMoved { position, .. } => {
+                running.cursor_px = Some([position.x as f32, position.y as f32]);
+                if running.pointer_moved() {
+                    return;
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if running.mouse_button(*state, *button) {
+                    return;
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if running.mouse_wheel(*delta) {
+                    return;
+                }
+            }
+            WindowEvent::Focused(focused) => running.pane.focus_changed(*focused),
             _ => {}
         }
         // RedrawRequested ne passe pas par egui-winit : il y répond « à
@@ -444,6 +474,7 @@ impl Running {
         let grid_renderer = GridRenderer::new(&gpu.device, gpu.config.format, atlas.size());
         steps.mark("GridRenderer");
 
+        let pixels_per_point = window.scale_factor() as f32;
         Ok(Self {
             window,
             gpu,
@@ -465,6 +496,13 @@ impl Running {
             wake,
             keys: config.keys,
             clipboard,
+            pointer: Pointer::new(PointerSettings {
+                copy_on_select: config.copy_on_select,
+                right_click_paste: config.right_click_paste,
+            }),
+            wheel: WheelAccumulator::default(),
+            cursor_px: None,
+            pixels_per_point,
             modifiers: ModifiersState::empty(),
             session_stale: true,
             quads_stale: true,
@@ -535,6 +573,136 @@ impl Running {
         } else {
             self.session_stale = true;
             true
+        }
+    }
+
+    /// La grille affichée, en pixels physiques (avant la première image :
+    /// rien).
+    fn geometry(&self) -> Option<GridGeometry> {
+        self.grid_size?;
+        let m = self.rasterizer.metrics();
+        Some(GridGeometry {
+            origin: self.grid_origin,
+            cell: [m.width, m.height],
+            size: self.grid.size(),
+        })
+    }
+
+    /// `pos` est sur la grille, hors des bords de redimensionnement
+    /// (qui restent à egui).
+    fn over_grid(&self, geometry: &GridGeometry, pos: [f32; 2]) -> bool {
+        if !geometry.contains(pos) {
+            return false;
+        }
+        if !unicorns_ui::window::resizable(self.egui.egui_ctx()) {
+            return true;
+        }
+        let size = self.window.inner_size();
+        let ppp = self.pixels_per_point;
+        !on_resize_edge(
+            pos,
+            [size.width as f32, size.height as f32],
+            unicorns_ui::window::BORDER * ppp,
+            // Les coins du bas d'unicorns-ui (8 points).
+            8.0 * ppp,
+        )
+    }
+
+    /// Le pointeur a bougé : rend `true` s'il est pris par le terminal (un
+    /// bouton tenu depuis un appui sur la grille) ; sans bouton, egui le
+    /// voit aussi.
+    fn pointer_moved(&mut self) -> bool {
+        let (Some(pos), Some(geometry)) = (self.cursor_px, self.geometry()) else {
+            return false;
+        };
+        let held = self.pointer.is_held();
+        if held || self.over_grid(&geometry, pos) {
+            let mods = keymap::mods(self.modifiers);
+            let commands = self
+                .pointer
+                .moved(geometry.cell_at(pos), mods, self.pane.modes());
+            self.run_mouse(commands);
+        }
+        held
+    }
+
+    /// Un bouton : un appui sur la grille la prend jusqu'à son relâché
+    /// (même hors de la fenêtre). Rend `true` si le terminal l'a pris.
+    fn mouse_button(&mut self, state: ElementState, button: winit::event::MouseButton) -> bool {
+        let button = match button {
+            winit::event::MouseButton::Left => MouseButton::Left,
+            winit::event::MouseButton::Right => MouseButton::Right,
+            winit::event::MouseButton::Middle => MouseButton::Middle,
+            _ => return self.pointer.is_held(),
+        };
+        let (Some(pos), Some(geometry)) = (self.cursor_px, self.geometry()) else {
+            return false;
+        };
+        let at = geometry.cell_at(pos);
+        let mods = keymap::mods(self.modifiers);
+        let commands = match state {
+            ElementState::Pressed if self.pointer.is_held() || self.over_grid(&geometry, pos) => {
+                self.pointer
+                    .press(button, at, mods, self.pane.modes(), Instant::now())
+            }
+            ElementState::Released if self.pointer.is_held() => {
+                self.pointer.release(button, at, mods)
+            }
+            _ => return false,
+        };
+        self.run_mouse(commands);
+        true
+    }
+
+    /// La molette sur la grille : défilement, flèches ou application.
+    fn mouse_wheel(&mut self, delta: MouseScrollDelta) -> bool {
+        let (Some(pos), Some(geometry)) = (self.cursor_px, self.geometry()) else {
+            return false;
+        };
+        if !self.pointer.is_held() && !self.over_grid(&geometry, pos) {
+            return false;
+        }
+        let delta = match delta {
+            MouseScrollDelta::LineDelta(_, y) => WheelDelta::Lines(y),
+            MouseScrollDelta::PixelDelta(p) => WheelDelta::Pixels(p.y as f32),
+        };
+        let lines = self.wheel.lines(delta, geometry.cell[1]);
+        let mods = keymap::mods(self.modifiers);
+        let commands = self
+            .pointer
+            .wheel(lines, geometry.cell_at(pos), mods, self.pane.modes());
+        self.run_mouse(commands);
+        true
+    }
+
+    /// Exécute ce que l'aiguillage de la souris demande.
+    fn run_mouse(&mut self, commands: Vec<Command>) {
+        for command in commands {
+            match command {
+                Command::Report(input) => self.pane.mouse(&input),
+                Command::Select(op) => self.pane.select(op),
+                Command::CopySelection => {
+                    self.copy_selection();
+                }
+                Command::RightClick => {
+                    if self.copy_selection() {
+                        self.pane.select(SelectOp::Clear);
+                    } else {
+                        self.paste_clipboard();
+                    }
+                }
+                Command::Scroll(lines) => self.pane.scroll(Scroll::Lines(lines)),
+                Command::Arrows { up, count } => {
+                    let arrow = KeyInput {
+                        key: Key::Named(if up { NamedKey::Up } else { NamedKey::Down }),
+                        mods: Mods::NONE,
+                        text: None,
+                    };
+                    for _ in 0..count {
+                        self.pane.key(&arrow);
+                    }
+                }
+            }
         }
     }
 
@@ -612,7 +780,8 @@ impl Running {
             self.pane.state(),
             self.pane.missing_preferred.as_deref(),
             self.pane.profile(),
-        );
+        )
+        .with_scroll(self.grid.scroll);
         if chrome_state.window_title() != self.title {
             self.title = chrome_state.window_title().to_string();
             self.window.set_title(&self.title);
@@ -646,6 +815,7 @@ impl Running {
         self.viewport.events.clear();
 
         let pixels_per_point = output.pixels_per_point;
+        self.pixels_per_point = pixels_per_point;
         let primitives = ctx.tessellate(output.shapes, pixels_per_point);
         // Même si l'image est sautée ensuite : les masques téléversés ne le
         // sont qu'une fois.
