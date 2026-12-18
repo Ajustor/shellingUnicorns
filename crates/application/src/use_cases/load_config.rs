@@ -104,6 +104,16 @@ mod tests {
     }
 
     #[test]
+    fn un_fichier_inaccessible_donne_les_defauts_et_le_dit() {
+        let loaded = run(FakeConfigStore(Err(ConfigError::Io("accès refusé".into()))));
+        assert_eq!(loaded.config, Config::defaults(Platform::Linux));
+        assert_eq!(
+            loaded.issues,
+            vec![ConfigIssue::new("config.toml", "illisible : accès refusé")]
+        );
+    }
+
+    #[test]
     fn un_fichier_illisible_donne_les_defauts_et_le_dit() {
         let loaded = run(FakeConfigStore(Err(ConfigError::Parse {
             line: 3,
