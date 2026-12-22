@@ -51,6 +51,9 @@ pub struct Services {
     pub config: domain::config::Config,
     /// Le début du processus (mesure du démarrage).
     pub started: std::time::Instant,
+    /// Les octets du tas Rust en cours, si l'app les compte (feature
+    /// `memstats`) : journalisés après la première image et l'invite.
+    pub heap: Option<fn() -> usize>,
 }
 
 /// Ouvre la fenêtre et rend la main quand elle est fermée.

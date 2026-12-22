@@ -21,6 +21,17 @@ fn platform() -> Platform {
     }
 }
 
+/// Le tas Rust compté (feature `memstats`, mesure seulement) : `cap`
+/// enveloppe l'allocateur du système, sans `unsafe` de notre côté.
+#[cfg(feature = "memstats")]
+#[global_allocator]
+static HEAP: cap::Cap<std::alloc::System> = cap::Cap::new(std::alloc::System, usize::MAX);
+
+#[cfg(feature = "memstats")]
+fn heap_bytes() -> usize {
+    HEAP.allocated()
+}
+
 fn main() -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
@@ -50,6 +61,10 @@ fn main() -> anyhow::Result<()> {
         fonts: Box::new(|| std::sync::Arc::new(FontdbFonts::load())),
         config,
         started,
+        #[cfg(feature = "memstats")]
+        heap: Some(heap_bytes),
+        #[cfg(not(feature = "memstats"))]
+        heap: None,
     };
     presentation::run(services)?;
     Ok(())

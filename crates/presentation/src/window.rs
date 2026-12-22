@@ -194,6 +194,8 @@ struct Running {
     title: String,
     /// Les étapes du démarrage (journal `debug`).
     steps: Steps,
+    /// Le compteur du tas Rust (feature `memstats` de l'app).
+    heap: Option<fn() -> usize>,
     /// Une image avec du texte du shell a été dessinée (fin de la mesure
     /// du démarrage).
     text_shown: bool,
@@ -468,6 +470,7 @@ impl Running {
             clipboard,
             fonts: load_fonts,
             config,
+            heap,
             ..
         } = services;
         // Les polices du système sur un fil à part : la première image
@@ -602,6 +605,7 @@ impl Running {
             ime_area: None,
             title: String::new(),
             steps,
+            heap,
             text_shown: false,
             text_pending: false,
         })
@@ -646,6 +650,16 @@ impl Running {
             rasterizer.set_fonts(Arc::clone(fonts));
         }
         Ok(rasterizer)
+    }
+
+    /// Le tas Rust, si l'app le compte (feature `memstats`).
+    fn log_heap(&self, when: &str) {
+        if let Some(heap) = self.heap {
+            log::info!(
+                "tas Rust ({when}) : {:.1} Mo",
+                heap() as f64 / (1024.0 * 1024.0)
+            );
+        }
     }
 
     /// Les polices du système sont arrivées : le repli est branché, ce que
@@ -1056,6 +1070,7 @@ impl Running {
         let retry = self.paint(output.textures_delta, &primitives, pixels_per_point);
         if self.frames == 1 {
             self.steps.mark("image 1 : présentée");
+            self.log_heap("première image");
         }
         if self.text_pending && !retry {
             self.text_pending = false;
@@ -1065,6 +1080,7 @@ impl Running {
                 "shell affiché en {:.0} ms",
                 self.steps.total().as_secs_f64() * 1000.0
             );
+            self.log_heap("invite affichée");
         }
 
         FrameOutcome {
