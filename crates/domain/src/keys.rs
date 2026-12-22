@@ -338,7 +338,7 @@ impl fmt::Display for Action {
 pub enum BindingIssue {
     #[error("action inconnue « {0} »")]
     UnknownAction(String),
-    #[error("{action} : « {text} » n'est pas un raccourci")]
+    #[error("« {text} » n'est pas un raccourci (ex. Ctrl+Shift+C)")]
     BadChord { action: String, text: String },
     #[error("{chord} est déjà lié à {first}, ignoré pour {second}")]
     Conflict {
@@ -903,7 +903,8 @@ mod tests {
                 text: "Hyper+C".into()
             }
             .to_string(),
-            "copy : « Hyper+C » n'est pas un raccourci"
+            // L'action est dans la clé du problème (`keys.copy`).
+            "« Hyper+C » n'est pas un raccourci (ex. Ctrl+Shift+C)"
         );
         assert_eq!(
             BindingIssue::Conflict {
