@@ -3,6 +3,7 @@
 //! (voir docs/BRIEF.md, « Choix techniques »).
 
 mod atlas;
+mod blink;
 mod chrome;
 mod font;
 mod fonts_loader;

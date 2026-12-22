@@ -41,6 +41,10 @@ pub struct Frame<'a> {
     pub origin: [f32; 2],
     pub metrics: CellMetrics,
     pub palette: &'a TermPalette,
+    /// La fenêtre a le focus ; sans, le curseur est un contour.
+    pub focused: bool,
+    /// Pixels par point : l'épaisseur du contour du curseur.
+    pub scale: f32,
 }
 
 /// L'atlas a dû grandir pendant la construction : les instances sont
@@ -74,12 +78,27 @@ pub struct Quads {
     quads: Vec<Instance>,
     /// Soulignés et barrés, dessinés après tous les glyphes.
     decorations: Vec<Instance>,
+    /// Les quads que le curseur change : (indice, allumé, éteint).
+    cursor: Vec<CursorPatch>,
 }
+
+/// Un quad touché par le curseur : son indice, puis le quad curseur
+/// allumé (tel que construit) et éteint.
+type CursorPatch = (usize, Instance, Instance);
 
 impl Quads {
     /// Les quads de la dernière construction, dans l'ordre de dessin.
     pub fn as_slice(&self) -> &[Instance] {
         &self.quads
+    }
+
+    /// Les quads à réécrire pour allumer (`visible`) ou éteindre le
+    /// curseur, sans reconstruire la grille (clignotement) : son bloc ou
+    /// ses traits, et ce qu'il inverse dessous. Au plus quatre.
+    pub fn cursor_patches(&self, visible: bool) -> impl Iterator<Item = (usize, Instance)> + '_ {
+        self.cursor
+            .iter()
+            .map(move |&(index, on, off)| (index, if visible { on } else { off }))
     }
 
     /// Construit les quads de `grid`, en recommençant tant que l'atlas
@@ -122,6 +141,7 @@ impl Quads {
             raster,
             &mut self.quads,
             &mut self.decorations,
+            &mut self.cursor,
         )
     }
 }
@@ -137,9 +157,11 @@ fn build_instances(
     raster: &mut dyn FnMut(char, GlyphStyle, u8) -> Option<RasterGlyph>,
     out: &mut Vec<Instance>,
     decorations: &mut Vec<Instance>,
+    patches: &mut Vec<CursorPatch>,
 ) -> Result<(), AtlasChanged> {
     out.clear();
     decorations.clear();
+    patches.clear();
     let m = frame.metrics;
     let size = grid.size();
     let [ox, oy] = frame.origin;
@@ -206,13 +228,24 @@ fn build_instances(
     } else {
         1.0
     };
-    let block = cursor_visible && cursor.shape == CursorShape::Block;
+    // Sans focus, tout curseur est un contour.
+    let shape = if frame.focused {
+        cursor.shape
+    } else {
+        CursorShape::HollowBlock
+    };
+    let block = cursor_visible && shape == CursorShape::Block;
+    // Indices des soulignés et barrés inversés par le bloc, dans
+    // `decorations` (décalés à l'ajout).
+    let mut decoration_patches: [Option<(usize, Instance, Instance)>; 2] = [None; 2];
     if block {
-        out.push(solid(
+        let on = solid(
             [cell_x(cursor.col), cell_y(cursor.row)],
             [m.width * cursor_span, m.height],
             frame.palette.cursor(),
-        ));
+        );
+        patches.push((out.len(), on, hidden(on)));
+        out.push(on);
     }
 
     // Glyphes, puis décorations.
@@ -222,10 +255,13 @@ fn build_instances(
             if cell.flags.contains(CellFlags::WIDE_SPACER) {
                 continue;
             }
-            let (mut fg, _) = frame.palette.cell_colors(cell);
-            if block && cursor.row == row && cursor.col == col {
-                fg = frame.palette.background();
-            }
+            let (plain_fg, _) = frame.palette.cell_colors(cell);
+            let under_block = block && cursor.row == row && cursor.col == col;
+            let fg = if under_block {
+                frame.palette.background()
+            } else {
+                plain_fg
+            };
             // Les cellules que le glyphe peut occuper : deux pour un
             // caractère large, et pour une icône (zone privée) suivie d'un
             // blanc, qui peut y déborder.
@@ -247,11 +283,25 @@ fn build_instances(
                 m.width
             };
             let (x0, y0) = (cell_x(col), cell_y(row));
-            if cell.flags.contains(CellFlags::UNDERLINE) {
-                decorations.push(solid([x0, y0 + m.underline], [width, m.stroke], fg));
-            }
-            if cell.flags.contains(CellFlags::STRIKE) {
-                decorations.push(solid([x0, y0 + m.strike], [width, m.stroke], fg));
+            let lines = [
+                (CellFlags::UNDERLINE, m.underline),
+                (CellFlags::STRIKE, m.strike),
+            ];
+            for (slot, (flag, y)) in decoration_patches.iter_mut().zip(lines) {
+                if cell.flags.contains(flag) {
+                    let on = solid([x0, y0 + y], [width, m.stroke], fg);
+                    if under_block {
+                        *slot = Some((
+                            decorations.len(),
+                            on,
+                            Instance {
+                                color: plain_fg,
+                                ..on
+                            },
+                        ));
+                    }
+                    decorations.push(on);
+                }
             }
             if cell.ch == ' ' || cell.ch == '\0' {
                 continue;
@@ -313,33 +363,74 @@ fn build_instances(
             if right <= left || bottom <= top {
                 continue;
             }
-            out.push(Instance {
+            let quad = Instance {
                 pos: [left, top],
                 size: [right - left, bottom - top],
                 uv: [slot.x as f32 + (left - gx), slot.y as f32 + (top - gy)],
                 color: fg,
                 kind,
-            });
+            };
+            if under_block && kind != KIND_COLOR {
+                patches.push((
+                    out.len(),
+                    quad,
+                    Instance {
+                        color: plain_fg,
+                        ..quad
+                    },
+                ));
+            }
+            out.push(quad);
         }
     }
+    let base = out.len();
+    patches.extend(
+        decoration_patches
+            .into_iter()
+            .flatten()
+            .map(|(index, on, off)| (base + index, on, off)),
+    );
     // `append` vide le tampon sans lui rendre sa mémoire.
     out.append(decorations);
 
     if cursor_visible && !block {
         let (x, y) = (cell_x(cursor.col), cell_y(cursor.row));
+        let color = frame.palette.cursor();
+        let width = m.width * cursor_span;
         let thickness = (m.width / 8.0).round().clamp(1.0, 2.0);
-        out.push(match cursor.shape {
-            CursorShape::Underline => solid(
-                [x, y + m.height - thickness],
-                [m.width * cursor_span, thickness],
-                frame.palette.cursor(),
-            ),
-            CursorShape::Bar | CursorShape::Block => {
-                solid([x, y], [thickness, m.height], frame.palette.cursor())
-            }
-        });
+        // Le contour : un pixel arrondi à l'échelle.
+        let line = frame.scale.round().max(1.0);
+        let outline = [
+            solid([x, y], [width, line], color),
+            solid([x, y + m.height - line], [width, line], color),
+            solid([x, y], [line, m.height], color),
+            solid([x + width - line, y], [line, m.height], color),
+        ];
+        let underline = [solid(
+            [x, y + m.height - thickness],
+            [width, thickness],
+            color,
+        )];
+        let bar = [solid([x, y], [thickness, m.height], color)];
+        let quads: &[Instance] = match shape {
+            CursorShape::Underline => &underline,
+            CursorShape::HollowBlock => &outline,
+            CursorShape::Bar | CursorShape::Block => &bar,
+        };
+        for &on in quads {
+            patches.push((out.len(), on, hidden(on)));
+            out.push(on);
+        }
     }
     Ok(())
+}
+
+/// Un quad éteint : à la même place, sans surface.
+fn hidden(quad: Instance) -> Instance {
+    Instance {
+        size: [0.0; 2],
+        ..quad
+    }
 }
 
 #[cfg(test)]
@@ -418,17 +509,144 @@ mod tests {
 
     /// Les quads, et l'atlas où leurs glyphes sont rangés.
     fn build_with_atlas(grid: &GridBuffer) -> (Vec<Instance>, Atlases) {
+        let (quads, atlas) = build_quads(grid, true, 1.0);
+        (quads.as_slice().to_vec(), atlas)
+    }
+
+    /// Les quads (avec leurs retouches du curseur), fenêtre avec ou sans
+    /// focus, à l'échelle `scale`.
+    fn build_quads(grid: &GridBuffer, focused: bool, scale: f32) -> (Quads, Atlases) {
         let mut atlas = atlases(512, 512);
         let mut quads = Quads::default();
         let frame = Frame {
             origin: ORIGIN,
             metrics: M,
             palette: &TermPalette::new(&Theme::unicorns()),
+            focused,
+            scale,
         };
         quads
             .build(grid, &frame, &mut atlas, &mut fake)
             .expect("l'atlas suffit");
-        (quads.as_slice().to_vec(), atlas)
+        (quads, atlas)
+    }
+
+    fn cursor_quads(out: &[Instance]) -> Vec<Instance> {
+        let palette = TermPalette::new(&Theme::unicorns());
+        out.iter()
+            .filter(|i| i.kind == KIND_SOLID && i.color == palette.cursor())
+            .copied()
+            .collect()
+    }
+
+    fn with_cursor(mut g: GridBuffer, col: u16, shape: CursorShape) -> GridBuffer {
+        g.cursor.visible = true;
+        g.cursor.col = col;
+        g.cursor.shape = shape;
+        g
+    }
+
+    /// Les quatre côtés d'un contour de `width` × 20 px en `x`, épaisseur `t`.
+    fn outline(x: f32, width: f32, t: f32) -> Vec<Instance> {
+        let palette = TermPalette::new(&Theme::unicorns());
+        let c = palette.cursor();
+        vec![
+            solid([x, 40.0], [width, t], c),
+            solid([x, 60.0 - t], [width, t], c),
+            solid([x, 40.0], [t, 20.0], c),
+            solid([x + width - t, 40.0], [t, 20.0], c),
+        ]
+    }
+
+    #[test]
+    fn le_curseur_creux_est_un_contour_qui_garde_le_glyphe() {
+        let g = with_cursor(grid(3, 1, "abc"), 1, CursorShape::HollowBlock);
+        let out = build(&g);
+        assert_eq!(cursor_quads(&out), outline(15.0, 10.0, 1.0));
+        let palette = TermPalette::new(&Theme::unicorns());
+        assert!(kinds(&out, KIND_GLYPH)
+            .iter()
+            .all(|i| i.color != palette.background()));
+    }
+
+    #[test]
+    fn le_contour_suit_l_echelle_de_l_ecran() {
+        let g = with_cursor(grid(3, 1, "abc"), 1, CursorShape::HollowBlock);
+        let (quads, _) = build_quads(&g, true, 2.0);
+        assert_eq!(cursor_quads(quads.as_slice()), outline(15.0, 10.0, 2.0));
+        let (quads, _) = build_quads(&g, true, 1.25);
+        assert_eq!(cursor_quads(quads.as_slice()), outline(15.0, 10.0, 1.0));
+    }
+
+    #[test]
+    fn le_curseur_creux_couvre_les_deux_cellules_d_un_caractere_large() {
+        let mut g = grid(4, 1, "漢 b");
+        g.cell_mut(0, 0).expect("c").flags.insert(CellFlags::WIDE);
+        g.cell_mut(0, 1)
+            .expect("c")
+            .flags
+            .insert(CellFlags::WIDE_SPACER);
+        let g = with_cursor(g, 0, CursorShape::HollowBlock);
+        assert_eq!(cursor_quads(&build(&g)), outline(5.0, 20.0, 1.0));
+    }
+
+    #[rstest::rstest]
+    fn sans_focus_tout_curseur_est_creux(
+        #[values(CursorShape::Block, CursorShape::Bar, CursorShape::Underline)] shape: CursorShape,
+    ) {
+        let g = with_cursor(grid(3, 1, "abc"), 1, shape);
+        let (quads, _) = build_quads(&g, false, 1.0);
+        let out = quads.as_slice();
+        assert_eq!(cursor_quads(out), outline(15.0, 10.0, 1.0));
+        let palette = TermPalette::new(&Theme::unicorns());
+        assert!(kinds(out, KIND_GLYPH)
+            .iter()
+            .all(|i| i.color != palette.background()));
+    }
+
+    /// Les quads après les retouches du curseur.
+    fn patched(quads: &Quads, visible: bool) -> Vec<Instance> {
+        let mut out = quads.as_slice().to_vec();
+        for (index, instance) in quads.cursor_patches(visible) {
+            out[index] = instance;
+        }
+        out
+    }
+
+    /// Sans les quads vides (le curseur éteint en laisse à sa place).
+    fn drawn(out: Vec<Instance>) -> Vec<Instance> {
+        out.into_iter()
+            .filter(|i| i.size[0] > 0.0 && i.size[1] > 0.0)
+            .collect()
+    }
+
+    /// Le clignotement retouche quelques quads au lieu de tout
+    /// reconstruire : éteint, l'image est celle d'un curseur caché ;
+    /// rallumé, celle d'avant.
+    #[rstest::rstest]
+    fn eteindre_le_curseur_retouche_ses_quads_seulement(
+        #[values(
+            CursorShape::Block,
+            CursorShape::Bar,
+            CursorShape::Underline,
+            CursorShape::HollowBlock
+        )]
+        shape: CursorShape,
+        #[values("abc", "a🦄c", "a c")] text: &str,
+    ) {
+        let g = with_cursor(grid(4, 1, text), 1, shape);
+        let mut hidden = g.clone();
+        hidden.cursor.visible = false;
+        let (quads, _) = build_quads(&g, true, 1.0);
+        assert_eq!(drawn(patched(&quads, false)), build(&hidden));
+        assert_eq!(patched(&quads, true), quads.as_slice());
+        assert!(quads.cursor_patches(false).count() <= 4);
+    }
+
+    #[test]
+    fn un_curseur_cache_n_a_rien_a_retoucher() {
+        let (quads, _) = build_quads(&grid(3, 1, "abc"), true, 1.0);
+        assert_eq!(quads.cursor_patches(false).count(), 0);
     }
 
     fn kinds(out: &[Instance], kind: u32) -> Vec<&Instance> {
@@ -656,6 +874,8 @@ mod tests {
             origin: ORIGIN,
             metrics: M,
             palette: &palette,
+            focused: true,
+            scale: 1.0,
         };
         let mut atlas = atlases(32, 64);
         let calls = std::cell::Cell::new(0_u32);
@@ -696,6 +916,8 @@ mod tests {
             origin: ORIGIN,
             metrics: M,
             palette: &palette,
+            focused: true,
+            scale: 1.0,
         };
         let mut atlas = atlases(512, 512);
         let mut quads = Quads::default();
@@ -773,6 +995,8 @@ mod tests {
             origin: ORIGIN,
             metrics: M,
             palette: &palette,
+            focused: true,
+            scale: 1.0,
         };
         let mut atlas = atlases(512, 512);
         let mut asked = Vec::new();

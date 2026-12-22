@@ -376,6 +376,24 @@ impl GridRenderer {
         self.count = u32::try_from(instances.len()).unwrap_or(u32::MAX);
     }
 
+    /// Réécrit des quads déjà préparés en place (`indice`, quad) : le
+    /// clignotement du curseur, sans renvoyer la grille. Les indices hors
+    /// des quads préparés sont ignorés.
+    pub fn patch(&self, queue: &wgpu::Queue, patches: impl Iterator<Item = (usize, Instance)>) {
+        for (index, instance) in patches {
+            let Ok(index) = u32::try_from(index) else {
+                continue;
+            };
+            if index < self.count {
+                queue.write_buffer(
+                    &self.instances,
+                    u64::from(index) * STRIDE,
+                    bytemuck::bytes_of(&instance),
+                );
+            }
+        }
+    }
+
     /// Dessine les instances préparées : un seul `draw(0..4, 0..count)`.
     pub fn paint(&self, pass: &mut wgpu::RenderPass<'static>) {
         if self.count == 0 {
@@ -623,6 +641,50 @@ mod tests {
             pixel(&bytes, 50, 20),
             [255, 0, 0, 255],
             "couleur d'effacement"
+        );
+    }
+
+    /// Le clignotement réécrit quelques quads en place, sans renvoyer les
+    /// autres ; un indice hors des quads préparés est ignoré.
+    #[test]
+    fn un_quad_retouche_change_seul() {
+        let Some((device, queue)) = headless() else {
+            println!("pas d'adaptateur GPU : test du moteur de la grille sauté");
+            return;
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut renderer = GridRenderer::new(device, FORMAT, 64, 32);
+        let quad = |x: f32, color: [f32; 4]| Instance {
+            pos: [x, 0.0],
+            size: [10.0, 10.0],
+            uv: [0.0; 2],
+            color,
+            kind: KIND_SOLID,
+        };
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let instances = [quad(0.0, red), quad(20.0, red)];
+        renderer.prepare(
+            device,
+            queue,
+            [W, H],
+            AtlasFrame::new(64, &[]),
+            AtlasFrame::new(32, &[]),
+            Some(&instances),
+        );
+        let off = Instance {
+            size: [0.0; 2],
+            ..instances[1]
+        };
+        renderer.patch(queue, [(1, off), (7, quad(40.0, red))].into_iter());
+        let bytes = render(device, queue, &renderer);
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "erreur de validation : {error:?}");
+        assert_eq!(pixel(&bytes, 5, 5), [0, 0, 255, 255], "le premier reste");
+        assert_eq!(pixel(&bytes, 25, 5), [255, 0, 0, 255], "le second éteint");
+        assert_eq!(
+            pixel(&bytes, 45, 5),
+            [255, 0, 0, 255],
+            "hors des quads : rien"
         );
     }
 

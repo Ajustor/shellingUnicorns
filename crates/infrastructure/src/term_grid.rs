@@ -259,6 +259,17 @@ pub(crate) fn selection_text<L>(term: &Term<L>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// La forme du curseur d'alacritty ; `None` : caché.
+fn cursor_shape(shape: AlacShape) -> Option<CursorShape> {
+    match shape {
+        AlacShape::Block => Some(CursorShape::Block),
+        AlacShape::Underline => Some(CursorShape::Underline),
+        AlacShape::Beam => Some(CursorShape::Bar),
+        AlacShape::HollowBlock => Some(CursorShape::HollowBlock),
+        AlacShape::Hidden => None,
+    }
+}
+
 /// Copie les lignes visibles et le curseur de `term` dans `grid`.
 /// À appeler sous le verrou du `Term` : ne fait que copier.
 pub(crate) fn snapshot<L: EventListener>(term: &Term<L>, grid: &mut GridBuffer) {
@@ -314,14 +325,14 @@ pub(crate) fn snapshot<L: EventListener>(term: &Term<L>, grid: &mut GridBuffer) 
     }
     let cursor = content.cursor;
     grid.cursor.blinking = blinking;
-    grid.cursor.shape = match cursor.shape {
-        AlacShape::Underline => CursorShape::Underline,
-        AlacShape::Beam => CursorShape::Bar,
-        AlacShape::Block | AlacShape::HollowBlock | AlacShape::Hidden => CursorShape::Block,
-    };
-    // Hors de la vue (historique remonté), le curseur n'est pas dessiné.
+    let shape = cursor_shape(cursor.shape);
+    if let Some(shape) = shape {
+        grid.cursor.shape = shape;
+    }
+    // Caché (DECTCEM) ou hors de la vue (historique remonté) : le curseur
+    // n'est pas dessiné.
     let on_screen = point_to_viewport(offset, cursor.point)
-        .filter(|_| cursor.shape != AlacShape::Hidden)
+        .filter(|_| shape.is_some())
         .and_then(|point| {
             let row = u16::try_from(point.line).ok()?;
             let col = u16::try_from(point.column.0).ok()?;
@@ -429,6 +440,16 @@ mod tests {
         assert!(grid.cursor.blinking);
         let grid = grid_of(&term(10, 1, b"\x1b[?25l"));
         assert!(!grid.cursor.visible);
+    }
+
+    #[rstest::rstest]
+    #[case(AlacShape::Block, Some(CursorShape::Block))]
+    #[case(AlacShape::Underline, Some(CursorShape::Underline))]
+    #[case(AlacShape::Beam, Some(CursorShape::Bar))]
+    #[case(AlacShape::HollowBlock, Some(CursorShape::HollowBlock))]
+    #[case(AlacShape::Hidden, None)]
+    fn les_formes_du_curseur(#[case] shape: AlacShape, #[case] expected: Option<CursorShape>) {
+        assert_eq!(cursor_shape(shape), expected);
     }
 
     #[test]

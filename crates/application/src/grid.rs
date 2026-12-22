@@ -88,6 +88,8 @@ pub enum CursorShape {
     Block,
     Underline,
     Bar,
+    /// Un contour de cellule, le glyphe visible dedans (fenêtre sans focus).
+    HollowBlock,
 }
 
 /// Le curseur, en ligne et colonne de la grille visible.

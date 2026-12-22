@@ -25,6 +25,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
 use crate::atlas::{Atlases, GlyphAtlas};
+use crate::blink::{blink_phase, blinks};
 use crate::chrome::ChromeState;
 use crate::font::{
     choose_primary, missing_font_text, PrimaryChoice, Rasterizer, Variants, EMBEDDED,
@@ -182,6 +183,14 @@ struct Running {
     pixels_per_point: f32,
     /// Les modificateurs du dernier `ModifiersChanged`.
     modifiers: ModifiersState,
+    /// La fenêtre a le focus (dernier `Focused`) : sans, le curseur est
+    /// un contour et ne clignote pas.
+    focused: bool,
+    /// La dernière frappe ou sortie : le clignotement repart allumé.
+    last_activity: Instant,
+    /// Le curseur tel qu'il est dans le tampon du GPU (allumé ou éteint
+    /// par le clignotement).
+    cursor_lit: bool,
     /// La session est à relire (sortie, fin, ouverture finie, touche hors
     /// session, première image).
     session_stale: bool,
@@ -385,6 +394,13 @@ impl ApplicationHandler<UserEvent> for App {
                     running.run_mouse(commands);
                 }
                 running.pane.focus_changed(*focused);
+                log::debug!("focus : {focused}");
+                if running.focused != *focused {
+                    running.focused = *focused;
+                    // Le curseur change de forme (plein ou contour).
+                    running.quads_stale = true;
+                    running.request_repaint(&mut self.next_repaint);
+                }
             }
             _ => {}
         }
@@ -423,7 +439,14 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        match (self.next_repaint, self.running.as_ref()) {
+        // Le clignotement du curseur : un réveil à son prochain
+        // basculement, seulement s'il clignote (focus, pas réduite).
+        let blink = self.running.as_ref().and_then(Running::next_blink);
+        let next = match (self.next_repaint, blink) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match (next, self.running.as_ref()) {
             (Some(at), Some(running)) if Instant::now() >= at => {
                 self.next_repaint = None;
                 running.window.request_redraw();
@@ -657,6 +680,9 @@ impl Running {
             cursor_px: None,
             pixels_per_point,
             modifiers: ModifiersState::empty(),
+            focused: false,
+            last_activity: Instant::now(),
+            cursor_lit: true,
             session_stale: true,
             quads_stale: true,
             grid_origin: [0.0; 2],
@@ -978,6 +1004,22 @@ impl Running {
         }
     }
 
+    /// Le prochain basculement du curseur, s'il clignote.
+    fn next_blink(&self) -> Option<Instant> {
+        let cursor = self.grid.cursor;
+        // `is_minimized` en dernier : un appel au système.
+        let blinking = blinks(cursor.blinking, cursor.visible, self.focused, false)
+            && self.window.is_minimized() != Some(true);
+        blinking.then(|| blink_phase(Instant::now(), self.last_activity).1)
+    }
+
+    /// Le curseur doit-il être allumé maintenant (clignotement) ?
+    fn cursor_lit_now(&self) -> bool {
+        let cursor = self.grid.cursor;
+        !blinks(cursor.blinking, cursor.visible, self.focused, false)
+            || blink_phase(Instant::now(), self.last_activity).0
+    }
+
     /// Une touche : un raccourci de l'app est consommé, le reste va au
     /// panneau. Rend `true` si une image est à redessiner sans que la
     /// session le dise (touche hors session : relance, nouvel échec).
@@ -1005,6 +1047,7 @@ impl Running {
         // En cours ou en ouverture, la session dira elle-même quand
         // redessiner ; sinon (relance, nouvel échec) c'est à nous.
         let live = matches!(self.pane.state(), PaneState::Running | PaneState::Opening);
+        self.last_activity = Instant::now();
         self.pane.key(&input);
         if live {
             false
@@ -1380,11 +1423,14 @@ impl Running {
 
         let rebuilt = self.quads_stale;
         if rebuilt {
+            log::debug!("quads reconstruits");
             self.quads_stale = false;
             let frame = Frame {
                 origin,
                 metrics,
                 palette: &self.palette,
+                focused: self.focused,
+                scale: pixels_per_point,
             };
             let rasterizer = &mut self.rasterizer;
             let mut raster = |ch, style, span| rasterizer.rasterize(ch, style, span);
@@ -1401,6 +1447,18 @@ impl Running {
             AtlasFrame::new(self.atlas.color.size(), &color_uploads),
             rebuilt.then(|| self.quads.as_slice()),
         );
+        // Les quads construits ont le curseur allumé ; le clignotement ne
+        // réécrit que les siens.
+        if rebuilt {
+            self.cursor_lit = true;
+        }
+        let lit = self.cursor_lit_now();
+        if lit != self.cursor_lit {
+            log::debug!("curseur {}", if lit { "allumé" } else { "éteint" });
+            self.grid_renderer
+                .patch(&self.gpu.queue, self.quads.cursor_patches(lit));
+            self.cursor_lit = lit;
+        }
         if rebuilt {
             self.place_ime(origin, metrics.width, metrics.height);
         }
@@ -1419,6 +1477,8 @@ impl Running {
         self.wake.consumed();
         let event = self.pane.refresh(&mut self.grid);
         self.quads_stale = true;
+        // Une sortie rallume le curseur.
+        self.last_activity = Instant::now();
         if !self.text_shown && self.grid.cells().iter().any(|cell| cell.ch != ' ') {
             self.text_pending = true;
         }
