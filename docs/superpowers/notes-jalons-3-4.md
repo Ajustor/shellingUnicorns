@@ -290,5 +290,24 @@ Relevé à la revue du 4a (pour plus tard) :
   Les masques dessinés par nous (`KIND_MASK`) et les emoji n'y passent
   pas.
 - `font.family` : brancher la valeur du TOML sur `Config::font_family`
-  (au 4b, la variable de débogage `SHELLING_UNICORNS_FONT` la remplit).
+  (au 4b, la variable de débogage `SHELLING_UNICORNS_FONT` la remplit ;
+  fait au 4c, la variable est retirée).
   La taille changée par Ctrl+= / Ctrl+- n'est pas enregistrée.
+
+## Configuration (relevé au 4c)
+
+- Police configurée (`font.family`) : elle n'arrive qu'avec le chargement
+  des polices du système en fond (≈ 1,5 s ici, dont 160 ms pour l'index
+  de couverture) ; d'ici là, la police embarquée s'affiche, puis la grille
+  change de police (éclair). Pas corrigé : résoudre la famille seule
+  (base fontdb sans l'index) ne gagnerait que ≈ 10 %. Piste : un fil qui
+  ne cherche que cette famille, avec un événement dédié, avant l'index.
+- Une erreur de syntaxe enregistrée pendant que l'app tourne remet tous
+  les réglages aux défauts jusqu'à la correction (le bandeau donne la
+  ligne). Garder la dernière configuration valide serait plus doux.
+- Les problèmes de `[keys]` portent la ligne de la table, pas celle de
+  l'action fautive (les problèmes des raccourcis sont rangés sous `keys`).
+- Réponses OSC 4/10/11/12 : les couleurs du thème, pas celles qu'un
+  programme a changées par OSC (l'écouteur ne lit pas le `Term`).
+- Fenêtre de réglages graphique (unicorns-ui) : plus tard. Profils
+  multiples : v0.2.

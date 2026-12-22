@@ -73,7 +73,7 @@ Le coût est d'environ 300 à 400 lignes d'assemblage (surface, DPI, redimension
 | Polices | `swash` 0.2 (rastérisation, emoji couleur), `fontdb` 0.24 (polices de repli du système), `etagere` 0.3 (atlas de glyphes) | Police embarquée : Cascadia Mono PL (OFL, variante de Cascadia Code avec les symboles Powerline, sans ligatures), remplaçable dans la configuration. |
 | Presse-papiers | `arboard` 3.7 | |
 | SSH (v0.4) | `russh` 0.66 | Pur Rust ; agent SSH et clés via `russh-keys`/`ssh-key`, à vérifier au jalon. |
-| Configuration | `serde`, `toml`, `dirs-next`, `notify` (rechargement à chaud) | Même format que les autres apps. |
+| Configuration | `toml` 1 (analyseur seul, `preserve_order`, sans serde), `dirs-next` 2, `notify` 8 par `notify-debouncer-full` 0.7 (rechargement à chaud) | Même format que les autres apps. La surveillance porte sur le **dossier** de configuration (récursive, lots de 200 ms), pas sur le fichier : les éditeurs qui enregistrent par renommage remplacent le fichier. `SHELLING_UNICORNS_CONFIG_DIR` remplace le dossier (essais, tests de l'app). |
 | Mises à jour | `ureq` 3 (feature `platform-verifier`), `sha2`, `aws-lc-rs` (Ed25519), `self-replace` 1.5, `semver` | Identique à dictatingUnicorns. |
 | Erreurs et logs | `thiserror` 2 (domaine, application), `anyhow` (app), `log` + `env_logger` | |
 | Tests | `rstest`, `insta`, `criterion` (banc d'essai de la grille) | |
@@ -128,6 +128,7 @@ Cinq crates, comme dictatingUnicorns. Les dépendances pointent vers le domaine,
 - En v0.1, un seul onglet, mais la barre est déjà là.
 - Version affichée en bas de la fenêtre des réglages (ouverte par Ctrl+, ou le menu de la barre de titre) : un clic vérifie les mises à jour, montre les notes de version, installe et redémarre, comme storingUnicorns.
 - Réglages : une fenêtre `unicorns-ui` qui édite `config.toml` (police, taille, thème, historique, politique de mise à jour). Le fichier reste la référence et peut être édité à la main.
+- Jusqu'à cette fenêtre (jalon 4c) : Ctrl+, (Cmd+, sur macOS) écrit un `config.toml` commenté s'il n'existe pas (chaque réglage avec sa valeur par défaut) et l'ouvre dans l'éditeur du système. Le dossier est celui de l'OS (`%APPDATA%\shellingUnicorns`, `~/Library/Application Support/shellingUnicorns`, `~/.config/shellingUnicorns`), ou celui de la variable d'environnement `SHELLING_UNICORNS_CONFIG_DIR` si elle est définie et non vide. Thèmes : `themes/<nom>.toml` à côté.
 - Thème de l'interface clair ou sombre selon le système ; le thème du terminal est indépendant.
 
 ## Gestion des erreurs
@@ -193,7 +194,8 @@ shellingUnicorns/
 │   ├── infrastructure/        # dépend de application + crates externes
 │   │   └── src/ session/local.rs (alacritty + portable-pty),
 │   │            input/vt_encoder.rs, shells/detect.rs,
-│   │            config/toml_store.rs, clipboard.rs, update/
+│   │            config/ (parse.rs, store.rs, template.rs,
+│   │            watcher.rs), opener.rs, clipboard.rs, update/
 │   ├── presentation/          # winit + wgpu + egui + unicorns-ui
 │   │   └── src/ event_loop.rs, gpu.rs, grid_renderer/ (atlas.rs,
 │   │            pipeline.rs, shader.wgsl), chrome.rs (barre, onglets),

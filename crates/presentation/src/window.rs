@@ -697,6 +697,9 @@ impl Running {
             log::warn!("configuration : {issue}");
         }
         self.config_issues = loaded.issues;
+        // Le fichier a été relu : l'échec d'une ouverture passée ne vaut
+        // plus (sinon le bandeau resterait sur une configuration propre).
+        self.settings_error = None;
         let mut rescale = false;
         for effect in effects {
             let new = &self.config;
@@ -794,6 +797,9 @@ impl Running {
         if let Some(error) = &self.settings_error {
             log::warn!("réglages : {error}");
         }
+        // Le bandeau apparaît ou disparaît : la touche ne redessine pas
+        // d'elle-même.
+        self.window.request_redraw();
     }
 
     /// Recharge la police à la nouvelle échelle de l'écran. L'atlas repart
