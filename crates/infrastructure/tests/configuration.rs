@@ -323,6 +323,23 @@ mod surveillance {
         assert_quiet(&rx, "autre.txt");
     }
 
+    /// Un dossier donné en relatif (SHELLING_UNICORNS_CONFIG_DIR=conf) :
+    /// le système rapporte des chemins absolus, ils comptent quand même.
+    #[test]
+    fn un_dossier_relatif_previent_aussi() {
+        let cwd = std::env::current_dir().expect("dossier courant");
+        let dir = tempfile::tempdir_in(&cwd).expect("dossier temporaire");
+        let relative = dir
+            .path()
+            .strip_prefix(&cwd)
+            .expect("sous le dossier courant");
+        assert!(relative.is_relative());
+        let store = TomlConfigStore::new(relative.to_path_buf(), Platform::Windows);
+        let (_watch, rx) = watch(&store);
+        fs::write(dir.path().join("config.toml"), "theme = \"b\"\n").expect("écriture");
+        assert_called(&rx, "config.toml d'un dossier relatif");
+    }
+
     #[test]
     fn une_copie_rangee_plus_bas_ne_previent_pas() {
         let dir = temp();

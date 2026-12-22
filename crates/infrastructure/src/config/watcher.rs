@@ -26,8 +26,9 @@ const DEBOUNCE: Duration = Duration::from_millis(200);
 /// juste sous `themes/`, ou ce dossier créé, supprimé ou renommé (pas
 /// seulement modifié : Windows le dit modifié dès qu'un fichier y change,
 /// `notes.txt` compris). Le chemin est pris relativement à l'une des
-/// `roots` : le dossier tel que donné et tel que le système le résout (un
-/// lien, `/var` → `/private/var` sous macOS) ; hors d'elles, rien ne compte.
+/// `roots` : le dossier tel que donné, absolu, et tel que le système le
+/// résout (un lien, `/var` → `/private/var` sous macOS) ; hors d'elles,
+/// rien ne compte.
 fn relevant(roots: &[PathBuf], kind: &EventKind, path: &Path) -> bool {
     if matches!(kind, EventKind::Access(_)) {
         return false;
@@ -69,11 +70,15 @@ impl Drop for Guard {
 pub fn watch(dir: &Path, changed: Box<dyn Fn() + Send + Sync>) -> Result<Watch, ConfigError> {
     std::fs::create_dir_all(dir)
         .map_err(|error| ConfigError::Io(format!("{} : {error}", dir.display())))?;
-    // Le dossier tel que donné, et tel que le système le résout.
+    // Le dossier tel que donné, rendu absolu (le système rapporte des
+    // chemins absolus) et tel que le système le résout.
     let mut roots = vec![dir.to_path_buf()];
-    if let Ok(resolved) = dir.canonicalize() {
-        if resolved != dir {
-            roots.push(resolved);
+    for root in [std::path::absolute(dir), dir.canonicalize()]
+        .into_iter()
+        .flatten()
+    {
+        if !roots.contains(&root) {
+            roots.push(root);
         }
     }
     let alive = Arc::new(AtomicBool::new(true));
