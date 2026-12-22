@@ -328,3 +328,27 @@ Relevé à la revue du 4a (pour plus tard) :
   « dernier recours ») compris : une telle police couvrirait tout.
 - Fenêtre de réglages graphique (unicorns-ui) : plus tard. Profils
   multiples : v0.2.
+
+## Jalon 4d (saisie et curseur)
+
+- Clignotement : seuls les quads du curseur sont réécrits
+  (`GridRenderer::patch`, ≤ 4 instances), sans reconstruire la grille. La
+  boucle ne se réveille pour clignoter que si la fenêtre a le focus, n'est
+  pas réduite, que le curseur est visible et sans composition IME. Mesuré
+  (release, `cursor.blink = true`) : 0 image en 10 s sans focus, 0 image
+  en 10 s réduite. Le rythme avec focus (≈ 19 images en 10 s attendues)
+  reste à vérifier à la main : les mesures ne prennent jamais le focus.
+- Le curseur est creux jusqu'au premier `Focused(true)` : la première image
+  le montre creux même si la fenêtre a le focus (une image plus tard il est
+  plein).
+- IME vérifiée seulement par les événements de winit sous Windows ; Wayland
+  et macOS non essayés. Une composition plus longue que la ligne est coupée
+  au bord droit (pas de retour à la ligne).
+- Le clignotement n'a pas de délai d'arrêt (xterm et d'autres s'arrêtent
+  après un temps d'inactivité) : il dure tant que la fenêtre a le focus.
+- F13–F24 suivent xterm (F1–F12 avec Maj). Alt + lettre non latine envoie
+  ESC et la lettre physique ; AltGr (Ctrl+Alt) garde le texte.
+- macOS : Option du côté non réglé (`option_as_alt`) n'ajoute pas Alt.
+  Vérifié par `cargo check --target aarch64-apple-darwin` seulement.
+- Marge `[window] padding` en points, arrondie en pixels ; l'estimation de
+  la grille avant la première image la retire aussi.
