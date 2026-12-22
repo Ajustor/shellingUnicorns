@@ -206,9 +206,9 @@ impl Config {
         let (keys, key_issues) = KeyBindings::with_overrides(platform, &raw.keys);
         config.keys = keys;
         issues.extend(
-            key_issues
-                .into_iter()
-                .map(|issue| ConfigIssue::new("keys", issue.to_string())),
+            key_issues.into_iter().map(|issue| {
+                ConfigIssue::new(&format!("keys.{}", issue.action()), issue.to_string())
+            }),
         );
 
         (config, issues)
@@ -356,7 +356,7 @@ mod tests {
         assert_eq!(config, Config::defaults(Platform::Linux));
         assert_eq!(
             keys_of(&issues),
-            vec!["theme", "close_on_exit", "updates", "keys"]
+            vec!["theme", "close_on_exit", "updates", "keys.copier"]
         );
     }
 
@@ -476,5 +476,20 @@ mod tests {
             issues.iter().map(ToString::to_string).collect::<Vec<_>>(),
             vec!["macos.option_as_alt : « gauche » inconnu (attendu : none, left, right ou both)"]
         );
+    }
+
+    /// Chaque problème de raccourci est rangé sous `keys.<action>` (sa
+    /// ligne dans le fichier), le nom tel que l'action le donne.
+    #[test]
+    fn les_problemes_de_raccourcis_nomment_leur_action() {
+        let (_, issues) = load(RawConfig {
+            keys: vec![
+                (" copier ".into(), vec!["Ctrl+C".into()]),
+                ("paste".into(), vec!["Ctrl+Truc".into()]),
+                ("copy".into(), vec!["Ctrl+Shift+V".into()]),
+            ],
+            ..RawConfig::default()
+        });
+        assert_eq!(keys_of(&issues), vec!["keys.copier", "keys.paste"]);
     }
 }

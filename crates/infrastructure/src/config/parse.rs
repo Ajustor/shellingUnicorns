@@ -253,6 +253,9 @@ fn read_keys(reader: &mut Reader<'_>, table: &DeTable<'_>, raw: &mut RawConfig) 
         let name: &str = key.get_ref();
         let line = reader.line(key);
         let path = format!("keys.{name}");
+        // Rangée sous le nom sans blancs, celui que donnent les problèmes
+        // de raccourcis (BindingIssue::action).
+        reader.lines.insert(format!("keys.{}", name.trim()), line);
         let chords = reader.texts(path, line, value.get_ref(), "texte ou tableau de textes");
         if let Some(chords) = chords {
             raw.keys.push((name.to_string(), chords));
@@ -395,6 +398,9 @@ option_as_alt = "left"
         assert_eq!(read.lines.get("font.gamma"), Some(&12));
         // Les raccourcis : la ligne de la table.
         assert_eq!(read.lines.get("keys"), Some(&14));
+        // Et chaque entrée, pour situer un raccourci refusé.
+        assert_eq!(read.lines.get("keys.scroll_to_top"), Some(&15));
+        assert_eq!(read.lines.get("keys.paste"), Some(&17));
         assert_eq!(read.lines.get("macos.option_as_alt"), Some(&20));
     }
 

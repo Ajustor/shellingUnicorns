@@ -6,8 +6,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use application::ports::ConfigStore;
+use application::use_cases::load_config::LoadConfig;
 use domain::color::Rgb;
 use domain::config::Config;
+use domain::config::ConfigIssue;
 use domain::keys::Platform;
 use infrastructure::config::{config_dir, template, TomlConfigStore};
 
@@ -36,6 +38,38 @@ fn le_dossier_donne_par_la_variable_l_emporte() {
         Some(PathBuf::from("/home/u/.config").join("shellingUnicorns"))
     );
     assert_eq!(config_dir(None, None), None);
+}
+
+/// Du fichier au bandeau : chaque problème porte la ligne de son entrée,
+/// y compris un raccourci illisible plus bas dans [keys] et une valeur hors
+/// bornes.
+#[test]
+fn les_problemes_lus_sur_le_disque_portent_leur_ligne() {
+    let dir = temp();
+    fs::write(
+        dir.path().join("config.toml"),
+        "[font]\nsize = 200\n\n[keys]\ncopy = \"Ctrl+Shift+C\"\nscroll_to_top = \"Ctrl+Home\"\npaste = \"Ctrl+Truc\"\n",
+    )
+    .expect("écriture");
+    let store = store(dir.path());
+    let loaded = LoadConfig {
+        store: &store,
+        platform: Platform::Windows,
+    }
+    .execute();
+    let lines: Vec<(&str, &str)> = loaded
+        .issues
+        .iter()
+        .map(|ConfigIssue { key, message }| {
+            (key.as_str(), message.split(" : ").next().unwrap_or(""))
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        vec![("font.size", "ligne 2"), ("keys.paste", "ligne 7")],
+        "{:?}",
+        loaded.issues
+    );
 }
 
 #[test]

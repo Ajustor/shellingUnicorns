@@ -348,6 +348,18 @@ pub enum BindingIssue {
     },
 }
 
+impl BindingIssue {
+    /// L'action en cause, comme écrite dans [keys] (sans les blancs) : celle
+    /// ignorée pour un conflit. Sert à retrouver la ligne de l'entrée.
+    pub fn action(&self) -> &str {
+        match self {
+            Self::UnknownAction(name) => name,
+            Self::BadChord { action, .. } => action,
+            Self::Conflict { second, .. } => second.name(),
+        }
+    }
+}
+
 /// Quelle action déclenche chaque combinaison.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyBindings {
@@ -492,6 +504,32 @@ impl KeyBindings {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[test]
+    fn chaque_probleme_de_raccourci_nomme_son_action() {
+        assert_eq!(
+            BindingIssue::UnknownAction("copier".into()).action(),
+            "copier"
+        );
+        assert_eq!(
+            BindingIssue::BadChord {
+                action: "paste".into(),
+                text: "Ctrl+Truc".into()
+            }
+            .action(),
+            "paste"
+        );
+        // Le conflit est rangé sous l'action ignorée.
+        assert_eq!(
+            BindingIssue::Conflict {
+                chord: "Ctrl+Shift+C".parse().expect("raccourci"),
+                first: Action::Copy,
+                second: Action::Paste,
+            }
+            .action(),
+            "paste"
+        );
+    }
 
     fn chord(text: &str) -> KeyChord {
         text.parse().expect("raccourci de test valide")
