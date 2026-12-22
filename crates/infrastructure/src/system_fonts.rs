@@ -116,27 +116,51 @@ fn covers(ranges: &[(u32, u32)], code: u32) -> bool {
 
 /// Les plages de codes Unicode qu'une face associe à un vrai glyphe.
 fn face_ranges(data: &[u8], index: u32) -> Vec<(u32, u32)> {
-    let Ok(face) = ttf_parser::Face::parse(data, index) else {
-        return Vec::new();
-    };
-    face.tables().cmap.map(cmap_ranges).unwrap_or_default()
+    ttf_parser::RawFace::parse(data, index)
+        .ok()
+        .and_then(|face| face.table(ttf_parser::Tag::from_bytes(b"cmap")))
+        .map(cmap_ranges)
+        .unwrap_or_default()
 }
 
 /// L'union des sous-tables Unicode qui associent un code à un glyphe : pas
 /// celles des séquences de variation (format 14) ni la couverture mixte
 /// (format 8, non lue), qui ne donnent aucun glyphe et masqueraient les
-/// autres. Une sous-table illisible est sautée, sans arrêter la lecture.
-fn cmap_ranges(cmap: ttf_parser::cmap::Table<'_>) -> Vec<(u32, u32)> {
+/// autres. Une sous-table illisible est sautée, sans arrêter la lecture ;
+/// une sous-table partagée par plusieurs enregistrements (souvent (0, 3) et
+/// (3, 1)) n'est lue qu'une fois.
+fn cmap_ranges(data: &[u8]) -> Vec<(u32, u32)> {
     use ttf_parser::cmap::Format;
+    let Some(cmap) = ttf_parser::cmap::Table::parse(data) else {
+        return Vec::new();
+    };
+    // Le décalage de la sous-table `i`, dans son enregistrement (en-tête
+    // de 4 octets, enregistrements de 8 : plateforme, encodage, décalage).
+    let offset = |i: u16| {
+        let at = 4 + 8 * usize::from(i) + 4;
+        data.get(at..at + 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_be_bytes)
+    };
     let mut builder = RangeBuilder::default();
+    let mut read: Vec<u32> = Vec::new();
     let subtables = cmap.subtables;
-    for subtable in (0..subtables.len()).filter_map(|i| subtables.get(i)) {
+    for i in 0..subtables.len() {
+        let Some(subtable) = subtables.get(i) else {
+            continue;
+        };
         let usable = !matches!(
             subtable.format,
             Format::UnicodeVariationSequences(_) | Format::MixedCoverage
         );
         if !(usable && subtable.is_unicode()) {
             continue;
+        }
+        if let Some(offset) = offset(i) {
+            if read.contains(&offset) {
+                continue;
+            }
+            read.push(offset);
         }
         subtable.codepoints(|code| {
             if subtable.glyph_index(code).is_some_and(|glyph| glyph.0 != 0) {
@@ -419,8 +443,21 @@ mod tests {
     }
 
     fn table_ranges(subtables: &[(u16, u16, Vec<u8>)]) -> Vec<(u32, u32)> {
-        let data = cmap(subtables);
-        cmap_ranges(ttf_parser::cmap::Table::parse(&data).expect("cmap"))
+        cmap_ranges(&cmap(subtables))
+    }
+
+    /// Deux enregistrements, (0, 3) et (3, 1), vers la même sous-table.
+    #[test]
+    fn une_sous_table_partagee_est_lue_une_fois() {
+        let body = format4();
+        let mut data = vec![0, 0, 0, 2];
+        for (platform, encoding) in [(0u16, 3u16), (3, 1)] {
+            data.extend(platform.to_be_bytes());
+            data.extend(encoding.to_be_bytes());
+            data.extend(20u32.to_be_bytes());
+        }
+        data.extend(body);
+        assert_eq!(cmap_ranges(&data), vec![(0x41, 0x43)]);
     }
 
     #[test]
