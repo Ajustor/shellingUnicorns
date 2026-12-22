@@ -5,21 +5,23 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Config;
-use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+use alacritty_terminal::vte::ansi::{NamedColor, Processor, Rgb as VtRgb, StdSyncHandler};
 use alacritty_terminal::Term;
 use application::errors::SessionError;
 use application::grid::GridBuffer;
 use application::ports::{Notify, SessionFactory, TerminalSession};
+use domain::color::Rgb;
 use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
+use domain::theme::Theme;
 use domain::view::{Scroll, SelectOp};
 use domain::vt::{
     encode_focus, encode_key, encode_mouse, encode_paste, KeyInput, MouseInput, TermModes,
@@ -88,22 +90,109 @@ fn home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
+/// La zone de texte : la grille et la taille d'une cellule en pixels.
+#[derive(Debug, Clone, Copy)]
+struct TextArea {
+    cols: u16,
+    rows: u16,
+    cell_width: u16,
+    cell_height: u16,
+}
+
+/// Ce dont l'écouteur a besoin pour répondre aux demandes du programme
+/// (couleurs, taille en pixels), avec ses propres petits verrous : il est
+/// appelé sous le verrou du `Term`, qu'il ne doit jamais prendre.
+#[derive(Debug)]
+struct Replies {
+    colors: RwLock<Theme>,
+    area: Mutex<TextArea>,
+}
+
+fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Replies {
+    /// Le thème Unicorns, et une taille de cellule inconnue (0) d'ici
+    /// `set_cell_pixels`.
+    fn new(size: GridSize) -> Self {
+        Self {
+            colors: RwLock::new(Theme::unicorns()),
+            area: Mutex::new(TextArea {
+                cols: size.cols,
+                rows: size.rows,
+                cell_width: 0,
+                cell_height: 0,
+            }),
+        }
+    }
+
+    fn set_colors(&self, theme: &Theme) {
+        *self.colors.write().unwrap_or_else(PoisonError::into_inner) = theme.clone();
+    }
+
+    fn set_cell_pixels(&self, width: u16, height: u16) {
+        let mut area = lock(&self.area);
+        area.cell_width = width;
+        area.cell_height = height;
+    }
+
+    fn set_grid(&self, size: GridSize) {
+        let mut area = lock(&self.area);
+        area.cols = size.cols;
+        area.rows = size.rows;
+    }
+
+    /// La couleur d'index `index` au sens d'alacritty : 0–255 la palette,
+    /// puis l'avant-plan, le fond et le curseur ([`NamedColor`]).
+    fn color(&self, index: usize) -> Rgb {
+        let theme = read(&self.colors);
+        match u8::try_from(index) {
+            Ok(indexed) => theme.indexed(indexed),
+            Err(_) if index == NamedColor::Background as usize => theme.background,
+            Err(_) if index == NamedColor::Cursor as usize => theme.cursor,
+            // Avant-plan, et ses variantes claire et atténuée.
+            Err(_) => theme.foreground,
+        }
+    }
+
+    fn window_size(&self) -> WindowSize {
+        let area = *lock(&self.area);
+        WindowSize {
+            num_lines: area.rows,
+            num_cols: area.cols,
+            cell_width: area.cell_width,
+            cell_height: area.cell_height,
+        }
+    }
+}
+
 /// Reçoit les événements du `Term`, appelé sous son verrou : ne verrouille
 /// jamais le `Term` et ne notifie pas (le fil d'analyse le fait).
 struct Listener {
     writer: Sender<Vec<u8>>,
     title: Arc<Mutex<Option<String>>>,
+    replies: Arc<Replies>,
+}
+
+impl Listener {
+    fn write(&self, text: String) {
+        // Si l'écrivain est arrêté, la session se termine : rien à faire.
+        let _ = self.writer.send(text.into_bytes());
+    }
 }
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         match event {
-            Event::PtyWrite(text) => {
-                // Si l'écrivain est arrêté, la session se termine : rien à faire.
-                let _ = self.writer.send(text.into_bytes());
-            }
+            Event::PtyWrite(text) => self.write(text),
             Event::Title(title) => *lock(&self.title) = Some(title),
             Event::ResetTitle => *lock(&self.title) = None,
+            Event::ColorRequest(index, format) => {
+                let Rgb { r, g, b } = self.replies.color(index);
+                self.write(format(VtRgb { r, g, b }));
+            }
+            Event::TextAreaSizeRequest(format) => self.write(format(self.replies.window_size())),
             _ => {}
         }
     }
@@ -183,9 +272,11 @@ impl SessionFactory for LocalSessionFactory {
             scrolling_history: self.scrollback,
             ..Config::default()
         };
+        let replies = Arc::new(Replies::new(size));
         let listener = Listener {
             writer: input.clone(),
             title: Arc::clone(&title),
+            replies: Arc::clone(&replies),
         };
         let term: SharedTerm = Arc::new(FairMutex::new(Term::new(
             config,
@@ -257,6 +348,7 @@ impl SessionFactory for LocalSessionFactory {
             size,
             notify,
             view_moved: false,
+            replies,
         }))
     }
 }
@@ -392,6 +484,8 @@ pub struct LocalSession {
     /// saisie : la prochaine saisie prend le verrou du `Term` pour les
     /// remettre à zéro (sinon, elle ne le prend pas).
     view_moved: bool,
+    /// Partagé avec l'écouteur (réponses aux demandes du programme).
+    replies: Arc<Replies>,
 }
 
 impl TerminalSession for LocalSession {
@@ -474,6 +568,7 @@ impl TerminalSession for LocalSession {
         }
         // Après le PTY : en cas d'erreur, la même taille sera réessayée.
         self.size = size;
+        self.replies.set_grid(size);
         Ok(())
     }
 
@@ -489,11 +584,13 @@ impl TerminalSession for LocalSession {
         lock(&self.title).clone()
     }
 
-    // Les réponses aux demandes de couleurs et de taille arrivent avec
-    // l'écouteur (commit suivant).
-    fn set_colors(&mut self, _theme: &domain::theme::Theme) {}
+    fn set_colors(&mut self, theme: &Theme) {
+        self.replies.set_colors(theme);
+    }
 
-    fn set_cell_pixels(&mut self, _width: u16, _height: u16) {}
+    fn set_cell_pixels(&mut self, width: u16, height: u16) {
+        self.replies.set_cell_pixels(width, height);
+    }
 
     fn close(&mut self) {
         self.stop_parser();
@@ -630,12 +727,18 @@ mod tests {
         shared: Arc<ParserShared>,
         notify: Arc<CountingNotify>,
         handle: JoinHandle<()>,
+        /// Ce que l'écouteur écrit vers le PTY (réponses).
+        written: Receiver<Vec<u8>>,
+        replies: Arc<Replies>,
     }
 
     fn fixture() -> Fixture {
+        let (writer, written) = mpsc::channel();
+        let replies = Arc::new(Replies::new(GridSize { cols: 20, rows: 3 }));
         let listener = Listener {
-            writer: mpsc::channel().0,
+            writer,
             title: Arc::new(Mutex::new(None)),
+            replies: Arc::clone(&replies),
         };
         let size = TermDims { cols: 20, rows: 3 };
         let term: SharedTerm = Arc::new(FairMutex::new(Term::new(
@@ -659,6 +762,8 @@ mod tests {
             shared,
             notify,
             handle,
+            written,
+            replies,
         }
     }
 
@@ -806,5 +911,61 @@ mod tests {
             let m = f.shared.modes();
             m.mouse == domain::vt::MouseTracking::Off && m.alt_screen
         });
+    }
+
+    /// Envoie `query` (les vrais octets) au fil d'analyse et rend la
+    /// réponse écrite vers le PTY.
+    fn reply_to(f: &Fixture, query: &[u8]) -> String {
+        f.chunks.send(Chunk::Bytes(query.to_vec())).expect("envoi");
+        let bytes = f
+            .written
+            .recv_timeout(Duration::from_secs(5))
+            .expect("une réponse");
+        String::from_utf8(bytes).expect("utf-8")
+    }
+
+    fn nuit() -> Theme {
+        Theme {
+            name: "Nuit".into(),
+            foreground: Rgb::hex(0xece7ff),
+            background: Rgb::hex(0x101820),
+            cursor: Rgb::hex(0x5adcff),
+            ..Theme::unicorns()
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::fond(b"\x1b]11;?\x07", "\x1b]11;rgb:1010/1818/2020\x07")]
+    #[case::avant_plan(b"\x1b]10;?\x07", "\x1b]10;rgb:ecec/e7e7/ffff\x07")]
+    #[case::curseur(b"\x1b]12;?\x07", "\x1b]12;rgb:5a5a/dcdc/ffff\x07")]
+    #[case::fond_termine_par_st(b"\x1b]11;?\x1b\\", "\x1b]11;rgb:1010/1818/2020\x1b\\")]
+    #[case::ansi_1(b"\x1b]4;1;?\x07", "\x1b]4;1;rgb:f2f2/8b8b/8282\x07")]
+    #[case::cube_196(b"\x1b]4;196;?\x07", "\x1b]4;196;rgb:ffff/0000/0000\x07")]
+    fn les_demandes_de_couleur_recoivent_celles_du_theme(
+        #[case] query: &[u8],
+        #[case] expected: &str,
+    ) {
+        let f = fixture();
+        f.replies.set_colors(&nuit());
+        assert_eq!(reply_to(&f, query), expected);
+    }
+
+    #[test]
+    fn sans_theme_regle_les_couleurs_sont_celles_d_unicorns() {
+        let f = fixture();
+        assert_eq!(
+            reply_to(&f, b"\x1b]11;?\x07"),
+            "\x1b]11;rgb:1717/1111/2626\x07"
+        );
+    }
+
+    #[test]
+    fn la_taille_de_la_zone_en_pixels() {
+        let f = fixture();
+        f.replies.set_cell_pixels(10, 21);
+        // 20 colonnes × 10 px, 3 lignes × 21 px : hauteur puis largeur.
+        assert_eq!(reply_to(&f, b"\x1b[14t"), "\x1b[4;63;200t");
+        f.replies.set_grid(GridSize { cols: 80, rows: 24 });
+        assert_eq!(reply_to(&f, b"\x1b[14t"), "\x1b[4;504;800t");
     }
 }
