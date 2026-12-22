@@ -136,7 +136,13 @@ mod tests {
 
     #[test]
     fn l_epaisseur_ne_redimensionne_pas() {
-        let effects = apply(&base(), &Config { font_gamma: 2.5, ..base() });
+        let effects = apply(
+            &base(),
+            &Config {
+                font_gamma: 2.5,
+                ..base()
+            },
+        );
         assert!(!effects.contains(&Effect::FontSize));
         assert!(!effects.contains(&Effect::FontFamily));
     }
@@ -182,11 +188,15 @@ mod tests {
         ];
         assert_eq!(
             issues_banner(&issues).as_deref(),
-            Some("config.toml : 3 problèmes — fonte : ligne 2 : clé inconnue, ignorée (et 2 autres)")
+            Some(
+                "config.toml : 3 problèmes — fonte : ligne 2 : clé inconnue, ignorée (et 2 autres)"
+            )
         );
         assert_eq!(
             issues_banner(&issues[..2]).as_deref(),
-            Some("config.toml : 2 problèmes — fonte : ligne 2 : clé inconnue, ignorée (et 1 autre)")
+            Some(
+                "config.toml : 2 problèmes — fonte : ligne 2 : clé inconnue, ignorée (et 1 autre)"
+            )
         );
     }
 }

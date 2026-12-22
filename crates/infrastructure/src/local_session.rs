@@ -208,6 +208,10 @@ pub struct LocalSessionFactory {
 }
 
 impl SessionFactory for LocalSessionFactory {
+    fn set_scrollback(&mut self, lines: u32) {
+        self.scrollback = usize::try_from(lines).unwrap_or(usize::MAX);
+    }
+
     fn open(
         &mut self,
         profile: &Profile,
@@ -967,5 +971,12 @@ mod tests {
         assert_eq!(reply_to(&f, b"\x1b[14t"), "\x1b[4;63;200t");
         f.replies.set_grid(GridSize { cols: 80, rows: 24 });
         assert_eq!(reply_to(&f, b"\x1b[14t"), "\x1b[4;504;800t");
+    }
+
+    #[test]
+    fn l_historique_vaut_pour_les_sessions_ouvertes_ensuite() {
+        let mut factory = LocalSessionFactory { scrollback: 10 };
+        factory.set_scrollback(500);
+        assert_eq!(factory.scrollback, 500);
     }
 }

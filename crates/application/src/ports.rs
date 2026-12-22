@@ -103,6 +103,8 @@ pub trait SessionFactory: Send {
         size: GridSize,
         notify: Arc<dyn Notify>,
     ) -> Result<Box<dyn TerminalSession>, SessionError>;
+    /// Les lignes d'historique des sessions ouvertes ensuite.
+    fn set_scrollback(&mut self, lines: u32);
 }
 
 /// Les shells présents sur ce système, le plus adapté en premier

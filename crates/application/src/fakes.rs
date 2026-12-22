@@ -483,6 +483,7 @@ pub struct FakeSessionFactory {
     pub refuse: Option<SessionError>,
     opened: Vec<(String, GridSize)>,
     handles: Vec<FakeSessionHandle>,
+    scrollback: Option<u32>,
 }
 
 impl FakeSessionFactory {
@@ -494,6 +495,11 @@ impl FakeSessionFactory {
     /// La poignée de la dernière session ouverte.
     pub fn last_handle(&self) -> Option<FakeSessionHandle> {
         self.handles.last().cloned()
+    }
+
+    /// Le dernier historique reçu par `set_scrollback`.
+    pub fn scrollback(&self) -> Option<u32> {
+        self.scrollback
     }
 }
 
@@ -527,6 +533,10 @@ impl SessionFactory for FakeSessionFactory {
             notify: Arc::clone(&notify),
         });
         Ok(Box::new(FakeSession { screen, notify }))
+    }
+
+    fn set_scrollback(&mut self, lines: u32) {
+        self.scrollback = Some(lines);
     }
 }
 
