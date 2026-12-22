@@ -24,6 +24,11 @@ pub enum ConfigError {
     Parse { line: usize, message: String },
 }
 
+/// Le système n'a pas pu ouvrir un fichier dans son éditeur.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("impossible d'ouvrir le fichier : {0}")]
+pub struct OpenerError(pub String);
+
 /// Le presse-papiers du système a refusé.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("presse-papiers indisponible : {0}")]

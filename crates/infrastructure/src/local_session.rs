@@ -489,6 +489,12 @@ impl TerminalSession for LocalSession {
         lock(&self.title).clone()
     }
 
+    // Les réponses aux demandes de couleurs et de taille arrivent avec
+    // l'écouteur (commit suivant).
+    fn set_colors(&mut self, _theme: &domain::theme::Theme) {}
+
+    fn set_cell_pixels(&mut self, _width: u16, _height: u16) {}
+
     fn close(&mut self) {
         self.stop_parser();
         if lock(&self.exit).is_some() {

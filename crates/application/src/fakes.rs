@@ -2,20 +2,23 @@
 //! rend un [`Log`], gardé par le test une fois le faux déplacé.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
+use domain::theme::Theme;
 use domain::view::{Scroll, SelectKind, SelectOp, ViewPoint};
 use domain::vt::{encode_key, encode_paste, KeyInput, MouseInput, TermModes};
 
-use crate::errors::{ClipboardError, ConfigError, SessionError, UpdateError};
+use crate::errors::{ClipboardError, ConfigError, OpenerError, SessionError, UpdateError};
 use crate::grid::{CellFlags, GridBuffer, ScrollState};
 use crate::ports::{
-    Applied, Clipboard, ConfigStore, Downloaded, FaceQuery, FontFace, Notify, ReadConfig, Release,
-    SessionFactory, ShellDetector, SystemFonts, TerminalSession, Updates,
+    Applied, Clipboard, ConfigStore, Downloaded, FaceQuery, FontFace, Notify, Opener, ReadConfig,
+    ReadThemes, Release, SessionFactory, ShellDetector, SystemFonts, TerminalSession, Updates,
+    Watch,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -81,6 +84,8 @@ struct Screen {
     select_ops: Vec<SelectOp>,
     inputs: Vec<FakeInput>,
     modes: TermModes,
+    colors: Option<Theme>,
+    cell_pixels: Option<(u16, u16)>,
 }
 
 /// Une sélection du faux, en lignes absolues (indices de `lines`) : les
@@ -261,6 +266,16 @@ impl FakeSessionHandle {
     /// La fin du processus : `code: None` après `close`.
     pub fn exit_status(&self) -> Option<ExitStatus> {
         lock(&self.screen).exit
+    }
+
+    /// Le dernier thème reçu par `set_colors`.
+    pub fn colors(&self) -> Option<Theme> {
+        lock(&self.screen).colors.clone()
+    }
+
+    /// La dernière taille de cellule reçue par `set_cell_pixels`.
+    pub fn cell_pixels(&self) -> Option<(u16, u16)> {
+        lock(&self.screen).cell_pixels
     }
 }
 
@@ -443,6 +458,14 @@ impl TerminalSession for FakeSession {
         lock(&self.screen).title.clone()
     }
 
+    fn set_colors(&mut self, theme: &Theme) {
+        lock(&self.screen).colors = Some(theme.clone());
+    }
+
+    fn set_cell_pixels(&mut self, width: u16, height: u16) {
+        lock(&self.screen).cell_pixels = Some((width, height));
+    }
+
     fn close(&mut self) {
         {
             let mut screen = lock(&self.screen);
@@ -495,6 +518,8 @@ impl SessionFactory for FakeSessionFactory {
             select_ops: Vec::new(),
             inputs: Vec::new(),
             modes: TermModes::default(),
+            colors: None,
+            cell_pixels: None,
         }));
         self.opened.push((profile.name.clone(), size));
         self.handles.push(FakeSessionHandle {
@@ -515,14 +540,112 @@ impl ShellDetector for FakeShellDetector {
     }
 }
 
+/// Un appel de surveillance, vivant tant que sa garde l'est.
+type Watcher = (Weak<()>, Box<dyn Fn() + Send + Sync>);
+
 /// Un config.toml en mémoire : absent, lu (avec ses problèmes de lecture),
-/// ou illisible.
-#[derive(Debug)]
-pub struct FakeConfigStore(pub Result<Option<ReadConfig>, ConfigError>);
+/// ou illisible ; des thèmes ; une surveillance déclenchée à la main
+/// ([`FakeConfigStore::trigger`]).
+pub struct FakeConfigStore {
+    pub read: Result<Option<ReadConfig>, ConfigError>,
+    pub themes: ReadThemes,
+    /// `None` : pas de dossier de configuration (`ensure_template` refuse).
+    pub path: Option<PathBuf>,
+    /// Refus de `watch`.
+    pub watch_error: Option<ConfigError>,
+    templates: AtomicUsize,
+    watchers: Mutex<Vec<Watcher>>,
+}
+
+impl fmt::Debug for FakeConfigStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeConfigStore")
+            .field("read", &self.read)
+            .field("themes", &self.themes)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FakeConfigStore {
+    pub fn new(read: Result<Option<ReadConfig>, ConfigError>) -> Self {
+        Self {
+            read,
+            themes: ReadThemes::default(),
+            path: None,
+            watch_error: None,
+            templates: AtomicUsize::new(0),
+            watchers: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Le fichier « change » : chaque surveillance encore gardée est appelée.
+    pub fn trigger(&self) {
+        let mut watchers = lock(&self.watchers);
+        watchers.retain(|(alive, _)| alive.strong_count() > 0);
+        for (_, changed) in watchers.iter() {
+            changed();
+        }
+    }
+
+    /// Les appels à `ensure_template` qui ont rendu un chemin.
+    pub fn templates(&self) -> usize {
+        self.templates.load(Ordering::SeqCst)
+    }
+}
 
 impl ConfigStore for FakeConfigStore {
     fn load(&self) -> Result<Option<ReadConfig>, ConfigError> {
-        self.0.clone()
+        self.read.clone()
+    }
+
+    fn themes(&self) -> ReadThemes {
+        self.themes.clone()
+    }
+
+    fn path(&self) -> Option<PathBuf> {
+        self.path.clone()
+    }
+
+    fn ensure_template(&self) -> Result<PathBuf, ConfigError> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| ConfigError::Io("pas de dossier de configuration".into()))?;
+        self.templates.fetch_add(1, Ordering::SeqCst);
+        Ok(path)
+    }
+
+    fn watch(&self, changed: Box<dyn Fn() + Send + Sync>) -> Result<Watch, ConfigError> {
+        if let Some(error) = &self.watch_error {
+            return Err(error.clone());
+        }
+        let guard = Arc::new(());
+        lock(&self.watchers).push((Arc::downgrade(&guard), changed));
+        Ok(Watch::new(guard))
+    }
+}
+
+/// Un ouvreur qui note les chemins demandés, ou refuse.
+#[derive(Debug, Default)]
+pub struct FakeOpener {
+    pub refuse: bool,
+    pub log: Log<PathBuf>,
+}
+
+impl FakeOpener {
+    pub fn opened(&self) -> Vec<PathBuf> {
+        self.log.all()
+    }
+}
+
+impl Opener for FakeOpener {
+    fn open(&self, path: &Path) -> Result<(), OpenerError> {
+        if self.refuse {
+            return Err(OpenerError("refusé".into()));
+        }
+        self.log.push(path.to_path_buf());
+        Ok(())
     }
 }
 
