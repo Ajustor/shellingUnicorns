@@ -14,6 +14,7 @@ mod mouse;
 mod palette;
 mod pane;
 mod procedural;
+mod settings;
 mod timing;
 mod wake;
 mod window;
