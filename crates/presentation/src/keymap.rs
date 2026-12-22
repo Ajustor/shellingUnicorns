@@ -64,8 +64,8 @@ pub fn implemented(action: Action) -> bool {
         | Action::ScrollToBottom
         | Action::FontLarger
         | Action::FontSmaller
-        | Action::FontReset => true,
-        Action::OpenSettings => false,
+        | Action::FontReset
+        | Action::OpenSettings => true,
     }
 }
 
@@ -82,8 +82,10 @@ pub fn mods(state: ModifiersState) -> Mods {
 /// La saisie d'une touche pressée (ou répétée), ou `None` si elle n'en
 /// produit pas : touche relâchée, touche morte, modificateur seul, touche
 /// en cours de composition par l'IME (`Process`), touche sans nom ni texte.
-/// `state` : les modificateurs du dernier `ModifiersChanged`.
-pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState) -> Option<KeyInput> {
+/// `state` : les modificateurs du dernier `ModifiersChanged`. `altgr` :
+/// Ctrl+Alt peut être AltGr (vrai sous Windows seulement, voir
+/// [`KeyInput::altgr`]).
+pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState, altgr: bool) -> Option<KeyInput> {
     if !parts.pressed {
         return None;
     }
@@ -109,7 +111,12 @@ pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState) -> Option<KeyInput>
         DomainKey::Named(_) => None,
         DomainKey::Char(_) => parts.text.map(str::to_string),
     };
-    Some(KeyInput { key, mods, text })
+    Some(KeyInput {
+        key,
+        mods,
+        text,
+        altgr,
+    })
 }
 
 /// Le caractère de la touche : le premier de `base`, en minuscule ; avec
@@ -250,6 +257,7 @@ mod tests {
             key,
             mods,
             text: text.map(str::to_string),
+            altgr: true,
         })
     }
 
@@ -268,7 +276,7 @@ mod tests {
             text,
             pressed,
         };
-        to_input(&parts, state)
+        to_input(&parts, state, true)
     }
 
     #[rstest]
@@ -486,6 +494,7 @@ mod tests {
             key,
             mods,
             text: None,
+            altgr: true,
         }
     }
 
@@ -539,23 +548,28 @@ mod tests {
         );
     }
 
+    /// Au jalon 4c, OpenSettings (Ctrl+,) rejoint celles du 4a : toutes
+    /// les actions sont implémentées.
     #[test]
-    fn les_actions_du_jalon_4a_sont_implementees() {
+    fn toutes_les_actions_sont_implementees() {
         for action in Action::ALL {
-            let expected = matches!(
-                action,
-                Action::Copy
-                    | Action::Paste
-                    | Action::ScrollPageUp
-                    | Action::ScrollPageDown
-                    | Action::ScrollToTop
-                    | Action::ScrollToBottom
-                    | Action::FontLarger
-                    | Action::FontSmaller
-                    | Action::FontReset
-            );
-            assert_eq!(implemented(action), expected, "{action}");
+            assert!(implemented(action), "{action}");
         }
+    }
+
+    #[rstest]
+    #[case::windows(Platform::Windows, CTRL)]
+    #[case::linux(Platform::Linux, CTRL)]
+    #[case::macos(Platform::MacOs, LOGO)]
+    fn ctrl_virgule_ouvre_les_reglages(#[case] platform: Platform, #[case] state: ModifiersState) {
+        let bindings = KeyBindings::defaults(platform);
+        let comma = ch(",");
+        let input =
+            convert(&comma, &comma, KeyCode::Comma, Some(","), true, state).expect("une saisie");
+        assert_eq!(
+            route(&bindings, &input, implemented, || false),
+            Route::Action(Action::OpenSettings)
+        );
     }
 
     /// Ctrl+= / Ctrl+- / Ctrl+0 changent la taille de la police, aussi en
@@ -594,6 +608,24 @@ mod tests {
         assert_eq!(
             encode_key(&input, TermModes::default()),
             Some("€".as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn hors_windows_ctrl_alt_e_reste_ctrl_alt() {
+        let (logical, without) = (ch("€"), ch("e"));
+        let parts = KeyParts {
+            logical: &logical,
+            without_modifiers: &without,
+            physical: PhysicalKey::Code(KeyCode::KeyE),
+            text: Some("€"),
+            pressed: true,
+        };
+        let input = to_input(&parts, CTRL_ALT, false).expect("une saisie");
+        assert!(!input.altgr);
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some(vec![0x1b, 0x05])
         );
     }
 }

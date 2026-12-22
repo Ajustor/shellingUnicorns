@@ -10,6 +10,10 @@ pub struct KeyInput {
     pub key: Key,
     pub mods: Mods,
     pub text: Option<String>,
+    /// Ctrl+Alt peut venir d'AltGr (Windows) : un texte produit avec
+    /// Ctrl+Alt est alors envoyé seul. Faux ailleurs : Ctrl+Alt reste
+    /// Ctrl+Alt (macOS, où Ctrl+Option compose aussi un texte).
+    pub altgr: bool,
 }
 
 /// Ce que le programme veut savoir de la souris (xterm 1000, 1002, 1003).
@@ -115,7 +119,7 @@ pub fn encode_key(input: &KeyInput, modes: TermModes) -> Option<Vec<u8>> {
     }
     match input.key {
         Key::Named(key) => encode_named(key, input.mods, modes),
-        Key::Char(c) => encode_char(c, input.mods, input.text.as_deref()),
+        Key::Char(c) => encode_char(c, input.mods, input.text.as_deref(), input.altgr),
     }
 }
 
@@ -196,10 +200,10 @@ fn control_byte(c: char) -> Option<u8> {
     }
 }
 
-fn encode_char(c: char, mods: Mods, text: Option<&str>) -> Option<Vec<u8>> {
+fn encode_char(c: char, mods: Mods, text: Option<&str>, altgr: bool) -> Option<Vec<u8>> {
     let printable = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
     // AltGr (Ctrl+Alt sous Windows) produit un caractère : on l'envoie tel quel.
-    if mods.ctrl && mods.alt {
+    if altgr && mods.ctrl && mods.alt {
         if let Some(t) = printable.filter(|t| !t.eq_ignore_ascii_case(&c.to_string())) {
             return Some(t.as_bytes().to_vec());
         }
@@ -368,14 +372,18 @@ mod tests {
             key: Key::Named(key),
             mods,
             text: None,
+            altgr: true,
         }
     }
 
+    /// Une touche caractère, saisie là où Ctrl+Alt peut être AltGr
+    /// (Windows).
     fn ch(c: char, mods: Mods, text: Option<&str>) -> KeyInput {
         KeyInput {
             key: Key::Char(c),
             mods,
             text: text.map(str::to_string),
+            altgr: true,
         }
     }
 
@@ -457,6 +465,24 @@ mod tests {
             enc(ch(c, mods, text), NORMAL),
             Some(expected.as_bytes().to_vec())
         );
+    }
+
+    /// Sans AltGr (macOS, Linux), Ctrl+Alt avec un texte reste Ctrl+Alt :
+    /// le texte composé n'est pas envoyé à la place.
+    #[rstest]
+    #[case('e', Some("€"), "\x1b\x05")]
+    #[case('2', Some("~"), "\x1b\x00")]
+    #[case('c', None, "\x1b\x03")]
+    fn sans_altgr_ctrl_alt_reste_ctrl_alt(
+        #[case] c: char,
+        #[case] text: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let input = KeyInput {
+            altgr: false,
+            ..ch(c, CTRL_ALT, text)
+        };
+        assert_eq!(enc(input, NORMAL), Some(expected.as_bytes().to_vec()));
     }
 
     #[test]

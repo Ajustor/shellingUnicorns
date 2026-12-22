@@ -1,17 +1,22 @@
 //! Chaque dépendance au monde extérieur, sous forme de trait.
 //! L'infrastructure les implémente ; les cas d'usage ne voient qu'eux.
 
+use std::any::Any;
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use domain::config::{ConfigIssue, RawConfig};
 use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
+use domain::theme::Theme;
 use domain::update::Version;
 use domain::view::{Scroll, SelectOp};
 use domain::vt::{KeyInput, MouseInput, TermModes};
 
-use crate::errors::{ClipboardError, ConfigError, SessionError, UpdateError};
+use crate::errors::{ClipboardError, ConfigError, OpenerError, SessionError, UpdateError};
 use crate::grid::GridBuffer;
 
 /// Prévient la présentation qu'une session a changé de façon visible :
@@ -77,6 +82,12 @@ pub trait TerminalSession: Send {
     /// Le titre demandé par le programme (OSC 0/2), s'il y en a un. Lu
     /// après un [`Notify`].
     fn title(&self) -> Option<String>;
+    /// Les couleurs du thème, pour répondre aux demandes du programme
+    /// (OSC 4, 10, 11, 12). Ne change pas l'affichage.
+    fn set_colors(&mut self, theme: &Theme);
+    /// La taille d'une cellule en pixels physiques, pour répondre à
+    /// `CSI 14 t` (taille de la zone de texte en pixels).
+    fn set_cell_pixels(&mut self, width: u16, height: u16);
     /// Arrête le processus (fermeture du panneau). Ne bloque pas : la fin
     /// est signalée comme d'habitude par [`Notify`] et `exit_status`. Un
     /// processus encore en vie est alors rapporté « tué » (`code: None`),
@@ -92,6 +103,12 @@ pub trait SessionFactory: Send {
         size: GridSize,
         notify: Arc<dyn Notify>,
     ) -> Result<Box<dyn TerminalSession>, SessionError>;
+    /// Les lignes d'historique des sessions ouvertes ensuite.
+    fn set_scrollback(&mut self, lines: u32);
+    /// Le thème et la taille d'une cellule en pixels dont partent les
+    /// réponses (OSC 4/10/11/12, CSI 14 t) des sessions ouvertes ensuite :
+    /// juste dès la première question, avant tout `set_colors`.
+    fn set_replies(&mut self, theme: &Theme, cell_pixels: (u16, u16));
 }
 
 /// Les shells présents sur ce système, le plus adapté en premier
@@ -107,13 +124,60 @@ pub trait ShellDetector: Send + Sync {
 pub struct ReadConfig {
     pub raw: RawConfig,
     pub issues: Vec<ConfigIssue>,
+    /// La ligne de chaque clé lue (`font.size` → 4, `keys` → la ligne de
+    /// la table) : [`LoadConfig`](crate::use_cases::load_config::LoadConfig)
+    /// en préfixe les problèmes trouvés à la validation.
+    pub lines: HashMap<String, usize>,
 }
 
-/// Lit config.toml.
+/// Les thèmes du dossier `themes/`, et les problèmes de leurs fichiers
+/// (clé : le fichier, `themes/nuit.toml`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReadThemes {
+    pub themes: Vec<Theme>,
+    pub issues: Vec<ConfigIssue>,
+}
+
+/// Une surveillance en cours : elle s'arrête quand on lâche la garde
+/// (jamais lue, seulement gardée).
+pub struct Watch(#[allow(dead_code)] Box<dyn Any + Send>);
+
+impl Watch {
+    /// `guard` arrête la surveillance quand il est lâché.
+    pub fn new(guard: impl Any + Send) -> Self {
+        Self(Box::new(guard))
+    }
+}
+
+impl fmt::Debug for Watch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Watch")
+    }
+}
+
+/// Lit config.toml et les thèmes, les surveille.
 pub trait ConfigStore: Send + Sync {
     /// Le fichier lu, ou `None` s'il n'y a pas encore de fichier. Une erreur
     /// seulement quand le fichier entier est illisible (I/O, TOML invalide).
     fn load(&self) -> Result<Option<ReadConfig>, ConfigError>;
+    /// Les thèmes du dossier `themes/` (absent : aucun).
+    fn themes(&self) -> ReadThemes;
+    /// Le chemin de config.toml (pour l'ouvrir) ; `None` si le système n'a
+    /// pas de dossier de configuration.
+    fn path(&self) -> Option<PathBuf>;
+    /// Écrit le modèle commenté si le fichier n'existe pas (jamais par-dessus
+    /// un fichier existant). Rend son chemin.
+    fn ensure_template(&self) -> Result<PathBuf, ConfigError>;
+    /// Appelle `changed` (sur un autre fil, une fois par lot de
+    /// changements) quand config.toml ou un thème change ; s'arrête quand
+    /// le [`Watch`] rendu est lâché.
+    fn watch(&self, changed: Box<dyn Fn() + Send + Sync>) -> Result<Watch, ConfigError>;
+}
+
+/// Ouvre un fichier dans l'application que le système lui associe.
+pub trait Opener: Send + Sync {
+    /// Ne bloque pas : l'éditeur vit sa vie.
+    fn open(&self, path: &Path) -> Result<(), OpenerError>;
 }
 
 /// Le presse-papiers du système.

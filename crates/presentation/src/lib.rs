@@ -10,10 +10,13 @@ mod gpu;
 mod grid_renderer;
 mod instances;
 mod keymap;
+#[cfg(target_os = "macos")]
+mod macos;
 mod mouse;
 mod palette;
 mod pane;
 mod procedural;
+mod settings;
 mod timing;
 mod wake;
 mod window;
@@ -49,6 +52,14 @@ pub struct Services {
     /// une fois la fenêtre ouverte ; d'ici là, pas de repli.
     pub fonts: FontsLoader,
     pub config: domain::config::Config,
+    /// Les problèmes de la configuration lue au démarrage (bandeau).
+    pub config_issues: Vec<domain::config::ConfigIssue>,
+    /// config.toml et les thèmes : relus quand ils changent.
+    pub config_store: std::sync::Arc<dyn application::ports::ConfigStore>,
+    /// Ouvre config.toml dans l'éditeur du système (Ctrl+,).
+    pub opener: Box<dyn application::ports::Opener>,
+    /// Pour relire la configuration (raccourcis et défauts du système).
+    pub platform: domain::keys::Platform,
     /// Le début du processus (mesure du démarrage).
     pub started: std::time::Instant,
     /// Les octets du tas Rust en cours, si l'app les compte (feature

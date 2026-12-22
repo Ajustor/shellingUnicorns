@@ -61,7 +61,7 @@ fn interactive() -> Profile {
 }
 
 fn open(profile: &Profile, notify: Arc<CountingNotify>) -> Box<dyn TerminalSession> {
-    LocalSessionFactory { scrollback: 1000 }
+    LocalSessionFactory::new(1000)
         .open(profile, SIZE, notify)
         .expect("le shell démarre")
 }
@@ -88,6 +88,7 @@ fn on_tape_une_commande_on_redimensionne_puis_on_quitte() {
                 key: Key::Char(c),
                 mods: Mods::NONE,
                 text: Some(c.to_string()),
+                altgr: false,
             };
             session.send_key(&input).expect("touche");
         }
@@ -95,6 +96,7 @@ fn on_tape_une_commande_on_redimensionne_puis_on_quitte() {
             key: Key::Named(NamedKey::Enter),
             mods: Mods::NONE,
             text: None,
+            altgr: false,
         };
         session.send_key(&enter).expect("entrée");
     };
@@ -180,7 +182,7 @@ fn fermer_arrete_le_processus() {
 #[test]
 fn un_programme_absent_est_nomme_dans_l_erreur() {
     let profile = Profile::new("absent", "programme-qui-n-existe-pas-42");
-    let error = LocalSessionFactory { scrollback: 10 }
+    let error = LocalSessionFactory::new(10)
         .open(&profile, SIZE, Arc::new(CountingNotify::default()))
         .err()
         .expect("le lancement échoue");
@@ -217,7 +219,7 @@ fn un_dossier_de_depart_absent_est_nomme_dans_l_erreur() {
     let mut profile = interactive();
     let missing = std::env::temp_dir().join("su-dossier-qui-n-existe-pas-42");
     profile.cwd = Some(missing.clone());
-    let error = LocalSessionFactory { scrollback: 10 }
+    let error = LocalSessionFactory::new(10)
         .open(&profile, SIZE, Arc::new(CountingNotify::default()))
         .err()
         .expect("le lancement échoue");
@@ -395,6 +397,7 @@ fn une_saisie_ramene_en_bas_et_efface_la_selection() {
         key: Key::Char('x'),
         mods: Mods::NONE,
         text: Some("x".into()),
+        altgr: false,
     };
     session.send_key(&x).expect("touche");
     assert_eq!(grid(session.as_ref()).scroll.offset, 0);

@@ -14,6 +14,37 @@ pub enum Platform {
     Linux,
 }
 
+/// Sous macOS, les touches Option qui servent d'Alt (`ESC` + la touche de
+/// base) au lieu de composer un caractère (Option+e → « é »).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptionAsAlt {
+    /// Option compose (comportement de macOS).
+    #[default]
+    None,
+    Left,
+    Right,
+    Both,
+}
+
+/// Une valeur de `macos.option_as_alt` qui n'existe pas.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("« {0} » inconnu (attendu : none, left, right ou both)")]
+pub struct BadOptionAsAlt(pub String);
+
+impl FromStr for OptionAsAlt {
+    type Err = BadOptionAsAlt;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            "both" => Ok(Self::Both),
+            _ => Err(BadOptionAsAlt(text.trim().to_string())),
+        }
+    }
+}
+
 /// Les touches de modification d'une combinaison. `logo` : Cmd sur macOS,
 /// la touche Windows ou Super ailleurs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -307,7 +338,7 @@ impl fmt::Display for Action {
 pub enum BindingIssue {
     #[error("action inconnue « {0} »")]
     UnknownAction(String),
-    #[error("{action} : « {text} » n'est pas un raccourci")]
+    #[error("« {text} » n'est pas un raccourci (ex. Ctrl+Shift+C)")]
     BadChord { action: String, text: String },
     #[error("{chord} est déjà lié à {first}, ignoré pour {second}")]
     Conflict {
@@ -315,6 +346,18 @@ pub enum BindingIssue {
         first: Action,
         second: Action,
     },
+}
+
+impl BindingIssue {
+    /// L'action en cause, comme écrite dans [keys] (sans les blancs) : celle
+    /// ignorée pour un conflit. Sert à retrouver la ligne de l'entrée.
+    pub fn action(&self) -> &str {
+        match self {
+            Self::UnknownAction(name) => name,
+            Self::BadChord { action, .. } => action,
+            Self::Conflict { second, .. } => second.name(),
+        }
+    }
 }
 
 /// Quelle action déclenche chaque combinaison.
@@ -461,6 +504,32 @@ impl KeyBindings {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[test]
+    fn chaque_probleme_de_raccourci_nomme_son_action() {
+        assert_eq!(
+            BindingIssue::UnknownAction("copier".into()).action(),
+            "copier"
+        );
+        assert_eq!(
+            BindingIssue::BadChord {
+                action: "paste".into(),
+                text: "Ctrl+Truc".into()
+            }
+            .action(),
+            "paste"
+        );
+        // Le conflit est rangé sous l'action ignorée.
+        assert_eq!(
+            BindingIssue::Conflict {
+                chord: "Ctrl+Shift+C".parse().expect("raccourci"),
+                first: Action::Copy,
+                second: Action::Paste,
+            }
+            .action(),
+            "paste"
+        );
+    }
 
     fn chord(text: &str) -> KeyChord {
         text.parse().expect("raccourci de test valide")
@@ -834,7 +903,8 @@ mod tests {
                 text: "Hyper+C".into()
             }
             .to_string(),
-            "copy : « Hyper+C » n'est pas un raccourci"
+            // L'action est dans la clé du problème (`keys.copy`).
+            "« Hyper+C » n'est pas un raccourci (ex. Ctrl+Shift+C)"
         );
         assert_eq!(
             BindingIssue::Conflict {

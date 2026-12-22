@@ -114,26 +114,54 @@ fn covers(ranges: &[(u32, u32)], code: u32) -> bool {
     ranges.get(i).is_some_and(|&(start, _)| start <= code)
 }
 
-/// Les plages de codes Unicode qu'une face associe à un vrai glyphe, lues
-/// dans sa meilleure sous-table Unicode (format 12, complet, plutôt que 4).
+/// Les plages de codes Unicode qu'une face associe à un vrai glyphe.
 fn face_ranges(data: &[u8], index: u32) -> Vec<(u32, u32)> {
+    ttf_parser::RawFace::parse(data, index)
+        .ok()
+        .and_then(|face| face.table(ttf_parser::Tag::from_bytes(b"cmap")))
+        .map(cmap_ranges)
+        .unwrap_or_default()
+}
+
+/// L'union des sous-tables Unicode qui associent un code à un glyphe : pas
+/// celles des séquences de variation (format 14) ni la couverture mixte
+/// (format 8, non lue), qui ne donnent aucun glyphe et masqueraient les
+/// autres. Une sous-table illisible est sautée, sans arrêter la lecture ;
+/// une sous-table partagée par plusieurs enregistrements (souvent (0, 3) et
+/// (3, 1)) n'est lue qu'une fois.
+fn cmap_ranges(data: &[u8]) -> Vec<(u32, u32)> {
+    use ttf_parser::cmap::Format;
+    let Some(cmap) = ttf_parser::cmap::Table::parse(data) else {
+        return Vec::new();
+    };
+    // Le décalage de la sous-table `i`, dans son enregistrement (en-tête
+    // de 4 octets, enregistrements de 8 : plateforme, encodage, décalage).
+    let offset = |i: u16| {
+        let at = 4 + 8 * usize::from(i) + 4;
+        data.get(at..at + 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_be_bytes)
+    };
     let mut builder = RangeBuilder::default();
-    let Ok(face) = ttf_parser::Face::parse(data, index) else {
-        return Vec::new();
-    };
-    let Some(cmap) = face.tables().cmap else {
-        return Vec::new();
-    };
-    let full = |s: &ttf_parser::cmap::Subtable<'_>| {
-        matches!(s.format, ttf_parser::cmap::Format::SegmentedCoverage(_))
-    };
-    let unicode: Vec<_> = cmap
-        .subtables
-        .into_iter()
-        .filter(|s| s.is_unicode())
-        .collect();
-    let best = unicode.iter().find(|s| full(s)).or_else(|| unicode.first());
-    if let Some(subtable) = best {
+    let mut read: Vec<u32> = Vec::new();
+    let subtables = cmap.subtables;
+    for i in 0..subtables.len() {
+        let Some(subtable) = subtables.get(i) else {
+            continue;
+        };
+        let usable = !matches!(
+            subtable.format,
+            Format::UnicodeVariationSequences(_) | Format::MixedCoverage
+        );
+        if !(usable && subtable.is_unicode()) {
+            continue;
+        }
+        if let Some(offset) = offset(i) {
+            if read.contains(&offset) {
+                continue;
+            }
+            read.push(offset);
+        }
         subtable.codepoints(|code| {
             if subtable.glyph_index(code).is_some_and(|glyph| glyph.0 != 0) {
                 builder.push(code);
@@ -353,6 +381,100 @@ mod tests {
     use fontdb::{Database, FaceInfo, Language, Source, Stretch, Style, Weight, ID};
     use std::sync::Arc;
     use std::time::Instant;
+
+    /// Une table cmap faite main : en-tête, enregistrements (plateforme,
+    /// encodage) puis les sous-tables à la suite.
+    fn cmap(subtables: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+        let mut data = vec![0, 0];
+        data.extend((subtables.len() as u16).to_be_bytes());
+        let mut offset = 4 + 8 * subtables.len();
+        for (platform, encoding, body) in subtables {
+            data.extend(platform.to_be_bytes());
+            data.extend(encoding.to_be_bytes());
+            data.extend((offset as u32).to_be_bytes());
+            offset += body.len();
+        }
+        for (_, _, body) in subtables {
+            data.extend(body);
+        }
+        data
+    }
+
+    /// Format 14 (séquences de variation) sans enregistrement.
+    fn format14() -> Vec<u8> {
+        let mut body = 14u16.to_be_bytes().to_vec();
+        body.extend(10u32.to_be_bytes());
+        body.extend(0u32.to_be_bytes());
+        body
+    }
+
+    /// Format 4 : A, B et C vers les glyphes 1 à 3.
+    fn format4() -> Vec<u8> {
+        let words: [u16; 15] = [
+            4,
+            32,
+            0,
+            4,
+            4,
+            1,
+            0,
+            0x43,
+            0xFFFF,
+            0,
+            0x41,
+            0xFFFF,
+            1u16.wrapping_sub(0x41),
+            1,
+            0,
+        ];
+        let mut body: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        body.extend(0u16.to_be_bytes());
+        body
+    }
+
+    /// Format 12 : U+1F600 vers le glyphe 5.
+    fn format12() -> Vec<u8> {
+        let mut body = 12u16.to_be_bytes().to_vec();
+        body.extend(0u16.to_be_bytes());
+        for value in [28u32, 0, 1, 0x1F600, 0x1F600, 5] {
+            body.extend(value.to_be_bytes());
+        }
+        body
+    }
+
+    fn table_ranges(subtables: &[(u16, u16, Vec<u8>)]) -> Vec<(u32, u32)> {
+        cmap_ranges(&cmap(subtables))
+    }
+
+    /// Deux enregistrements, (0, 3) et (3, 1), vers la même sous-table.
+    #[test]
+    fn une_sous_table_partagee_est_lue_une_fois() {
+        let body = format4();
+        let mut data = vec![0, 0, 0, 2];
+        for (platform, encoding) in [(0u16, 3u16), (3, 1)] {
+            data.extend(platform.to_be_bytes());
+            data.extend(encoding.to_be_bytes());
+            data.extend(20u32.to_be_bytes());
+        }
+        data.extend(body);
+        assert_eq!(cmap_ranges(&data), vec![(0x41, 0x43)]);
+    }
+
+    #[test]
+    fn une_premiere_sous_table_de_variations_ne_cache_pas_les_autres() {
+        assert_eq!(
+            table_ranges(&[(0, 5, format14()), (3, 1, format4())]),
+            vec![(0x41, 0x43)]
+        );
+    }
+
+    #[test]
+    fn les_sous_tables_unicode_s_additionnent() {
+        assert_eq!(
+            table_ranges(&[(0, 5, format14()), (3, 1, format4()), (3, 10, format12())]),
+            vec![(0x41, 0x43), (0x1F600, 0x1F600)]
+        );
+    }
 
     /// La police embarquée de la présentation : contient le latin et les
     /// symboles Powerline (zone privée U+E0A0), pas le CJK.

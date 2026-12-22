@@ -301,6 +301,11 @@ impl Pointer {
         }
     }
 
+    /// Les réglages relus (configuration changée).
+    pub fn set_settings(&mut self, settings: PointerSettings) {
+        self.settings = settings;
+    }
+
     /// Un bouton est tenu : les événements du pointeur vont au terminal
     /// jusqu'à son relâché, même hors de la grille.
     pub fn is_held(&self) -> bool {
@@ -653,6 +658,20 @@ mod tests {
         assert_eq!(
             p.release(MouseButton::Left, a, Mods::NONE),
             vec![Command::CopySelection]
+        );
+    }
+
+    #[test]
+    fn les_reglages_changent_a_chaud() {
+        let a = vp(0, 0, Side::Left);
+        let mut p = pointer(false, false);
+        p.set_settings(PointerSettings {
+            copy_on_select: false,
+            right_click_paste: true,
+        });
+        assert_eq!(
+            p.press(MouseButton::Right, a, Mods::NONE, LOCAL, Instant::now()),
+            vec![Command::RightClick]
         );
     }
 

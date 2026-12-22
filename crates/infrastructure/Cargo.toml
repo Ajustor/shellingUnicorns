@@ -16,6 +16,9 @@ log.workspace = true
 arboard.workspace = true
 fontdb.workspace = true
 ttf-parser.workspace = true
+toml.workspace = true
+dirs-next.workspace = true
+notify-debouncer-full.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
@@ -23,6 +26,7 @@ nix.workspace = true
 [dev-dependencies]
 application = { workspace = true, features = ["fakes"] }
 rstest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

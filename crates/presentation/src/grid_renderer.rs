@@ -5,15 +5,17 @@
 use crate::atlas::Upload;
 use crate::instances::Instance;
 
-/// La courbe de la couverture des glyphes : `a = couverture^TEXT_GAMMA`.
+/// La courbe de la couverture des glyphes au départ : `a = couverture^gamma`.
 /// L'anticrénelage en niveaux de gris, sans le renfort de contraste de
 /// DirectWrite, paraît plus gras en clair sur foncé ; 1,8 a été choisi par
-/// l'utilisateur à l'œil contre Windows Terminal. Deviendra un réglage au
-/// jalon 4c.
-const TEXT_GAMMA: f32 = 1.8;
+/// l'utilisateur à l'œil contre Windows Terminal. Réglable (`font.gamma`,
+/// [`GridRenderer::set_gamma`]).
+const TEXT_GAMMA: f32 = domain::config::DEFAULT_FONT_GAMMA;
 
+/// Les uniformes : 32 octets (`text.x` : le gamma ; le reste, du rembourrage
+/// pour l'alignement de 16 des uniformes).
 const SHADER: &str = r#"
-struct Globals { screen: vec2<f32>, atlas: vec2<f32> };
+struct Globals { screen: vec2<f32>, atlas: vec2<f32>, text: vec4<f32> };
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var atlas_tex: texture_2d<f32>;
 @group(0) @binding(2) var atlas_smp: sampler;
@@ -58,17 +60,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     // Glyphe de police : la courbe du texte ; masque dessiné : linéaire.
     var a = coverage;
-    if (in.kind == 1u) { a = pow(coverage, TEXT_GAMMA); }
+    if (in.kind == 1u) { a = pow(coverage, globals.text.x); }
     return vec4<f32>(in.color.rgb, in.color.a * a);
 }
 "#;
 
-/// Le shader, avec `TEXT_GAMMA` en constante WGSL (une seule source : la
-/// constante Rust).
-fn shader_source() -> String {
-    // `{:?}` garde toujours un point décimal (1.8, 2.0) : un littéral f32 en WGSL.
-    format!("const TEXT_GAMMA: f32 = {TEXT_GAMMA:?};\n{SHADER}")
-}
+/// Taille des uniformes, en octets.
+const UNIFORMS_SIZE: u64 = 32;
 
 const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x4, 4 => Uint32
@@ -181,6 +179,8 @@ pub struct GridRenderer {
     capacity: u64,
     /// Instances préparées pour la prochaine passe.
     count: u32,
+    /// L'épaisseur du texte (`font.gamma`).
+    gamma: f32,
 }
 
 impl GridRenderer {
@@ -194,7 +194,7 @@ impl GridRenderer {
     ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("grille"),
-            source: wgpu::ShaderSource::Wgsl(shader_source().into()),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("grille"),
@@ -283,7 +283,7 @@ impl GridRenderer {
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("grille : uniformes"),
-            size: 16,
+            size: UNIFORMS_SIZE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -308,7 +308,14 @@ impl GridRenderer {
             instances,
             capacity: INITIAL_CAPACITY,
             count: 0,
+            gamma: TEXT_GAMMA,
         }
+    }
+
+    /// L'épaisseur du texte : `a = couverture^gamma` pour les glyphes de
+    /// police, écrite avec les uniformes au prochain `prepare`.
+    pub fn set_gamma(&mut self, gamma: f32) {
+        self.gamma = gamma;
     }
 
     /// Recrée les textures des atlas (et le groupe de liaisons) si leur
@@ -338,7 +345,16 @@ impl GridRenderer {
         self.color_atlas.upload(queue, color.uploads);
         let atlas_size = self.atlas.size;
         let atlas = atlas_size as f32;
-        let globals = [screen[0] as f32, screen[1] as f32, atlas, atlas];
+        let globals = [
+            screen[0] as f32,
+            screen[1] as f32,
+            atlas,
+            atlas,
+            self.gamma,
+            0.0,
+            0.0,
+            0.0,
+        ];
         queue.write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&globals));
 
         // `None` : les quads de l'image précédente restent dans le tampon.
@@ -437,6 +453,7 @@ mod tests {
     use crate::atlas::Upload;
     use crate::grid_renderer::AtlasFrame;
     use crate::instances::{Instance, KIND_COLOR, KIND_GLYPH, KIND_MASK, KIND_SOLID};
+    use domain::config::DEFAULT_FONT_GAMMA;
     use std::sync::OnceLock;
 
     const W: u32 = 64;
@@ -609,16 +626,16 @@ mod tests {
         );
     }
 
-    /// La couverture d'un glyphe passe par une courbe : une demi-couverture
-    /// en blanc sur noir donne ≈ 0,5^1,8 (≈ 73), la pleine reste pleine.
-    #[test]
-    fn la_couverture_des_glyphes_suit_le_gamma_du_texte() {
-        let Some((device, queue)) = headless() else {
-            println!("pas d'adaptateur GPU : test du gamma du texte sauté");
-            return;
-        };
+    /// Dessine en blanc sur noir une demi-couverture (128) et une pleine
+    /// avec le gamma `gamma` (`None` : celui par défaut), et rend les deux
+    /// pixels.
+    fn half_and_full(gamma: Option<f32>) -> Option<([u8; 4], [u8; 4])> {
+        let (device, queue) = headless()?;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut renderer = GridRenderer::new(device, FORMAT, 64, 32);
+        if let Some(gamma) = gamma {
+            renderer.set_gamma(gamma);
+        }
         let uploads = [
             Upload {
                 x: 1,
@@ -670,17 +687,43 @@ mod tests {
         let bytes = render(device, queue, &renderer);
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "erreur de validation : {error:?}");
+        Some((pixel(&bytes, 14, 14), pixel(&bytes, 44, 14)))
+    }
 
-        let expected = (128.0_f32 / 255.0).powf(TEXT_GAMMA) * 255.0;
-        assert!((expected - 73.0).abs() < 2.0, "{expected}");
-        let half = pixel(&bytes, 14, 14);
-        for channel in &half[..3] {
+    fn assert_near(pixel: [u8; 4], expected: f32) {
+        for channel in &pixel[..3] {
             assert!(
                 (f32::from(*channel) - expected).abs() <= 3.0,
-                "demi-couverture : {half:?}, attendu ≈ {expected}"
+                "demi-couverture : {pixel:?}, attendu ≈ {expected}"
             );
         }
-        assert_eq!(pixel(&bytes, 44, 14), [255, 255, 255, 255], "pleine");
+    }
+
+    /// La couverture d'un glyphe passe par une courbe : une demi-couverture
+    /// en blanc sur noir donne ≈ 0,5^1,8 (≈ 73) au gamma par défaut, la
+    /// pleine reste pleine.
+    #[test]
+    fn la_couverture_des_glyphes_suit_le_gamma_du_texte() {
+        let Some((half, full)) = half_and_full(None) else {
+            println!("pas d'adaptateur GPU : test du gamma du texte sauté");
+            return;
+        };
+        let expected = (128.0_f32 / 255.0).powf(DEFAULT_FONT_GAMMA) * 255.0;
+        assert!((expected - 73.0).abs() < 2.0, "{expected}");
+        assert_near(half, expected);
+        assert_eq!(full, [255, 255, 255, 255], "pleine");
+    }
+
+    /// Le gamma est un réglage (`font.gamma`) : à 1,0, la couverture passe
+    /// telle quelle (≈ 128).
+    #[test]
+    fn le_gamma_du_texte_se_regle() {
+        let Some((half, full)) = half_and_full(Some(1.0)) else {
+            println!("pas d'adaptateur GPU : test du réglage du gamma sauté");
+            return;
+        };
+        assert_near(half, 128.0);
+        assert_eq!(full, [255, 255, 255, 255], "pleine");
     }
 
     /// Un masque dessiné par nous (ombrage, bords lissés) garde son opacité

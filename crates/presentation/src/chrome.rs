@@ -29,6 +29,18 @@ pub struct ChromeState {
     pub info: Option<String>,
     /// L'étiquette de l'historique quand la vue est remontée.
     pub scroll: Option<String>,
+    /// Bande de la configuration (problèmes, ouverture ratée), avec le
+    /// bouton « Ouvrir ».
+    pub config: Option<String>,
+}
+
+/// Ce que l'interface rend à la fenêtre.
+#[derive(Debug, Clone, Copy)]
+pub struct ChromeOutput {
+    /// La zone de la grille, en points.
+    pub grid: egui::Rect,
+    /// Le bouton « Ouvrir » de la bande de la configuration a été cliqué.
+    pub open_settings: bool,
 }
 
 impl ChromeState {
@@ -45,7 +57,14 @@ impl ChromeState {
             warning: warning_text(state, cfg!(windows)),
             info: missing_preferred.map(|missing| missing_text(missing, profile)),
             scroll: None,
+            config: None,
         }
+    }
+
+    /// Avec la bande de la configuration.
+    pub fn with_config(mut self, config: Option<String>) -> Self {
+        self.config = config;
+        self
     }
 
     /// Avec l'étiquette de l'historique (vue remontée).
@@ -161,9 +180,34 @@ fn band(ui: &mut egui::Ui, id: &str, text: &str, color: egui::Color32) {
         });
 }
 
-/// Dessine une image de l'interface et rend le rectangle de la zone de la
-/// grille, en points.
-pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> egui::Rect {
+/// La bande de la configuration, couleur d'avertissement, avec le bouton
+/// « Ouvrir » (config.toml dans l'éditeur). Rend `true` s'il est cliqué.
+fn config_band(ui: &mut egui::Ui, text: &str) -> bool {
+    let p = Palette::of(ui);
+    egui::Panel::bottom("config band".to_string())
+        .frame(
+            egui::Frame::NONE
+                .fill(p.panel)
+                .inner_margin(egui::Margin::symmetric(12, 6)),
+        )
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let clicked = ui.button("Ouvrir").clicked();
+                let color = unicorns_ui::kit::readable(ui, p.warning);
+                // Une ligne, coupée à la largeur de la fenêtre : egui montre
+                // le texte entier au survol d'un libellé tronqué.
+                ui.add(egui::Label::new(RichText::new(text).color(color).strong()).truncate());
+                clicked
+            })
+            .inner
+        })
+        .inner
+}
+
+/// Dessine une image de l'interface et rend la zone de la grille (en
+/// points) et ce que l'utilisateur a demandé.
+pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> ChromeOutput {
     let p = Palette::of(ui);
     egui::Panel::top("title bar")
         .frame(egui::Frame::NONE)
@@ -180,6 +224,10 @@ pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> egui::Rect {
     if let Some(info) = &state.info {
         band(ui, "info band", info, p.accent);
     }
+    let open_settings = state
+        .config
+        .as_deref()
+        .is_some_and(|text| config_band(ui, text));
     let grid = egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ui, |ui| ui.max_rect())
@@ -204,7 +252,10 @@ pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> egui::Rect {
     }
     // En dernier : les bords passent au-dessus du reste de l'interface.
     unicorns_ui::window::resize_edges(ui.ctx());
-    grid
+    ChromeOutput {
+        grid,
+        open_settings,
+    }
 }
 
 #[cfg(test)]
@@ -333,5 +384,67 @@ mod tests {
             .as_deref(),
             Some("↑ 1\u{a0}000\u{a0}000 / 1\u{a0}000\u{a0}000")
         );
+    }
+
+    #[test]
+    fn la_bande_de_la_configuration() {
+        let state = ChromeState::new(None, &PaneState::Running, None, None);
+        assert_eq!(state.config, None);
+        let state = state.with_config(Some("config.toml : fonte : ligne 2 : clé inconnue".into()));
+        assert_eq!(
+            state.config.as_deref(),
+            Some("config.toml : fonte : ligne 2 : clé inconnue")
+        );
+        // Les autres bandes n'en changent pas.
+        assert_eq!(state.warning, None);
+        assert_eq!(state.info, None);
+    }
+
+    /// Une image sans GPU, fenêtre de `width` × 600 points : la zone de la
+    /// grille, et le texte de la bande de la configuration tel que dessiné
+    /// (sa largeur, coupé ou non).
+    fn frame_with_config(width: f32, config: Option<&str>) -> (egui::Rect, Option<(f32, bool)>) {
+        let ctx = egui::Context::default();
+        let state = ChromeState::new(None, &PaneState::Running, None, None)
+            .with_config(config.map(Into::into));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut grid = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| grid = super::ui(ui, &state).grid);
+        output.textures_delta.clear();
+        let band = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text.starts_with("config.toml") => {
+                    Some((text.galley.rect.width(), text.galley.elided))
+                }
+                _ => None,
+            });
+        (grid, band)
+    }
+
+    /// Un long problème tient sur une ligne, coupé à la largeur de la
+    /// fenêtre (le texte entier au survol, comme tout libellé tronqué
+    /// d'egui) : la grille ne rétrécit pas plus que pour un court.
+    #[test]
+    fn un_long_probleme_tient_sur_une_ligne() {
+        let (short, band) = frame_with_config(500.0, Some("config.toml : fonte : ligne 2"));
+        assert_eq!(band.map(|(_, elided)| elided), Some(false));
+        let long =
+            "config.toml : font.family : ligne 3 : « Une police au nom très long » introuvable ; "
+                .repeat(4);
+        let (truncated, band) = frame_with_config(500.0, Some(&long));
+        let (without, _) = frame_with_config(500.0, None);
+        assert!(short.height() < without.height());
+        assert_eq!(truncated.height(), short.height());
+        let (drawn, elided) = band.expect("la bande");
+        assert!(elided, "texte coupé");
+        assert!(drawn < 500.0, "dessiné sur {drawn}");
     }
 }

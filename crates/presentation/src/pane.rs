@@ -13,6 +13,7 @@ use application::use_cases::open_session::{OpenError, OpenSession, OpenedSession
 use domain::grid::GridSize;
 use domain::keys::{Key, NamedKey};
 use domain::session::{should_close, CloseOnExit, ExitStatus};
+use domain::theme::Theme;
 use domain::view::{Scroll, SelectOp};
 use domain::vt::{KeyInput, MouseInput, TermModes};
 
@@ -91,6 +92,12 @@ pub struct Pane {
     profile: Option<String>,
     /// Shell préféré introuvable (affiché par la présentation).
     pub missing_preferred: Option<String>,
+    /// Les couleurs et la taille des cellules (en pixels) données à chaque
+    /// session, pour ses réponses (OSC 4/10/11/12, CSI 14 t).
+    colors: Option<Theme>,
+    cell_pixels: Option<(u16, u16)>,
+    /// L'historique à donner à la fabrique avant la prochaine ouverture.
+    scrollback: Option<u32>,
 }
 
 impl Pane {
@@ -114,7 +121,44 @@ impl Pane {
             queued: VecDeque::new(),
             profile: None,
             missing_preferred: None,
+            colors: None,
+            cell_pixels: None,
+            scrollback: None,
         }
+    }
+
+    /// Les couleurs du thème, pour les réponses de la session (et des
+    /// suivantes).
+    pub fn set_colors(&mut self, theme: &Theme) {
+        self.colors = Some(theme.clone());
+        if let Some(session) = self.session.as_mut() {
+            session.set_colors(theme);
+        }
+    }
+
+    /// La taille d'une cellule en pixels, pour la session (et les suivantes).
+    pub fn set_cell_pixels(&mut self, width: u16, height: u16) {
+        self.cell_pixels = Some((width, height));
+        if let Some(session) = self.session.as_mut() {
+            session.set_cell_pixels(width, height);
+        }
+    }
+
+    /// Ce que fera la fin du processus en cours et des suivants. Un
+    /// processus déjà terminé n'est pas rejugé : le panneau garde sa bande
+    /// de fin (la politique ne s'applique qu'au moment de la fin).
+    pub fn set_close_on_exit(&mut self, policy: CloseOnExit) {
+        self.close_on_exit = policy;
+    }
+
+    /// Le shell préféré, pour les sessions ouvertes ensuite.
+    pub fn set_preferred(&mut self, preferred: Option<String>) {
+        self.preferred = preferred;
+    }
+
+    /// L'historique des sessions ouvertes ensuite.
+    pub fn set_scrollback(&mut self, lines: u32) {
+        self.scrollback = Some(lines);
     }
 
     pub fn state(&self) -> &PaneState {
@@ -161,6 +205,15 @@ impl Pane {
         let sessions = Arc::clone(&self.sessions);
         let shells = Arc::clone(&self.shells);
         let preferred = self.preferred.clone();
+        let scrollback = self.scrollback;
+        // Les réponses de la session neuve partent du thème et de la
+        // taille de cellule réglés (Unicorns et 0 à défaut).
+        let replies = (self.colors.is_some() || self.cell_pixels.is_some()).then(|| {
+            (
+                self.colors.clone().unwrap_or_else(Theme::unicorns),
+                self.cell_pixels.unwrap_or((0, 0)),
+            )
+        });
         let notify = Arc::clone(&self.notify);
         let spawned = thread::Builder::new()
             .name("ouverture du shell".into())
@@ -184,6 +237,12 @@ impl Pane {
                 );
                 let opened = {
                     let mut factory = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(lines) = scrollback {
+                        factory.set_scrollback(lines);
+                    }
+                    if let Some((theme, cell_pixels)) = &replies {
+                        factory.set_replies(theme, *cell_pixels);
+                    }
                     OpenSession {
                         factory: factory.as_mut(),
                         detector: shells.as_ref(),
@@ -242,6 +301,12 @@ impl Pane {
 
     fn opened(&mut self, opened: OpenedSession, opened_size: GridSize) {
         let mut session = opened.session;
+        if let Some(theme) = &self.colors {
+            session.set_colors(theme);
+        }
+        if let Some((width, height)) = self.cell_pixels {
+            session.set_cell_pixels(width, height);
+        }
         if let Some(size) = self.size.filter(|&size| size != opened_size) {
             if let Err(error) = session.resize(size) {
                 log::debug!("redimensionnement de la session : {error}");
@@ -495,6 +560,17 @@ mod tests {
                 .expect("fabrique")
                 .open(profile, size, notify)
         }
+
+        fn set_scrollback(&mut self, lines: u32) {
+            self.factory.lock().expect("fabrique").set_scrollback(lines);
+        }
+
+        fn set_replies(&mut self, theme: &Theme, cell_pixels: (u16, u16)) {
+            self.factory
+                .lock()
+                .expect("fabrique")
+                .set_replies(theme, cell_pixels);
+        }
     }
 
     struct Setup {
@@ -573,6 +649,7 @@ mod tests {
             key: Key::Char(c),
             mods: Mods::NONE,
             text: Some(c.to_string()),
+            altgr: false,
         }
     }
 
@@ -581,6 +658,7 @@ mod tests {
             key: Key::Named(NamedKey::Enter),
             mods: Mods::NONE,
             text: None,
+            altgr: false,
         }
     }
 
@@ -1128,6 +1206,89 @@ mod tests {
         assert_eq!(
             pane.state(),
             &PaneState::Failed(OPENING_THREAD_STOPPED.into())
+        );
+    }
+
+    fn nuit() -> domain::theme::Theme {
+        domain::theme::Theme {
+            name: "Nuit".into(),
+            ..domain::theme::Theme::unicorns()
+        }
+    }
+
+    #[test]
+    fn les_couleurs_et_les_cellules_vont_a_la_session_meme_ouverte_ensuite() {
+        let mut s = setup(CloseOnExit::Never);
+        // Avant l'ouverture : gardées, données à la session à son arrivée.
+        s.pane.set_colors(&nuit());
+        s.pane.set_cell_pixels(14, 28);
+        s.pane.set_size(SIZE);
+        s.settle();
+        assert_eq!(s.handle().colors(), Some(nuit()));
+        assert_eq!(s.handle().cell_pixels(), Some((14, 28)));
+        // Ensuite : transmises tout de suite.
+        s.pane.set_colors(&domain::theme::Theme::unicorns());
+        s.pane.set_cell_pixels(10, 20);
+        assert_eq!(s.handle().colors(), Some(domain::theme::Theme::unicorns()));
+        assert_eq!(s.handle().cell_pixels(), Some((10, 20)));
+        // Et à une session relancée.
+        s.handle().exit(0);
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        s.pane.refresh(&mut grid);
+        s.pane.key(&enter());
+        s.settle();
+        assert_eq!(s.opened().len(), 2);
+        assert_eq!(s.handle().colors(), Some(domain::theme::Theme::unicorns()));
+        assert_eq!(s.handle().cell_pixels(), Some((10, 20)));
+    }
+
+    #[test]
+    fn la_fin_du_processus_suit_le_reglage_change() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        s.pane.set_size(SIZE);
+        s.settle();
+        s.pane.set_close_on_exit(CloseOnExit::Never);
+        s.handle().exit(0);
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        assert_eq!(s.pane.refresh(&mut grid), PaneEvent::None);
+        assert_eq!(s.pane.state(), &exited(0));
+    }
+
+    #[test]
+    fn le_shell_et_l_historique_changes_valent_pour_la_session_suivante() {
+        let mut s = setup(CloseOnExit::Never);
+        s.pane.set_size(SIZE);
+        s.settle();
+        s.pane.set_preferred(Some("cmd".into()));
+        s.pane.set_scrollback(500);
+        // La session en cours ne change pas.
+        assert_eq!(s.opened(), vec![("pwsh".to_string(), SIZE)]);
+        s.handle().exit(0);
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        s.pane.refresh(&mut grid);
+        s.pane.key(&enter());
+        s.settle();
+        assert_eq!(s.opened()[1], ("cmd".to_string(), SIZE));
+        assert_eq!(s.factory.lock().expect("fabrique").scrollback(), Some(500));
+    }
+
+    /// Le thème et la taille de cellule vont à la fabrique avant
+    /// l'ouverture : la session neuve répond juste dès sa première question.
+    #[test]
+    fn la_fabrique_recoit_les_couleurs_avant_d_ouvrir() {
+        let mut s = setup(CloseOnExit::Never);
+        let theme = Theme {
+            background: domain::color::Rgb::hex(0x101820),
+            ..Theme::unicorns()
+        };
+        s.pane.set_colors(&theme);
+        s.pane.set_cell_pixels(10, 21);
+        s.pane.set_size(SIZE);
+        s.settle();
+        // Ceux en vigueur au moment même de l'ouverture.
+        assert_eq!(
+            s.factory.lock().expect("fabrique").replies_at_open(),
+            &[Some((theme, (10, 21)))]
         );
     }
 }

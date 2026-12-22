@@ -3,14 +3,15 @@
 //! On redessine seulement quand egui ou la session le demandent, au plus
 //! une fois par rafraîchissement de l'écran.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use application::grid::GridBuffer;
-use application::ports::{Clipboard, Notify, SystemFonts};
-use domain::config::FONT_SIZE_RANGE;
+use application::ports::{Clipboard, ConfigStore, Notify, Opener, SystemFonts, Watch};
+use application::use_cases::load_config::LoadConfig;
+use domain::config::{Config, ConfigIssue, FONT_SIZE_RANGE};
 use domain::grid::{CellSize, GridSize};
-use domain::keys::{Action, Key, KeyBindings, Mods, NamedKey};
+use domain::keys::{Action, Key, KeyBindings, Mods, NamedKey, Platform};
 use domain::view::{Scroll, SelectOp};
 use domain::vt::{KeyInput, MouseButton};
 use egui::{ViewportEvent, ViewportId, ViewportInfo};
@@ -38,6 +39,7 @@ use crate::mouse::{
 };
 use crate::palette::TermPalette;
 use crate::pane::{Pane, PaneEvent, PaneState};
+use crate::settings::{self, Effect};
 use crate::timing::Steps;
 use crate::wake::Wake;
 use crate::{chrome, fonts_loader, PresentationError, Services};
@@ -91,6 +93,8 @@ pub enum UserEvent {
     SessionChanged,
     /// Les polices du système sont chargées.
     FontsLoaded,
+    /// config.toml ou un thème a changé sur le disque.
+    ConfigChanged,
 }
 
 /// L'application, avant et après la création de la fenêtre.
@@ -201,6 +205,29 @@ struct Running {
     text_shown: bool,
     /// La grille de cette image a du texte pour la première fois.
     text_pending: bool,
+    /// La configuration en cours (comparée à la relue).
+    config: Config,
+    /// Ses problèmes (bandeau).
+    config_issues: Vec<ConfigIssue>,
+    /// L'échec de la dernière ouverture des réglages (bandeau).
+    settings_error: Option<String>,
+    config_store: Arc<dyn ConfigStore>,
+    opener: Box<dyn Opener>,
+    platform: Platform,
+    /// La surveillance de la configuration, arrêtée avec la fenêtre.
+    _watch: Option<Watch>,
+}
+
+/// Les pixels d'une cellule, pour les réponses de la session (CSI 14 t).
+fn cell_pixels(width: f32, height: f32) -> (u16, u16) {
+    (width.round() as u16, height.round() as u16)
+}
+
+fn pointer_settings(config: &Config) -> PointerSettings {
+    PointerSettings {
+        copy_on_select: config.copy_on_select,
+        right_click_paste: config.right_click_paste,
+    }
 }
 
 /// Ce qu'une image demande à la boucle.
@@ -275,6 +302,15 @@ impl ApplicationHandler<UserEvent> for App {
             if running.fonts_loaded() {
                 running.request_repaint(&mut self.next_repaint);
             }
+            return;
+        }
+        if event == UserEvent::ConfigChanged {
+            running.reload_config();
+            if running.pane.poll_exit() == PaneEvent::Close {
+                event_loop.exit();
+                return;
+            }
+            running.request_repaint(&mut self.next_repaint);
             return;
         }
         running.session_stale = true;
@@ -470,9 +506,31 @@ impl Running {
             clipboard,
             fonts: load_fonts,
             config,
+            config_issues,
+            config_store,
+            opener,
+            platform,
             heap,
             ..
         } = services;
+        #[cfg(target_os = "macos")]
+        crate::macos::set_option_as_alt(&window, config.option_as_alt);
+        let watch = {
+            let proxy = Mutex::new(proxy.clone());
+            let changed = move || {
+                let proxy = proxy.lock().unwrap_or_else(PoisonError::into_inner);
+                // La boucle est fermée : plus personne à prévenir.
+                let _ = proxy.send_event(UserEvent::ConfigChanged);
+            };
+            match config_store.watch(Box::new(changed)) {
+                Ok(watch) => Some(watch),
+                Err(error) => {
+                    log::warn!("configuration non surveillée : {error}");
+                    None
+                }
+            }
+        };
+        steps.mark("surveillance de la configuration");
         // Les polices du système sur un fil à part : la première image
         // n'attend pas (le repli vient après, à l'arrivée).
         let fonts_slot: Arc<OnceLock<Arc<dyn SystemFonts>>> = Arc::new(OnceLock::new());
@@ -503,6 +561,9 @@ impl Running {
             Arc::clone(&wake) as Arc<dyn Notify>,
         );
         let metrics = rasterizer.metrics();
+        pane.set_colors(&config.theme);
+        let (cell_w, cell_h) = cell_pixels(metrics.width, metrics.height);
+        pane.set_cell_pixels(cell_w, cell_h);
         let inner = window.inner_size();
         let grid_size = chrome::grid_size_estimate(
             [inner.width, inner.height],
@@ -552,12 +613,13 @@ impl Running {
         steps.mark("écran");
         let atlas_max = ATLAS_MAX_SIZE.min(gpu.device.limits().max_texture_dimension_2d);
         let atlas = new_atlases(atlas_max);
-        let grid_renderer = GridRenderer::new(
+        let mut grid_renderer = GridRenderer::new(
             &gpu.device,
             gpu.config.format,
             atlas.mask.size(),
             atlas.color.size(),
         );
+        grid_renderer.set_gamma(config.font_gamma);
         steps.mark("GridRenderer");
 
         let pixels_per_point = window.scale_factor() as f32;
@@ -587,12 +649,9 @@ impl Running {
             quads: Quads::default(),
             pane,
             wake,
-            keys: config.keys,
+            keys: config.keys.clone(),
             clipboard,
-            pointer: Pointer::new(PointerSettings {
-                copy_on_select: config.copy_on_select,
-                right_click_paste: config.right_click_paste,
-            }),
+            pointer: Pointer::new(pointer_settings(&config)),
             wheel: WheelAccumulator::default(),
             font_notches: NotchAccumulator::default(),
             cursor_px: None,
@@ -608,7 +667,166 @@ impl Running {
             heap,
             text_shown: false,
             text_pending: false,
+            config,
+            config_issues,
+            settings_error: None,
+            config_store,
+            opener,
+            platform,
+            _watch: watch,
         })
+    }
+
+    /// config.toml ou un thème a changé : relit la configuration et
+    /// applique ce qui a changé ; le bandeau suit ses problèmes.
+    fn reload_config(&mut self) {
+        let start = Instant::now();
+        let loaded = LoadConfig {
+            store: self.config_store.as_ref(),
+            platform: self.platform,
+        }
+        .reload(&self.config);
+        let old = std::mem::replace(&mut self.config, loaded.config);
+        let effects = settings::apply(&old, &self.config);
+        log::info!(
+            "configuration relue en {:.1} ms : {} changement(s), {} problème(s)",
+            start.elapsed().as_secs_f64() * 1000.0,
+            effects.len(),
+            loaded.issues.len()
+        );
+        for issue in &loaded.issues {
+            log::warn!("configuration : {issue}");
+        }
+        self.config_issues = loaded.issues;
+        // Le fichier a été relu : l'échec d'une ouverture passée ne vaut
+        // plus (sinon le bandeau resterait sur une configuration propre).
+        self.settings_error = None;
+        let mut rescale = false;
+        // La police en cours, rendue si la nouvelle ne se charge pas.
+        let saved = (
+            self.font_points,
+            self.default_font_points,
+            self.font_family.clone(),
+            self.primary.clone(),
+            self.font_info.clone(),
+        );
+        for effect in effects {
+            let new = &self.config;
+            match effect {
+                Effect::FontFamily => {
+                    log::info!(
+                        "réglage : font.family {:?} → {:?}",
+                        old.font_family,
+                        new.font_family
+                    );
+                    self.font_family = new.font_family.clone();
+                    self.primary = None;
+                    self.font_info = None;
+                    self.resolve_primary();
+                    rescale = true;
+                }
+                Effect::FontSize => {
+                    log::info!("réglage : font.size {} → {}", old.font_size, new.font_size);
+                    self.font_points =
+                        settings::font_points_after(self.font_points, old.font_size, new.font_size);
+                    self.default_font_points = new.font_size;
+                    rescale = true;
+                }
+                Effect::Gamma => {
+                    log::info!(
+                        "réglage : font.gamma {} → {}",
+                        old.font_gamma,
+                        new.font_gamma
+                    );
+                    self.grid_renderer.set_gamma(new.font_gamma);
+                }
+                Effect::Palette => {
+                    log::info!(
+                        "réglage : thème « {} » → « {} »",
+                        old.theme.name,
+                        new.theme.name
+                    );
+                    self.palette = TermPalette::new(&new.theme);
+                    self.pane.set_colors(&new.theme);
+                    self.quads_stale = true;
+                }
+                Effect::Keys => {
+                    log::info!("réglage : raccourcis");
+                    self.keys = new.keys.clone();
+                }
+                Effect::Pointer => {
+                    log::info!(
+                        "réglage : copy_on_select {}, right_click_paste {}",
+                        new.copy_on_select,
+                        new.right_click_paste
+                    );
+                    self.pointer.set_settings(pointer_settings(new));
+                }
+                Effect::CloseOnExit => {
+                    log::info!(
+                        "réglage : close_on_exit {:?} → {:?}",
+                        old.close_on_exit,
+                        new.close_on_exit
+                    );
+                    self.pane.set_close_on_exit(new.close_on_exit);
+                }
+                Effect::OptionAsAlt => {
+                    log::info!(
+                        "réglage : macos.option_as_alt {:?} → {:?}",
+                        old.option_as_alt,
+                        new.option_as_alt
+                    );
+                    #[cfg(target_os = "macos")]
+                    crate::macos::set_option_as_alt(&self.window, new.option_as_alt);
+                }
+                Effect::NextSession => {
+                    log::info!(
+                        "réglage : shell {:?}, scrollback {} (sessions ouvertes ensuite)",
+                        new.shell,
+                        new.scrollback
+                    );
+                    self.pane.set_preferred(new.shell.clone());
+                    self.pane.set_scrollback(new.scrollback);
+                }
+            }
+        }
+        if !rescale {
+            return;
+        }
+        if self.rescale(self.window.scale_factor()) {
+            log::info!(
+                "police : {} pt, cellule {:?}",
+                self.font_points,
+                self.rasterizer.metrics()
+            );
+        } else {
+            // Le rastériseur et l'atlas sont restés ceux d'avant : la
+            // police décrite doit l'être aussi (zoom, repli, nom affiché).
+            log::warn!("police non chargée : la précédente reste");
+            (
+                self.font_points,
+                self.default_font_points,
+                self.font_family,
+                self.primary,
+                self.font_info,
+            ) = saved;
+            // Et la configuration retenue aussi : la prochaine relecture du
+            // même fichier réessaiera.
+            self.config.font_family = old.font_family;
+            self.config.font_size = old.font_size;
+        }
+    }
+
+    /// Ctrl+, : le modèle s'il le faut, puis config.toml dans l'éditeur.
+    fn open_settings(&mut self) {
+        self.settings_error =
+            settings::open_settings(self.config_store.as_ref(), self.opener.as_ref()).err();
+        if let Some(error) = &self.settings_error {
+            log::warn!("réglages : {error}");
+        }
+        // Le bandeau apparaît ou disparaît : la touche ne redessine pas
+        // d'elle-même.
+        self.window.request_redraw();
     }
 
     /// Recharge la police à la nouvelle échelle de l'écran. L'atlas repart
@@ -618,6 +836,9 @@ impl Running {
         match self.new_rasterizer(font_pixels(self.font_points, scale_factor)) {
             Ok(rasterizer) => {
                 self.rasterizer = rasterizer;
+                let metrics = self.rasterizer.metrics();
+                let (width, height) = cell_pixels(metrics.width, metrics.height);
+                self.pane.set_cell_pixels(width, height);
                 // Un nouvel atlas : ni les glyphes, ni les « rien à
                 // dessiner », ni les refus ne valent à la nouvelle taille.
                 self.atlas = new_atlases(self.atlas_max);
@@ -678,8 +899,23 @@ impl Running {
         self.fonts = Some(Arc::clone(&fonts));
         self.atlas.forget_missing();
         self.quads_stale = true;
+        if self.resolve_primary() {
+            // Nouvelles cellules : même chemin qu'un changement d'échelle
+            // (atlas neufs, grille et PTY redimensionnés).
+            self.rescale(self.window.scale_factor());
+        }
+        true
+    }
+
+    /// Cherche la famille de la configuration parmi les polices du système
+    /// (si elles sont arrivées) : la principale, ou l'information « police
+    /// introuvable ». Rend `true` si une police du système a été choisie
+    /// (la fenêtre doit refaire sa police).
+    fn resolve_primary(&mut self) -> bool {
+        let Some(fonts) = self.fonts.clone() else {
+            return false;
+        };
         match choose_primary(&*fonts, self.font_family.as_deref()) {
-            PrimaryChoice::Embedded => {}
             PrimaryChoice::System(variants) => {
                 if !variants.regular.monospaced {
                     log::warn!(
@@ -702,16 +938,15 @@ impl Running {
                     },
                 );
                 self.primary = Some(variants);
-                // Nouvelles cellules : même chemin qu'un changement
-                // d'échelle (atlas neufs, grille et PTY redimensionnés).
-                self.rescale(self.window.scale_factor());
+                true
             }
+            PrimaryChoice::Embedded => false,
             PrimaryChoice::Missing(family) => {
                 log::warn!("police « {family} » introuvable : police embarquée utilisée");
                 self.font_info = Some(missing_font_text(&family));
+                false
             }
         }
-        true
     }
 
     /// Change la taille de la police (en points) : même chemin qu'un
@@ -755,7 +990,7 @@ impl Running {
             text: event.text.as_deref(),
             pressed: event.state == ElementState::Pressed,
         };
-        let Some(input) = keymap::to_input(&parts, self.modifiers) else {
+        let Some(input) = keymap::to_input(&parts, self.modifiers, cfg!(windows)) else {
             return false;
         };
         let pane = &self.pane;
@@ -927,6 +1162,7 @@ impl Running {
                         key: Key::Named(if up { NamedKey::Up } else { NamedKey::Down }),
                         mods: Mods::NONE,
                         text: None,
+                        altgr: false,
                     };
                     for _ in 0..count {
                         self.pane.key(&arrow);
@@ -955,7 +1191,7 @@ impl Running {
                     self.window.request_redraw();
                 }
             }
-            Action::OpenSettings => {}
+            Action::OpenSettings => self.open_settings(),
         }
     }
 
@@ -1017,13 +1253,25 @@ impl Running {
             self.pane.profile(),
         )
         .with_scroll(self.grid.scroll)
-        .with_info(self.font_info.as_deref());
+        .with_info(self.font_info.as_deref())
+        .with_config(settings::banner(
+            &self.config_issues,
+            self.settings_error.as_deref(),
+        ));
         if chrome_state.window_title() != self.title {
             self.title = chrome_state.window_title().to_string();
             self.window.set_title(&self.title);
         }
         let mut grid_area = egui::Rect::NOTHING;
-        let output = ctx.run_ui(input, |ui| grid_area = chrome::ui(ui, &chrome_state));
+        let mut open_settings = false;
+        let output = ctx.run_ui(input, |ui| {
+            let chrome = chrome::ui(ui, &chrome_state);
+            grid_area = chrome.grid;
+            open_settings = chrome.open_settings;
+        });
+        if open_settings {
+            self.open_settings();
+        }
         if self.frames == 1 {
             self.steps.mark("image 1 : egui");
         }
