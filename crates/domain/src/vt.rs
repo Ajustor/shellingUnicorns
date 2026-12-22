@@ -14,6 +14,9 @@ pub struct KeyInput {
     /// Ctrl+Alt est alors envoyé seul. Faux ailleurs : Ctrl+Alt reste
     /// Ctrl+Alt (macOS, où Ctrl+Option compose aussi un texte).
     pub altgr: bool,
+    /// La touche est sur le pavé numérique (chiffres, opérateurs, Entrée) :
+    /// en mode application (DECKPAM), elle a ses propres séquences.
+    pub keypad: bool,
 }
 
 /// Ce que le programme veut savoir de la souris (xterm 1000, 1002, 1003).
@@ -117,10 +120,33 @@ pub fn encode_key(input: &KeyInput, modes: TermModes) -> Option<Vec<u8>> {
     if input.mods.logo {
         return None;
     }
+    if input.keypad && modes.app_keypad && !input.mods.ctrl && !input.mods.alt {
+        if let Some(final_byte) = keypad_final(input.key) {
+            return Some(vec![ESC, b'O', final_byte]);
+        }
+    }
     match input.key {
         Key::Named(key) => encode_named(key, input.mods, modes),
         Key::Char(c) => encode_char(c, input.mods, input.text.as_deref(), input.altgr),
     }
+}
+
+/// La lettre finale d'une touche du pavé numérique en mode application
+/// (`ESC O <lettre>`, xterm).
+fn keypad_final(key: Key) -> Option<u8> {
+    let final_byte = match key {
+        Key::Char(c @ '0'..='9') => b'p' + (c as u8 - b'0'),
+        Key::Char('.') => b'n',
+        Key::Char(',') => b'l',
+        Key::Char('+') => b'k',
+        Key::Char('-') => b'm',
+        Key::Char('*') => b'j',
+        Key::Char('/') => b'o',
+        Key::Char('=') => b'X',
+        Key::Named(NamedKey::Enter) => b'M',
+        _ => return None,
+    };
+    Some(final_byte)
 }
 
 /// Le paramètre xterm des modificateurs, ou `None` sans modificateur.
@@ -373,6 +399,7 @@ mod tests {
             mods,
             text: None,
             altgr: true,
+            keypad: false,
         }
     }
 
@@ -384,6 +411,7 @@ mod tests {
             mods,
             text: text.map(str::to_string),
             altgr: true,
+            keypad: false,
         }
     }
 
@@ -480,6 +508,7 @@ mod tests {
     ) {
         let input = KeyInput {
             altgr: false,
+            keypad: false,
             ..ch(c, CTRL_ALT, text)
         };
         assert_eq!(enc(input, NORMAL), Some(expected.as_bytes().to_vec()));
@@ -796,5 +825,96 @@ mod large_paste_tests {
         assert_eq!(out.len(), 6 + per_line * (1 << 16) + 6);
         assert!(out.starts_with(b"\x1b[200~") && out.ends_with(b"\x1b[201~"));
         assert_eq!(out.iter().filter(|&&b| b == 0x1b).count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod keypad_tests {
+    use super::*;
+    use crate::keys::{Key, Mods, NamedKey};
+    use rstest::rstest;
+
+    const NORMAL: TermModes = TermModes::OFF;
+
+    fn named(key: NamedKey, mods: Mods) -> KeyInput {
+        KeyInput {
+            key: Key::Named(key),
+            mods,
+            text: None,
+            altgr: true,
+            keypad: false,
+        }
+    }
+
+    fn ch(c: char, mods: Mods, text: Option<&str>) -> KeyInput {
+        KeyInput {
+            key: Key::Char(c),
+            mods,
+            text: text.map(str::to_string),
+            altgr: true,
+            keypad: false,
+        }
+    }
+
+    fn enc(input: KeyInput, modes: TermModes) -> Option<Vec<u8>> {
+        encode_key(&input, modes)
+    }
+
+    const KEYPAD_APP: TermModes = TermModes {
+        app_keypad: true,
+        ..TermModes::OFF
+    };
+
+    fn keypad(c: char) -> KeyInput {
+        KeyInput {
+            keypad: true,
+            ..ch(c, Mods::NONE, Some(&c.to_string()))
+        }
+    }
+
+    /// Le pavé numérique en mode application : les séquences de xterm.
+    #[rstest]
+    #[case('0', "\x1bOp")]
+    #[case('1', "\x1bOq")]
+    #[case('5', "\x1bOu")]
+    #[case('9', "\x1bOy")]
+    #[case('.', "\x1bOn")]
+    #[case(',', "\x1bOl")]
+    #[case('+', "\x1bOk")]
+    #[case('-', "\x1bOm")]
+    #[case('*', "\x1bOj")]
+    #[case('/', "\x1bOo")]
+    #[case('=', "\x1bOX")]
+    fn le_pave_numerique_en_mode_application(#[case] c: char, #[case] expected: &str) {
+        assert_eq!(
+            enc(keypad(c), KEYPAD_APP),
+            Some(expected.as_bytes().to_vec())
+        );
+        // Hors du mode : son texte.
+        assert_eq!(enc(keypad(c), NORMAL), Some(c.to_string().into_bytes()));
+    }
+
+    #[test]
+    fn entree_du_pave_en_mode_application() {
+        let enter = KeyInput {
+            keypad: true,
+            ..named(NamedKey::Enter, Mods::NONE)
+        };
+        assert_eq!(enc(enter.clone(), KEYPAD_APP), Some(b"\x1bOM".to_vec()));
+        assert_eq!(enc(enter, NORMAL), Some(b"\r".to_vec()));
+        // L'Entrée principale ne change pas.
+        assert_eq!(
+            enc(named(NamedKey::Enter, Mods::NONE), KEYPAD_APP),
+            Some(b"\r".to_vec())
+        );
+    }
+
+    /// Les chiffres de la rangée du haut ne sont pas le pavé.
+    #[test]
+    fn les_chiffres_ordinaires_restent_des_chiffres_en_mode_application() {
+        assert_eq!(
+            enc(ch('5', Mods::NONE, Some("5")), KEYPAD_APP),
+            Some(b"5".to_vec())
+        );
     }
 }

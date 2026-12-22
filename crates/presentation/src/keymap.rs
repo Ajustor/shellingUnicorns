@@ -10,7 +10,7 @@ use domain::keys::{
     Action, Key as DomainKey, KeyBindings, KeyChord, Mods, NamedKey as DomainNamed,
 };
 use domain::vt::KeyInput;
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 
 /// Les morceaux d'un `KeyEvent` de winit dont la traduction a besoin (un
 /// `KeyEvent` ne se construit pas hors de winit, ces morceaux si).
@@ -22,6 +22,8 @@ pub struct KeyParts<'a> {
     /// `KeyEvent::text`.
     pub text: Option<&'a str>,
     pub pressed: bool,
+    /// `KeyEvent::location` (le pavé numérique a ses séquences).
+    pub location: KeyLocation,
 }
 
 /// Où va une touche : au shell, ou à une action de l'app.
@@ -128,6 +130,7 @@ pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState, altgr: bool) -> Opt
         mods,
         text,
         altgr,
+        keypad: parts.location == KeyLocation::Numpad,
     })
 }
 
@@ -246,7 +249,7 @@ mod tests {
     use domain::vt::{encode_key, TermModes};
     use rstest::rstest;
     use winit::keyboard::{
-        Key, KeyCode, ModifiersState, NamedKey, NativeKey, PhysicalKey, SmolStr,
+        Key, KeyCode, KeyLocation, ModifiersState, NamedKey, NativeKey, PhysicalKey, SmolStr,
     };
 
     fn ch(s: &str) -> Key {
@@ -270,6 +273,7 @@ mod tests {
             mods,
             text: text.map(str::to_string),
             altgr: true,
+            keypad: false,
         })
     }
 
@@ -287,6 +291,7 @@ mod tests {
             physical: PhysicalKey::Code(physical),
             text,
             pressed,
+            location: KeyLocation::Standard,
         };
         to_input(&parts, state, true)
     }
@@ -507,6 +512,7 @@ mod tests {
             mods,
             text: None,
             altgr: true,
+            keypad: false,
         }
     }
 
@@ -632,6 +638,7 @@ mod tests {
             physical: PhysicalKey::Code(KeyCode::KeyE),
             text: Some("€"),
             pressed: true,
+            location: KeyLocation::Standard,
         };
         let input = to_input(&parts, CTRL_ALT, false).expect("une saisie");
         assert!(!input.altgr);
@@ -673,5 +680,37 @@ mod tests {
             encode_key(&input, TermModes::default()),
             Some(text.as_bytes().to_vec())
         );
+    }
+
+    fn on_keypad(logical: &Key, physical: KeyCode, text: Option<&str>) -> KeyInput {
+        let parts = KeyParts {
+            logical,
+            without_modifiers: logical,
+            physical: PhysicalKey::Code(physical),
+            text,
+            pressed: true,
+            location: KeyLocation::Numpad,
+        };
+        to_input(&parts, NONE, true).expect("une saisie")
+    }
+
+    #[test]
+    fn les_touches_du_pave_numerique_sont_marquees() {
+        let five = ch("5");
+        let input = on_keypad(&five, KeyCode::Numpad5, Some("5"));
+        assert!(input.keypad);
+        let app = TermModes {
+            app_keypad: true,
+            ..TermModes::OFF
+        };
+        assert_eq!(encode_key(&input, app), Some(b"\x1bOu".to_vec()));
+        let enter = named(NamedKey::Enter);
+        let input = on_keypad(&enter, KeyCode::NumpadEnter, Some("\r"));
+        assert!(input.keypad);
+        assert_eq!(encode_key(&input, app), Some(b"\x1bOM".to_vec()));
+        // La rangée du haut : pas le pavé.
+        let input =
+            convert(&five, &five, KeyCode::Digit5, Some("5"), true, NONE).expect("une saisie");
+        assert!(!input.keypad);
     }
 }

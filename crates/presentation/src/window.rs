@@ -1064,6 +1064,7 @@ impl Running {
             physical: event.physical_key,
             text: event.text.as_deref(),
             pressed: event.state == ElementState::Pressed,
+            location: event.location,
         };
         let Some(input) = keymap::to_input(&parts, self.modifiers, cfg!(windows)) else {
             return false;
@@ -1239,6 +1240,7 @@ impl Running {
                         mods: Mods::NONE,
                         text: None,
                         altgr: false,
+                        keypad: false,
                     };
                     for _ in 0..count {
                         self.pane.key(&arrow);

@@ -674,6 +674,7 @@ mod tests {
             mods: Mods::NONE,
             text: Some(c.to_string()),
             altgr: false,
+            keypad: false,
         }
     }
 
@@ -683,6 +684,7 @@ mod tests {
             mods: Mods::NONE,
             text: None,
             altgr: false,
+            keypad: false,
         }
     }
 

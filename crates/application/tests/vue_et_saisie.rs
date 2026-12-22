@@ -61,6 +61,7 @@ fn key(c: char) -> KeyInput {
         mods: Mods::NONE,
         text: Some(c.to_string()),
         altgr: false,
+        keypad: false,
     }
 }
 
@@ -141,6 +142,7 @@ fn une_touche_qui_n_envoie_rien_ne_touche_ni_a_la_vue_ni_a_la_selection() {
         mods: Mods::NONE,
         text: None,
         altgr: false,
+        keypad: false,
     };
     s.session.send_key(&f13).expect("touche");
     assert_eq!(grid(s.session.as_ref()).scroll.offset, 2);
