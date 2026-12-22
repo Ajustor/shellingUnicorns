@@ -42,6 +42,14 @@ arboard = { version = "3.7", default-features = false, features = ["wayland-data
 # sa feature memmap, jamais copiés) et lecture de la cmap (ttf-parser).
 fontdb = "0.24"
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+# config.toml et les thèmes : l'analyseur seul (pas de serde), dans l'ordre
+# du fichier (l'ordre des raccourcis compte) et avec les positions (lignes).
+toml = { version = "1", default-features = false, features = ["std", "parse", "preserve_order"] }
+dirs-next = "2"
+# Surveillance du dossier de configuration (notify 8, réexporté), événements
+# regroupés.
+notify-debouncer-full = "0.7"
+tempfile = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
