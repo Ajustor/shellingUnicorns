@@ -67,9 +67,7 @@ fn main() -> anyhow::Result<()> {
     }
     let config = loaded.config;
     let services = presentation::Services {
-        sessions: Box::new(LocalSessionFactory {
-            scrollback: usize::try_from(config.scrollback).unwrap_or(usize::MAX),
-        }),
+        sessions: Box::new(LocalSessionFactory::new(config.scrollback)),
         shells: Box::new(SystemShellDetector::default()),
         // Ouvert au premier usage : rien au démarrage.
         clipboard: Box::new(SystemClipboard::new()),

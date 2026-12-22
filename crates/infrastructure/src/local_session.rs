@@ -204,12 +204,42 @@ type SharedTerm = Arc<FairMutex<Term<Listener>>>;
 #[derive(Debug, Clone)]
 pub struct LocalSessionFactory {
     /// Lignes d'historique gardées par session.
-    pub scrollback: usize,
+    scrollback: usize,
+    /// Le thème et la taille de cellule dont partent les réponses.
+    colors: Theme,
+    cell_pixels: (u16, u16),
+}
+
+impl LocalSessionFactory {
+    /// Des sessions gardant `scrollback` lignes d'historique, aux couleurs
+    /// d'Unicorns d'ici `set_replies`.
+    pub fn new(scrollback: u32) -> Self {
+        let mut factory = Self {
+            scrollback: 0,
+            colors: Theme::unicorns(),
+            cell_pixels: (0, 0),
+        };
+        factory.set_scrollback(scrollback);
+        factory
+    }
+
+    /// Les réponses d'une session neuve de cette taille.
+    fn replies(&self, size: GridSize) -> Replies {
+        let replies = Replies::new(size);
+        replies.set_colors(&self.colors);
+        replies.set_cell_pixels(self.cell_pixels.0, self.cell_pixels.1);
+        replies
+    }
 }
 
 impl SessionFactory for LocalSessionFactory {
     fn set_scrollback(&mut self, lines: u32) {
         self.scrollback = usize::try_from(lines).unwrap_or(usize::MAX);
+    }
+
+    fn set_replies(&mut self, theme: &Theme, cell_pixels: (u16, u16)) {
+        self.colors = theme.clone();
+        self.cell_pixels = cell_pixels;
     }
 
     fn open(
@@ -276,7 +306,7 @@ impl SessionFactory for LocalSessionFactory {
             scrolling_history: self.scrollback,
             ..Config::default()
         };
-        let replies = Arc::new(Replies::new(size));
+        let replies = Arc::new(self.replies(size));
         let listener = Listener {
             writer: input.clone(),
             title: Arc::clone(&title),
@@ -737,8 +767,12 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with(Replies::new(GridSize { cols: 20, rows: 3 }))
+    }
+
+    fn fixture_with(replies: Replies) -> Fixture {
         let (writer, written) = mpsc::channel();
-        let replies = Arc::new(Replies::new(GridSize { cols: 20, rows: 3 }));
+        let replies = Arc::new(replies);
         let listener = Listener {
             writer,
             title: Arc::new(Mutex::new(None)),
@@ -980,8 +1014,23 @@ mod tests {
 
     #[test]
     fn l_historique_vaut_pour_les_sessions_ouvertes_ensuite() {
-        let mut factory = LocalSessionFactory { scrollback: 10 };
+        let mut factory = LocalSessionFactory::new(10);
         factory.set_scrollback(500);
         assert_eq!(factory.scrollback, 500);
+    }
+
+    /// Les réponses d'une session neuve partent du thème et de la taille de
+    /// cellule donnés à la fabrique : une question posée dès le lancement
+    /// (avant que la fenêtre ne règle la session) a la bonne réponse.
+    #[test]
+    fn une_session_neuve_repond_avec_le_theme_de_la_fabrique() {
+        let mut factory = LocalSessionFactory::new(10);
+        factory.set_replies(&nuit(), (10, 21));
+        let f = fixture_with(factory.replies(GridSize { cols: 20, rows: 3 }));
+        assert_eq!(
+            reply_to(&f, b"\x1b]11;?\x07"),
+            "\x1b]11;rgb:1010/1818/2020\x07"
+        );
+        assert_eq!(reply_to(&f, b"\x1b[14t"), "\x1b[4;63;200t");
     }
 }

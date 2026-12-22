@@ -484,6 +484,7 @@ pub struct FakeSessionFactory {
     opened: Vec<(String, GridSize)>,
     handles: Vec<FakeSessionHandle>,
     scrollback: Option<u32>,
+    replies: Option<(Theme, (u16, u16))>,
 }
 
 impl FakeSessionFactory {
@@ -500,6 +501,12 @@ impl FakeSessionFactory {
     /// Le dernier historique reçu par `set_scrollback`.
     pub fn scrollback(&self) -> Option<u32> {
         self.scrollback
+    }
+
+    /// Le dernier thème et la dernière taille de cellule reçus par
+    /// `set_replies`.
+    pub fn replies(&self) -> Option<&(Theme, (u16, u16))> {
+        self.replies.as_ref()
     }
 }
 
@@ -537,6 +544,10 @@ impl SessionFactory for FakeSessionFactory {
 
     fn set_scrollback(&mut self, lines: u32) {
         self.scrollback = Some(lines);
+    }
+
+    fn set_replies(&mut self, theme: &Theme, cell_pixels: (u16, u16)) {
+        self.replies = Some((theme.clone(), cell_pixels));
     }
 }
 

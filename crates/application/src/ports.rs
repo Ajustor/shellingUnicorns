@@ -105,6 +105,10 @@ pub trait SessionFactory: Send {
     ) -> Result<Box<dyn TerminalSession>, SessionError>;
     /// Les lignes d'historique des sessions ouvertes ensuite.
     fn set_scrollback(&mut self, lines: u32);
+    /// Le thème et la taille d'une cellule en pixels dont partent les
+    /// réponses (OSC 4/10/11/12, CSI 14 t) des sessions ouvertes ensuite :
+    /// juste dès la première question, avant tout `set_colors`.
+    fn set_replies(&mut self, theme: &Theme, cell_pixels: (u16, u16));
 }
 
 /// Les shells présents sur ce système, le plus adapté en premier

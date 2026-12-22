@@ -204,6 +204,14 @@ impl Pane {
         let shells = Arc::clone(&self.shells);
         let preferred = self.preferred.clone();
         let scrollback = self.scrollback;
+        // Les réponses de la session neuve partent du thème et de la
+        // taille de cellule réglés (Unicorns et 0 à défaut).
+        let replies = (self.colors.is_some() || self.cell_pixels.is_some()).then(|| {
+            (
+                self.colors.clone().unwrap_or_else(Theme::unicorns),
+                self.cell_pixels.unwrap_or((0, 0)),
+            )
+        });
         let notify = Arc::clone(&self.notify);
         let spawned = thread::Builder::new()
             .name("ouverture du shell".into())
@@ -229,6 +237,9 @@ impl Pane {
                     let mut factory = sessions.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Some(lines) = scrollback {
                         factory.set_scrollback(lines);
+                    }
+                    if let Some((theme, cell_pixels)) = &replies {
+                        factory.set_replies(theme, *cell_pixels);
                     }
                     OpenSession {
                         factory: factory.as_mut(),
@@ -550,6 +561,13 @@ mod tests {
 
         fn set_scrollback(&mut self, lines: u32) {
             self.factory.lock().expect("fabrique").set_scrollback(lines);
+        }
+
+        fn set_replies(&mut self, theme: &Theme, cell_pixels: (u16, u16)) {
+            self.factory
+                .lock()
+                .expect("fabrique")
+                .set_replies(theme, cell_pixels);
         }
     }
 
@@ -1250,5 +1268,24 @@ mod tests {
         s.settle();
         assert_eq!(s.opened()[1], ("cmd".to_string(), SIZE));
         assert_eq!(s.factory.lock().expect("fabrique").scrollback(), Some(500));
+    }
+
+    /// Le thème et la taille de cellule vont à la fabrique avant
+    /// l'ouverture : la session neuve répond juste dès sa première question.
+    #[test]
+    fn la_fabrique_recoit_les_couleurs_avant_d_ouvrir() {
+        let mut s = setup(CloseOnExit::Never);
+        let theme = Theme {
+            background: domain::color::Rgb::hex(0x101820),
+            ..Theme::unicorns()
+        };
+        s.pane.set_colors(&theme);
+        s.pane.set_cell_pixels(10, 21);
+        s.pane.set_size(SIZE);
+        s.settle();
+        assert_eq!(
+            s.factory.lock().expect("fabrique").replies(),
+            Some(&(theme, (10, 21)))
+        );
     }
 }
