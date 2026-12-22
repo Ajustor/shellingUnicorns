@@ -80,7 +80,7 @@ pub fn mods(state: ModifiersState) -> Mods {
 }
 
 /// La saisie d'une touche pressée (ou répétée), ou `None` si elle n'en
-/// produit pas : touche relâchée, touche morte, modificateur seul, touche
+/// produit pas : touche relâchée, touche morte seule, modificateur seul, touche
 /// en cours de composition par l'IME (`Process`), touche sans nom ni texte.
 /// `state` : les modificateurs du dernier `ModifiersChanged`. `altgr` :
 /// Ctrl+Alt peut être AltGr (vrai sous Windows seulement, voir
@@ -90,7 +90,19 @@ pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState, altgr: bool) -> Opt
         return None;
     }
     let mods = mods(state);
+    // Le texte composé par une touche morte, quand la touche ne le dit pas
+    // elle-même : `^` puis Espace (touche nommée, texte `^`), `^` deux
+    // fois (touche morte, texte `^^`).
+    let composed = parts
+        .text
+        .filter(|text| !text.is_empty() && !text.chars().any(char::is_control));
     let key = match parts.logical {
+        Key::Named(NamedKey::Space) if composed.is_some_and(|text| text != " ") => {
+            DomainKey::Char(char_key(composed?, parts.physical, mods)?)
+        }
+        Key::Dead(_) if composed.is_some() => {
+            DomainKey::Char(char_key(composed?, parts.physical, mods)?)
+        }
         Key::Named(named) => DomainKey::Named(named_key(*named)?),
         Key::Character(logical) => {
             let base = match parts.without_modifiers {
@@ -626,6 +638,40 @@ mod tests {
         assert_eq!(
             encode_key(&input, TermModes::default()),
             Some(vec![0x1b, 0x05])
+        );
+    }
+
+    /// Les touches mortes en AZERTY, telles que winit 0.30 les donne sous
+    /// Windows (`platform_impl/windows/keyboard.rs`) : la touche morte seule
+    /// (`Key::Dead`, sans texte) ne donne rien ; la suivante porte le texte
+    /// composé (`ê`), ou les deux caractères si la composition n'existe
+    /// pas (`^z`, touche logique alors celle sans la morte). Espace après la
+    /// morte : touche nommée, texte `^`. La morte deux fois : `Key::Dead`
+    /// avec le texte `^^`.
+    #[rstest]
+    #[case::circonflexe_e(ch("ê"), ch("e"), KeyCode::KeyE, "ê")]
+    #[case::trema_i(ch("ï"), ch("i"), KeyCode::KeyI, "ï")]
+    #[case::circonflexe_z(ch("z"), ch("z"), KeyCode::KeyW, "^z")]
+    #[case::circonflexe_espace(named(NamedKey::Space), named(NamedKey::Space), KeyCode::Space, "^")]
+    #[case::circonflexe_deux_fois(Key::Dead(Some('^')), ch("^"), KeyCode::BracketLeft, "^^")]
+    fn une_touche_apres_une_touche_morte_envoie_le_texte_compose(
+        #[case] logical: Key,
+        #[case] without: Key,
+        #[case] physical: KeyCode,
+        #[case] text: &str,
+    ) {
+        let dead = Key::Dead(Some('^'));
+        let caret = ch("^");
+        assert_eq!(
+            convert(&dead, &caret, KeyCode::BracketLeft, None, true, NONE),
+            None,
+            "la touche morte seule"
+        );
+        let input =
+            convert(&logical, &without, physical, Some(text), true, NONE).expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some(text.as_bytes().to_vec())
         );
     }
 }
