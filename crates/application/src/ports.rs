@@ -168,3 +168,44 @@ pub trait Updates: Send {
     /// Installe ce qui a été téléchargé.
     fn install(&mut self, downloaded: Downloaded) -> Result<Applied, UpdateError>;
 }
+
+/// Une police du système, telle que [`SystemFonts`] la désigne : un
+/// identifiant propre à l'adaptateur, l'index de la face dans son fichier
+/// (collections `.ttc`), sa famille.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FontFace {
+    pub id: u64,
+    pub index: u32,
+    pub family: String,
+    /// La police se dit à chasse fixe.
+    pub monospaced: bool,
+}
+
+/// Une famille cherchée, dans un style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaceQuery<'a> {
+    pub family: &'a str,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+/// Les polices installées sur le système (découverte, en lecture seule).
+///
+/// Les octets d'une police ne sont que prêtés, le temps d'un appel à
+/// [`SystemFonts::with_data`] : l'adaptateur projette le fichier en mémoire
+/// sans le copier (une police CJK pèse 20 Mo) et sans `unsafe` dans nos
+/// crates, ce qui interdit de garder la projection au-delà de l'appel.
+pub trait SystemFonts: Send + Sync {
+    /// Une police de cette famille (nom sans égard à la casse), dans ce
+    /// style s'il existe vraiment : `None` si la famille est absente, ou si
+    /// le gras ou l'italique demandés n'y sont pas.
+    fn family(&self, query: &FaceQuery<'_>) -> Option<FontFace>;
+    /// Une police du système qui contient `ch` (ordre : liste préférée de
+    /// la plateforme, polices « Nerd Font » d'abord pour la zone privée
+    /// U+E000–U+F8FF et U+F0000+, puis toutes les autres). Le résultat est
+    /// mémorisé, ratés compris.
+    fn covering(&self, ch: char) -> Option<FontFace>;
+    /// Prête à `read` les octets du fichier de `face` et l'index de la face.
+    /// `false` si le fichier n'a pas pu être lu (`read` n'est pas appelé).
+    fn with_data(&self, face: &FontFace, read: &mut dyn FnMut(&[u8], u32)) -> bool;
+}

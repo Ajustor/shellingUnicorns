@@ -61,10 +61,11 @@ pub fn implemented(action: Action) -> bool {
         | Action::ScrollPageUp
         | Action::ScrollPageDown
         | Action::ScrollToTop
-        | Action::ScrollToBottom => true,
-        Action::FontLarger | Action::FontSmaller | Action::FontReset | Action::OpenSettings => {
-            false
-        }
+        | Action::ScrollToBottom
+        | Action::FontLarger
+        | Action::FontSmaller
+        | Action::FontReset => true,
+        Action::OpenSettings => false,
     }
 }
 
@@ -549,9 +550,33 @@ mod tests {
                     | Action::ScrollPageDown
                     | Action::ScrollToTop
                     | Action::ScrollToBottom
+                    | Action::FontLarger
+                    | Action::FontSmaller
+                    | Action::FontReset
             );
             assert_eq!(implemented(action), expected, "{action}");
         }
+    }
+
+    /// Ctrl+= / Ctrl+- / Ctrl+0 changent la taille de la police, aussi en
+    /// AZERTY (où 0 est la touche « à »).
+    #[rstest]
+    #[case::egal(ch("="), KeyCode::Equal, Action::FontLarger)]
+    #[case::plus(ch("+"), KeyCode::NumpadAdd, Action::FontLarger)]
+    #[case::moins(ch("-"), KeyCode::Digit6, Action::FontSmaller)]
+    #[case::zero(ch("0"), KeyCode::Digit0, Action::FontReset)]
+    #[case::zero_azerty(ch("à"), KeyCode::Digit0, Action::FontReset)]
+    fn ctrl_egal_moins_zero_changent_la_taille_de_la_police(
+        #[case] key: Key,
+        #[case] physical: KeyCode,
+        #[case] action: Action,
+    ) {
+        let bindings = KeyBindings::defaults(Platform::Windows);
+        let input = convert(&key, &key, physical, None, true, CTRL).expect("une saisie");
+        assert_eq!(
+            route(&bindings, &input, implemented, || false),
+            Route::Action(action)
+        );
     }
 
     #[test]

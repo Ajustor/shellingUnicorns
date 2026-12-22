@@ -7,11 +7,13 @@ use etagere::{size2, AtlasAllocator};
 
 use crate::font::{GlyphStyle, RasterGlyph};
 
-/// Un glyphe : un caractère dans un style.
+/// Un glyphe : un caractère dans un style, sur une portée (cellules qu'il
+/// peut occuper : un glyphe de repli est réduit à sa portée).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
     pub ch: char,
     pub style: GlyphStyle,
+    pub span: u8,
 }
 
 /// Où un glyphe est rangé dans la texture, et comment le placer dans la
@@ -89,18 +91,31 @@ impl GlyphAtlas {
     /// Le glyphe `key`, rastérisé par `raster` la première fois.
     /// `Grown` : tous les emplacements donnés avant sont périmés, et `key`
     /// n'est pas rangé. `Full` : `key` n'a pas de place (et n'en aura pas).
+    /// (Les atlas de l'app passent par [`Atlases::get_or_insert`].)
+    #[cfg(test)]
     pub fn get_or_insert(
         &mut self,
         key: GlyphKey,
         raster: impl FnOnce() -> Option<RasterGlyph>,
     ) -> Lookup {
-        if let Some(slot) = self.slots.get(&key) {
-            return Lookup::Found(*slot);
+        match self.get(&key) {
+            Some(found) => found,
+            None => self.insert(key, raster()),
         }
-        if self.refused.contains(&key) {
-            return Lookup::Full;
+    }
+
+    /// Ce que l'atlas sait de `key` : rangé, sans dessin, refusé ; `None`
+    /// s'il ne l'a jamais vu.
+    pub fn get(&self, key: &GlyphKey) -> Option<Lookup> {
+        if let Some(slot) = self.slots.get(key) {
+            return Some(Lookup::Found(*slot));
         }
-        let Some(glyph) = raster() else {
+        self.refused.contains(key).then_some(Lookup::Full)
+    }
+
+    /// Range `glyph` (déjà rastérisé) sous `key`, comme `get_or_insert`.
+    pub fn insert(&mut self, key: GlyphKey, glyph: Option<RasterGlyph>) -> Lookup {
+        let Some(glyph) = glyph else {
             self.slots.insert(key, None);
             return Lookup::Found(None);
         };
@@ -150,9 +165,58 @@ impl GlyphAtlas {
         }
     }
 
+    /// Oublie les glyphes sans dessin et les refus (les polices du système
+    /// viennent d'arriver : ils peuvent maintenant être dessinés) ; les
+    /// glyphes rangés gardent leur place.
+    pub fn forget_missing(&mut self) {
+        self.slots.retain(|_, slot| slot.is_some());
+        self.refused.clear();
+    }
+
     /// Les masques à téléverser depuis le dernier appel.
     pub fn take_uploads(&mut self) -> Vec<Upload> {
         std::mem::take(&mut self.uploads)
+    }
+}
+
+/// Les deux atlas de la grille : les masques d'opacité (`R8Unorm`) et
+/// les glyphes en couleur, emoji (`Rgba8Unorm`, prémultiplié). Un glyphe
+/// n'est rangé que dans l'un des deux, selon ce que la rastérisation rend.
+pub struct Atlases {
+    pub mask: GlyphAtlas,
+    pub color: GlyphAtlas,
+}
+
+impl Atlases {
+    pub fn new(mask: GlyphAtlas, color: GlyphAtlas) -> Self {
+        Self { mask, color }
+    }
+
+    /// Le glyphe `key`, rastérisé par `raster` la première fois, et
+    /// `true` s'il est dans l'atlas couleur.
+    pub fn get_or_insert(
+        &mut self,
+        key: GlyphKey,
+        raster: impl FnOnce() -> Option<RasterGlyph>,
+    ) -> (Lookup, bool) {
+        // Les masques d'abord : presque tous les glyphes y sont, une seule
+        // recherche dans ce cas.
+        if let Some(found) = self.mask.get(&key) {
+            return (found, false);
+        }
+        if let Some(found) = self.color.get(&key) {
+            return (found, true);
+        }
+        match raster() {
+            Some(glyph) if glyph.color => (self.color.insert(key, Some(glyph)), true),
+            glyph => (self.mask.insert(key, glyph), false),
+        }
+    }
+
+    /// Voir [`GlyphAtlas::forget_missing`].
+    pub fn forget_missing(&mut self) {
+        self.mask.forget_missing();
+        self.color.forget_missing();
     }
 }
 
@@ -169,6 +233,7 @@ mod tests {
         GlyphKey {
             ch,
             style: GlyphStyle::REGULAR,
+            span: 1,
         }
     }
 
@@ -179,6 +244,7 @@ mod tests {
             width: w,
             height: h,
             data: vec![200; (w * h) as usize],
+            color: false,
         }
     }
 
@@ -316,5 +382,30 @@ mod tests {
             assert_eq!(found, Lookup::Full);
         }
         assert_eq!(calls, 0);
+    }
+
+    /// Les polices du système arrivent : ce qui n'avait rien à dessiner ou
+    /// n'avait pas de place est redemandé, le reste garde sa place.
+    #[test]
+    fn oublier_les_manques_redemande_les_vides_et_les_refus() {
+        let mut atlas = GlyphAtlas::new(64, 128);
+        let (placed, refused, _) = fill(&mut atlas);
+        let refused = refused.expect("un refus");
+        assert_eq!(atlas.get_or_insert(key('?'), || None), Lookup::Found(None));
+        atlas.forget_missing();
+        let mut calls = 0;
+        atlas.get_or_insert(key('?'), || {
+            calls += 1;
+            None
+        });
+        atlas.get_or_insert(refused, || {
+            calls += 1;
+            None
+        });
+        assert_eq!(calls, 2, "le vide et le refus sont redemandés");
+        for (k, slot) in &placed {
+            let again = atlas.get_or_insert(*k, || panic!("déjà rangé : {k:?}"));
+            assert_eq!(again, Lookup::Found(Some(*slot)));
+        }
     }
 }

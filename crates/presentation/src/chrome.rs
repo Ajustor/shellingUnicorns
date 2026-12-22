@@ -54,6 +54,18 @@ impl ChromeState {
         self
     }
 
+    /// Avec une information de plus dans la bande (police introuvable),
+    /// après celle du shell.
+    pub fn with_info(mut self, extra: Option<&str>) -> Self {
+        if let Some(extra) = extra {
+            self.info = Some(match self.info.take() {
+                Some(info) => format!("{info} {extra}"),
+                None => extra.to_string(),
+            });
+        }
+        self
+    }
+
     /// Le titre de la barre (et de la fenêtre).
     pub fn window_title(&self) -> &str {
         self.title.as_deref().unwrap_or(APP_TITLE)
@@ -235,6 +247,31 @@ mod tests {
             Some("Shell « zsh » introuvable : pwsh ouvert à la place.")
         );
         assert_eq!(state.warning, None);
+    }
+
+    #[test]
+    fn la_bande_de_la_police_introuvable() {
+        let state = ChromeState::new(None, &PaneState::Running, None, None).with_info(Some(
+            "Police « X » introuvable : Cascadia Mono PL utilisée.",
+        ));
+        assert_eq!(
+            state.info.as_deref(),
+            Some("Police « X » introuvable : Cascadia Mono PL utilisée.")
+        );
+        // Avec le shell introuvable : les deux, dans la même bande.
+        let state = ChromeState::new(None, &PaneState::Running, Some("zsh"), Some("pwsh"))
+            .with_info(Some(
+                "Police « X » introuvable : Cascadia Mono PL utilisée.",
+            ));
+        assert_eq!(
+            state.info.as_deref(),
+            Some(
+                "Shell « zsh » introuvable : pwsh ouvert à la place. \
+                 Police « X » introuvable : Cascadia Mono PL utilisée."
+            )
+        );
+        let state = ChromeState::new(None, &PaneState::Running, None, None).with_info(None);
+        assert_eq!(state.info, None);
     }
 
     #[test]

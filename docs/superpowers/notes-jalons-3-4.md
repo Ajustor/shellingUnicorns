@@ -84,6 +84,70 @@ Relevé à la revue du 3b.
   la cellule) au lieu de la police. L'avance entière (taille de police
   ajustée au 3b) supprime les joints horizontaux, pas les verticaux : la
   hauteur de cellule est arrondie au-dessus de celle du glyphe.
+- Fait au 4b : cadres, blocs et Powerline dessinés (`procedural.rs`).
+  L'éviction LRU vaut aussi pour l'atlas couleur des emoji (RGBA, de 256
+  à 2048 px).
+
+## Polices (relevé au 4b)
+
+- Graphèmes : `Cell` ne porte qu'un `char`. Séquences ZWJ (👨‍👩‍👧),
+  drapeaux, teintes de peau, marques combinantes et sélecteur de variation
+  U+FE0F : seul le premier caractère est dessiné. Une table de graphèmes
+  à part (indice dans la cellule) est déjà prévue (« Grille »).
+- Ligatures : hors périmètre de la v1 (brief).
+- Les octets des polices du système sont prêtés le temps d'un appel
+  (`SystemFonts::with_data`) : fontdb projette le fichier à chaque
+  rastérisation d'un glyphe absent de l'atlas, sans copie. La projection
+  durable (`make_shared_face_data`) est `unsafe`, interdite dans nos
+  crates. Si le coût se voit (police principale du système, texte CJK
+  abondant), une projection gardée demanderait une petite crate à part
+  autorisée à l'`unsafe`, ou une copie des petites polices.
+- La couverture (cmap) de chaque face est indexée au chargement, sur le
+  fil des polices : `covering` ne fait plus que des recherches
+  dichotomiques, sans lecture de fichier.
+- Le gras « réel » d'une famille est une face de poids ≥ 600 (SemiBold
+  compte) ; l'italique, toute face non droite au poids le plus proche.
+- Revue du 4b, pour plus tard :
+  - une icône qui déborde dans la cellule suivante est dessinée par-dessus
+    le curseur bloc posé sur ce blanc ;
+  - avec `font_family`, la première image utilise l'embarquée puis bascule
+    (un éclair de police et un redimensionnement du PTY au démarrage) ;
+  - après un changement de taille, la géométrie de la souris garde les
+    anciennes cellules jusqu'à l'image suivante (un événement) ;
+  - mélange prémultiplié (`PREMULTIPLIED_ALPHA_BLENDING`) plutôt que la
+    division dans le shader, si les bords d'emoji le demandent ;
+  - `with_data` : fontdb projette les fichiers avec de l'`unsafe` interne ;
+    sous Unix, un fichier tronqué pendant la projection donne un SIGBUS.
+    « Sans unsafe dans nos crates » ne veut pas dire sans risque.
+
+## Mémoire (relevé au 4b, 22/12/2026)
+
+Release, Radeon 780M (GPU intégré), fenêtre par défaut, invite affichée,
+mesure à 12 s (`Get-Process` : WS / privé). Le tas Rust vient de la
+feature `memstats` de l'app (`cap`, allocateur compté).
+
+- Tas Rust : 5,4 Mo à la première image, 5,7 Mo à l'invite (dont l'index
+  de couverture des polices : 103 000 plages, 807 Kio). Le reste est au
+  pilote et au runtime GPU.
+- Avant : Vulkan 305 / 282 Mo, DX12 334 / 311, GL 130–149 / 138–146.
+- Les blocs de mémoire GPU de wgpu (préréglage `Performance` : 128 à
+  256 Mo) sont, sur un GPU intégré, de la mémoire privée du processus.
+  `MemoryHints::MemoryUsage` (8 à 64 Mo) : Vulkan 120 / 102 Mo, DX12
+  154 / 134 Mo, soit ≈ 180 Mo de moins. Adopté.
+- `Manual` à 4–16 Mo : encore ≈ 5 Mo de moins ; pas retenu (au plancher
+  de gpu-allocator, gain faible).
+- Historique 10 000 lignes contre 0 : aucune différence à l'invite
+  (alacritty alloue au fil de l'eau).
+- `WGPU_VALIDATION=1` en release : aucune différence (pas de couches de
+  validation installées) ; l'instance est maintenant explicitement sans
+  drapeaux en release.
+- Reste ≈ 95 Mo privés sous Vulkan : pilote AMD (compilateur de shaders,
+  tampons de commandes), runtime Vulkan, chaîne d'échange. Pistes, non
+  faites : chaîne d'échange `Fifo` à 2 images au lieu de `Mailbox` (à
+  mesurer, quelques Mo à la taille de la fenêtre) ; GL par défaut sur les
+  GPU intégrés (≈ 140 Mo mais démarrage et pilotes moins sûrs) ; viser
+  < 50 Mo demande sans doute un autre backend que Vulkan/DX12 ou un
+  pilote plus sobre, à rediscuter avec le brief.
 
 ## Branchement (jalon 3c)
 
@@ -223,3 +287,8 @@ Relevé à la revue du 4a (pour plus tard) :
   (1,8, `grid_renderer.rs`), choisi par l'utilisateur contre Windows
   Terminal avec une police de 12 points. En faire un réglage (par exemple
   `font.gamma`), lu comme `font.size`.
+  Les masques dessinés par nous (`KIND_MASK`) et les emoji n'y passent
+  pas.
+- `font.family` : brancher la valeur du TOML sur `Config::font_family`
+  (au 4b, la variable de débogage `SHELLING_UNICORNS_FONT` la remplit).
+  La taille changée par Ctrl+= / Ctrl+- n'est pas enregistrée.

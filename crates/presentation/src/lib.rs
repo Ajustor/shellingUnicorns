@@ -5,6 +5,7 @@
 mod atlas;
 mod chrome;
 mod font;
+mod fonts_loader;
 mod gpu;
 mod grid_renderer;
 mod instances;
@@ -12,6 +13,7 @@ mod keymap;
 mod mouse;
 mod palette;
 mod pane;
+mod procedural;
 mod timing;
 mod wake;
 mod window;
@@ -34,14 +36,24 @@ pub enum PresentationError {
     Font(#[from] FontError),
 }
 
+/// Le chargement des polices du système.
+pub type FontsLoader =
+    Box<dyn FnOnce() -> std::sync::Arc<dyn application::ports::SystemFonts> + Send>;
+
 /// Ce que la composition donne à la fenêtre : les ports et la configuration.
 pub struct Services {
     pub sessions: Box<dyn application::ports::SessionFactory>,
     pub shells: Box<dyn application::ports::ShellDetector>,
     pub clipboard: Box<dyn application::ports::Clipboard>,
+    /// Charge les polices du système (lent) : appelée sur un fil à part
+    /// une fois la fenêtre ouverte ; d'ici là, pas de repli.
+    pub fonts: FontsLoader,
     pub config: domain::config::Config,
     /// Le début du processus (mesure du démarrage).
     pub started: std::time::Instant,
+    /// Les octets du tas Rust en cours, si l'app les compte (feature
+    /// `memstats`) : journalisés après la première image et l'invite.
+    pub heap: Option<fn() -> usize>,
 }
 
 /// Ouvre la fenêtre et rend la main quand elle est fermée.

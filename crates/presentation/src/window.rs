@@ -3,11 +3,12 @@
 //! On redessine seulement quand egui ou la session le demandent, au plus
 //! une fois par rafraîchissement de l'écran.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use application::grid::GridBuffer;
-use application::ports::{Clipboard, Notify};
+use application::ports::{Clipboard, Notify, SystemFonts};
+use domain::config::FONT_SIZE_RANGE;
 use domain::grid::{CellSize, GridSize};
 use domain::keys::{Action, Key, KeyBindings, Mods, NamedKey};
 use domain::view::{Scroll, SelectOp};
@@ -22,21 +23,24 @@ use winit::monitor::MonitorHandle;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
-use crate::atlas::GlyphAtlas;
+use crate::atlas::{Atlases, GlyphAtlas};
 use crate::chrome::ChromeState;
-use crate::font::{Rasterizer, EMBEDDED};
+use crate::font::{
+    choose_primary, missing_font_text, PrimaryChoice, Rasterizer, Variants, EMBEDDED,
+};
 use crate::gpu::{Acquired, Gpu};
-use crate::grid_renderer::GridRenderer;
+use crate::grid_renderer::{AtlasFrame, GridRenderer};
 use crate::instances::{Frame, Quads};
 use crate::keymap::{self, KeyParts, Route};
 use crate::mouse::{
-    on_resize_edge, Command, GridGeometry, Pointer, PointerSettings, WheelAccumulator, WheelDelta,
+    on_resize_edge, route_wheel, Command, GridGeometry, NotchAccumulator, Pointer, PointerSettings,
+    WheelAccumulator, WheelDelta, WheelOutcome,
 };
 use crate::palette::TermPalette;
 use crate::pane::{Pane, PaneEvent, PaneState};
 use crate::timing::Steps;
 use crate::wake::Wake;
-use crate::{chrome, PresentationError, Services};
+use crate::{chrome, fonts_loader, PresentationError, Services};
 
 /// Délai au-delà duquel egui ne demande en fait pas de nouvelle image.
 const NO_REPAINT: Duration = Duration::from_secs(60 * 60);
@@ -49,10 +53,35 @@ const DEFAULT_REFRESH_MILLIHERTZ: u32 = 60_000;
 const ATLAS_SIZE: u32 = 1024;
 const ATLAS_MAX_SIZE: u32 = 2048;
 
+/// Côté de l'atlas des emoji au départ : petit (en RGBA, 1024² pèse
+/// 4 Mo), il grandit au besoin jusqu'au même maximum.
+const COLOR_ATLAS_SIZE: u32 = 256;
+
+/// Des atlas vides, masques et couleur, jusqu'à `max` pixels de côté.
+fn new_atlases(max: u32) -> Atlases {
+    Atlases::new(
+        GlyphAtlas::new(ATLAS_SIZE, max),
+        GlyphAtlas::new(COLOR_ATLAS_SIZE, max),
+    )
+}
+
 /// La taille de la police en pixels physiques : `points` (configuration)
 /// × 4/3 (convention 96 ppp des terminaux) × facteur d'échelle de l'écran.
 fn font_pixels(points: f32, scale_factor: f64) -> f32 {
     points * 4.0 / 3.0 * scale_factor as f32
+}
+
+/// La taille de la police après `action` : un point de plus ou de moins,
+/// dans les bornes de la configuration, ou `default` (celle de la
+/// configuration). Les autres actions la laissent.
+fn next_font_size(current: f32, action: Action, default: f32) -> f32 {
+    let (min, max) = (*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end());
+    match action {
+        Action::FontLarger => (current + 1.0).clamp(min, max),
+        Action::FontSmaller => (current - 1.0).clamp(min, max),
+        Action::FontReset => default.clamp(min, max),
+        _ => current,
+    }
 }
 
 /// Ce que les sessions envoient à la boucle.
@@ -60,6 +89,8 @@ fn font_pixels(points: f32, scale_factor: f64) -> f32 {
 pub enum UserEvent {
     /// Une session a changé (sortie, titre, fin du processus).
     SessionChanged,
+    /// Les polices du système sont chargées.
+    FontsLoaded,
 }
 
 /// L'application, avant et après la création de la fenêtre.
@@ -103,11 +134,23 @@ struct Running {
     last_frame: Option<Instant>,
     /// Images dessinées depuis l'ouverture (journal de debug).
     frames: u64,
-    /// La taille de la police, en points (configuration).
+    /// La taille de la police, en points (Ctrl+= / Ctrl+- la changent).
     font_points: f32,
+    /// La taille de la configuration (Ctrl+0 y revient).
+    default_font_points: f32,
     /// La police à la taille de l'écran actuel.
     rasterizer: Rasterizer,
-    atlas: GlyphAtlas,
+    /// Les polices du système, remplies par le fil de chargement.
+    fonts_slot: Arc<OnceLock<Arc<dyn SystemFonts>>>,
+    /// Les polices du système, une fois arrivées.
+    fonts: Option<Arc<dyn SystemFonts>>,
+    /// La famille de la configuration (`None` : l'embarquée).
+    font_family: Option<String>,
+    /// La police principale du système, une fois trouvée.
+    primary: Option<Variants>,
+    /// La bande d'information de la police (famille introuvable).
+    font_info: Option<String>,
+    atlas: Atlases,
     /// Côté maximal de l'atlas : `ATLAS_MAX_SIZE` ou la limite du GPU.
     atlas_max: u32,
     palette: TermPalette,
@@ -127,6 +170,8 @@ struct Running {
     /// L'aiguillage de la souris sur la grille.
     pointer: Pointer,
     wheel: WheelAccumulator,
+    /// Les crans de Ctrl+molette (taille de la police).
+    font_notches: NotchAccumulator,
     /// La dernière position du pointeur (pixels physiques).
     cursor_px: Option<[f32; 2]>,
     /// Les pixels par point de la dernière image.
@@ -149,6 +194,8 @@ struct Running {
     title: String,
     /// Les étapes du démarrage (journal `debug`).
     steps: Steps,
+    /// Le compteur du tas Rust (feature `memstats` de l'app).
+    heap: Option<fn() -> usize>,
     /// Une image avec du texte du shell a été dessinée (fin de la mesure
     /// du démarrage).
     text_shown: bool,
@@ -221,10 +268,15 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        let UserEvent::SessionChanged = event;
         let Some(running) = self.running.as_mut() else {
             return;
         };
+        if event == UserEvent::FontsLoaded {
+            if running.fonts_loaded() {
+                running.request_repaint(&mut self.next_repaint);
+            }
+            return;
+        }
         running.session_stale = true;
         let minimized = running.window.is_minimized() == Some(true);
         if rearm_on_event(
@@ -412,17 +464,37 @@ impl Running {
             rasterizer.px(),
             rasterizer.metrics()
         );
-        let wake = Arc::new(Wake::new(move || {
-            // La boucle est fermée : plus personne à réveiller.
-            let _ = proxy.send_event(UserEvent::SessionChanged);
-        }));
         let Services {
             sessions,
             shells,
             clipboard,
+            fonts: load_fonts,
             config,
+            heap,
             ..
         } = services;
+        // Les polices du système sur un fil à part : la première image
+        // n'attend pas (le repli vient après, à l'arrivée).
+        let fonts_slot: Arc<OnceLock<Arc<dyn SystemFonts>>> = Arc::new(OnceLock::new());
+        {
+            let proxy = proxy.clone();
+            let spawned = fonts_loader::spawn(
+                load_fonts,
+                Arc::clone(&fonts_slot),
+                move || {
+                    // La boucle est fermée : plus personne à prévenir.
+                    let _ = proxy.send_event(UserEvent::FontsLoaded);
+                },
+                || log::error!("polices du système : le chargement a échoué, pas de repli"),
+            );
+            if let Err(error) = spawned {
+                log::warn!("polices du système : fil non lancé ({error}), pas de repli");
+            }
+        }
+        let wake = Arc::new(Wake::new(move || {
+            // La boucle est fermée : plus personne à réveiller.
+            let _ = proxy.send_event(UserEvent::SessionChanged);
+        }));
         let mut pane = Pane::new(
             sessions,
             shells,
@@ -479,8 +551,13 @@ impl Running {
         let frame_interval = frame_interval(monitor.as_ref());
         steps.mark("écran");
         let atlas_max = ATLAS_MAX_SIZE.min(gpu.device.limits().max_texture_dimension_2d);
-        let atlas = GlyphAtlas::new(ATLAS_SIZE, atlas_max);
-        let grid_renderer = GridRenderer::new(&gpu.device, gpu.config.format, atlas.size());
+        let atlas = new_atlases(atlas_max);
+        let grid_renderer = GridRenderer::new(
+            &gpu.device,
+            gpu.config.format,
+            atlas.mask.size(),
+            atlas.color.size(),
+        );
         steps.mark("GridRenderer");
 
         let pixels_per_point = window.scale_factor() as f32;
@@ -495,7 +572,13 @@ impl Running {
             last_frame: None,
             frames: 0,
             font_points,
+            default_font_points: font_points,
             rasterizer,
+            fonts_slot,
+            fonts: None,
+            font_family: config.font_family.clone(),
+            primary: None,
+            font_info: None,
             atlas,
             atlas_max,
             palette: TermPalette::new(&config.theme),
@@ -511,6 +594,7 @@ impl Running {
                 right_click_paste: config.right_click_paste,
             }),
             wheel: WheelAccumulator::default(),
+            font_notches: NotchAccumulator::default(),
             cursor_px: None,
             pixels_per_point,
             modifiers: ModifiersState::empty(),
@@ -521,6 +605,7 @@ impl Running {
             ime_area: None,
             title: String::new(),
             steps,
+            heap,
             text_shown: false,
             text_pending: false,
         })
@@ -528,16 +613,124 @@ impl Running {
 
     /// Recharge la police à la nouvelle échelle de l'écran. L'atlas repart
     /// de zéro : ses glyphes ont été rastérisés à l'ancienne taille.
-    fn rescale(&mut self, scale_factor: f64) {
-        match Rasterizer::new(EMBEDDED, font_pixels(self.font_points, scale_factor)) {
+    /// Rend `false` si la police n'a pas pu être chargée (l'ancienne reste).
+    fn rescale(&mut self, scale_factor: f64) -> bool {
+        match self.new_rasterizer(font_pixels(self.font_points, scale_factor)) {
             Ok(rasterizer) => {
                 self.rasterizer = rasterizer;
-                self.atlas = GlyphAtlas::new(ATLAS_SIZE, self.atlas_max);
-                // Les quads pointent dans l'ancien atlas.
+                // Un nouvel atlas : ni les glyphes, ni les « rien à
+                // dessiner », ni les refus ne valent à la nouvelle taille.
+                self.atlas = new_atlases(self.atlas_max);
+                // Les quads pointent dans l'ancien atlas ; la taille de la
+                // grille (et du PTY) suit à la prochaine image.
                 self.quads_stale = true;
+                true
             }
-            Err(error) => log::error!("police à l'échelle {scale_factor} : {error}"),
+            Err(error) => {
+                log::error!("police à l'échelle {scale_factor} : {error}");
+                false
+            }
         }
+    }
+
+    /// La police à `px` pixels par em : la principale du système si elle a
+    /// été trouvée (l'embarquée si elle devient illisible), avec le repli.
+    fn new_rasterizer(&self, px: f32) -> Result<Rasterizer, PresentationError> {
+        if let (Some(variants), Some(fonts)) = (&self.primary, &self.fonts) {
+            match Rasterizer::system(Arc::clone(fonts), variants.clone(), px) {
+                Ok(rasterizer) => return Ok(rasterizer),
+                Err(error) => log::warn!(
+                    "police « {} » : {error}, police embarquée utilisée",
+                    variants.regular.family
+                ),
+            }
+        }
+        let mut rasterizer = Rasterizer::new(EMBEDDED, px)?;
+        if let Some(fonts) = &self.fonts {
+            rasterizer.set_fonts(Arc::clone(fonts));
+        }
+        Ok(rasterizer)
+    }
+
+    /// Le tas Rust, si l'app le compte (feature `memstats`).
+    fn log_heap(&self, when: &str) {
+        if let Some(heap) = self.heap {
+            log::info!(
+                "tas Rust ({when}) : {:.1} Mo",
+                heap() as f64 / (1024.0 * 1024.0)
+            );
+        }
+    }
+
+    /// Les polices du système sont arrivées : le repli est branché, ce que
+    /// l'atlas n'avait pas pu dessiner est redemandé, et la police de la
+    /// configuration remplace l'embarquée (une seule fois). Rend `true` si
+    /// l'image est à refaire.
+    fn fonts_loaded(&mut self) -> bool {
+        let Some(fonts) = self.fonts_slot.get().cloned() else {
+            return false;
+        };
+        log::info!(
+            "polices du système prêtes à {:.0} ms du démarrage",
+            self.steps.total().as_secs_f64() * 1000.0
+        );
+        self.rasterizer.set_fonts(Arc::clone(&fonts));
+        self.fonts = Some(Arc::clone(&fonts));
+        self.atlas.forget_missing();
+        self.quads_stale = true;
+        match choose_primary(&*fonts, self.font_family.as_deref()) {
+            PrimaryChoice::Embedded => {}
+            PrimaryChoice::System(variants) => {
+                if !variants.regular.monospaced {
+                    log::warn!(
+                        "police « {} » : pas à chasse fixe, les caractères peuvent mal tenir dans les cellules",
+                        variants.regular.family
+                    );
+                }
+                log::info!(
+                    "police « {} » (gras {}, italique {})",
+                    variants.regular.family,
+                    if variants.bold.is_some() {
+                        "réel"
+                    } else {
+                        "synthétique"
+                    },
+                    if variants.italic.is_some() {
+                        "réelle"
+                    } else {
+                        "synthétique"
+                    },
+                );
+                self.primary = Some(variants);
+                // Nouvelles cellules : même chemin qu'un changement
+                // d'échelle (atlas neufs, grille et PTY redimensionnés).
+                self.rescale(self.window.scale_factor());
+            }
+            PrimaryChoice::Missing(family) => {
+                log::warn!("police « {family} » introuvable : police embarquée utilisée");
+                self.font_info = Some(missing_font_text(&family));
+            }
+        }
+        true
+    }
+
+    /// Change la taille de la police (en points) : même chemin qu'un
+    /// changement d'échelle de l'écran. Rend `true` si elle a changé.
+    fn set_font_points(&mut self, points: f32) -> bool {
+        if points == self.font_points {
+            return false;
+        }
+        let previous = std::mem::replace(&mut self.font_points, points);
+        if !self.rescale(self.window.scale_factor()) {
+            // L'ancienne police reste : sa taille aussi.
+            self.font_points = previous;
+            return false;
+        }
+        log::info!(
+            "police : {points} pt, cellule {:?}",
+            self.rasterizer.metrics()
+        );
+        true
     }
 
     /// Relit la fréquence de l'écran de la fenêtre : toujours si `force`,
@@ -682,12 +875,33 @@ impl Running {
             MouseScrollDelta::LineDelta(_, y) => WheelDelta::Lines(y),
             MouseScrollDelta::PixelDelta(p) => WheelDelta::Pixels(p.y as f32),
         };
-        let lines = self.wheel.lines(delta, geometry.cell[1]);
         let mods = keymap::mods(self.modifiers);
-        let commands = self
-            .pointer
-            .wheel(lines, geometry.cell_at(pos), mods, self.pane.modes());
-        self.run_mouse(commands);
+        let outcome = route_wheel(
+            delta,
+            mods,
+            cfg!(target_os = "macos"),
+            geometry.cell_at(pos),
+            self.pane.modes(),
+            geometry.cell[1],
+            (&mut self.pointer, &mut self.wheel, &mut self.font_notches),
+        );
+        match outcome {
+            WheelOutcome::Grid(commands) => self.run_mouse(commands),
+            WheelOutcome::FontSteps(steps) => {
+                let action = if steps > 0 {
+                    Action::FontLarger
+                } else {
+                    Action::FontSmaller
+                };
+                let mut points = self.font_points;
+                for _ in 0..steps.unsigned_abs() {
+                    points = next_font_size(points, action, self.default_font_points);
+                }
+                if self.set_font_points(points) {
+                    self.window.request_redraw();
+                }
+            }
+        }
         true
     }
 
@@ -735,8 +949,13 @@ impl Running {
             Action::ScrollPageDown => self.pane.scroll(Scroll::PageDown),
             Action::ScrollToTop => self.pane.scroll(Scroll::Top),
             Action::ScrollToBottom => self.pane.scroll(Scroll::Bottom),
-            Action::FontLarger | Action::FontSmaller | Action::FontReset | Action::OpenSettings => {
+            Action::FontLarger | Action::FontSmaller | Action::FontReset => {
+                let points = next_font_size(self.font_points, action, self.default_font_points);
+                if self.set_font_points(points) {
+                    self.window.request_redraw();
+                }
             }
+            Action::OpenSettings => {}
         }
     }
 
@@ -797,7 +1016,8 @@ impl Running {
             self.pane.missing_preferred.as_deref(),
             self.pane.profile(),
         )
-        .with_scroll(self.grid.scroll);
+        .with_scroll(self.grid.scroll)
+        .with_info(self.font_info.as_deref());
         if chrome_state.window_title() != self.title {
             self.title = chrome_state.window_title().to_string();
             self.window.set_title(&self.title);
@@ -850,6 +1070,7 @@ impl Running {
         let retry = self.paint(output.textures_delta, &primitives, pixels_per_point);
         if self.frames == 1 {
             self.steps.mark("image 1 : présentée");
+            self.log_heap("première image");
         }
         if self.text_pending && !retry {
             self.text_pending = false;
@@ -859,6 +1080,7 @@ impl Running {
                 "shell affiché en {:.0} ms",
                 self.steps.total().as_secs_f64() * 1000.0
             );
+            self.log_heap("invite affichée");
         }
 
         FrameOutcome {
@@ -917,17 +1139,18 @@ impl Running {
                 palette: &self.palette,
             };
             let rasterizer = &mut self.rasterizer;
-            let mut raster = |ch, style| rasterizer.rasterize(ch, style);
+            let mut raster = |ch, style, span| rasterizer.rasterize(ch, style, span);
             self.quads
                 .build_with_retry(&self.grid, &frame, &mut self.atlas, &mut raster);
         }
-        let uploads = self.atlas.take_uploads();
+        let uploads = self.atlas.mask.take_uploads();
+        let color_uploads = self.atlas.color.take_uploads();
         self.grid_renderer.prepare(
             &self.gpu.device,
             &self.gpu.queue,
             [self.gpu.config.width, self.gpu.config.height],
-            self.atlas.size(),
-            &uploads,
+            AtlasFrame::new(self.atlas.mask.size(), &uploads),
+            AtlasFrame::new(self.atlas.color.size(), &color_uploads),
             rebuilt.then(|| self.quads.as_slice()),
         );
         if rebuilt {
@@ -1066,6 +1289,23 @@ mod tests {
         assert_eq!(font_pixels(12.0, 1.0), 16.0);
         assert_eq!(font_pixels(12.0, 1.5), 24.0);
         assert_eq!(font_pixels(13.5, 2.0), 36.0);
+    }
+
+    #[rstest::rstest]
+    #[case(12.0, Action::FontLarger, 13.0)]
+    #[case(12.0, Action::FontSmaller, 11.0)]
+    #[case(72.0, Action::FontLarger, 72.0)]
+    #[case(71.5, Action::FontLarger, 72.0)]
+    #[case(6.0, Action::FontSmaller, 6.0)]
+    #[case(6.5, Action::FontSmaller, 6.0)]
+    #[case(30.0, Action::FontReset, 14.0)]
+    #[case(30.0, Action::Copy, 30.0)]
+    fn la_taille_suivante_de_la_police(
+        #[case] current: f32,
+        #[case] action: Action,
+        #[case] expected: f32,
+    ) {
+        assert_eq!(next_font_size(current, action, 14.0), expected);
     }
 
     #[test]

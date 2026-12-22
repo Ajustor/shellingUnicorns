@@ -35,6 +35,24 @@ const BACKEND_ORDER: &[wgpu::Backends] = &[
 #[cfg(not(windows))]
 const BACKEND_ORDER: &[wgpu::Backends] = &[wgpu::Backends::PRIMARY, wgpu::Backends::GL];
 
+/// Les drapeaux de l'instance : validation et débogage en debug ; rien en
+/// release (le défaut de wgpu y garde la validation des appels indirects,
+/// que la grille n'utilise pas). `WGPU_DEBUG`, `WGPU_VALIDATION`… les
+/// changent ensuite (`with_env`).
+fn instance_flags(debug: bool) -> wgpu::InstanceFlags {
+    if debug {
+        wgpu::InstanceFlags::debugging()
+    } else {
+        wgpu::InstanceFlags::empty()
+    }
+}
+
+/// La taille des blocs de mémoire GPU : le préréglage économe de wgpu
+/// (8 à 64 Mo au lieu de 128 à 256). Sur un GPU intégré, ces blocs sont de
+/// la mémoire privée du processus : ≈ 180 Mo de moins sous Vulkan et DX12
+/// (Radeon 780M, 22/12/2026) ; nos textures et tampons y tiennent largement.
+const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::MemoryUsage;
+
 /// L'instance, la surface de `window` et un adaptateur qui la prend en
 /// charge, sur `backends`.
 fn open_adapter(
@@ -43,7 +61,9 @@ fn open_adapter(
     steps: &mut Steps,
 ) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter), GpuError> {
     let mut descriptor =
-        wgpu::InstanceDescriptor::new_with_display_handle(Box::new(Arc::clone(window))).with_env();
+        wgpu::InstanceDescriptor::new_with_display_handle(Box::new(Arc::clone(window)));
+    descriptor.flags = instance_flags(cfg!(debug_assertions));
+    let mut descriptor = descriptor.with_env();
     descriptor.backends = backends;
     let instance = wgpu::Instance::new(descriptor);
     steps.mark("instance wgpu");
@@ -122,7 +142,10 @@ impl Gpu {
         let (instance, surface, adapter) = open_adapter(&window, backends, steps)?;
         log::info!("adaptateur GPU : {:?}", adapter.get_info());
         let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                memory_hints: MEMORY_HINTS,
+                ..Default::default()
+            }))?;
         steps.mark("device");
         // Par défaut, wgpu panique sur ces erreurs : on les journalise.
         device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
@@ -252,5 +275,25 @@ impl Gpu {
                 Acquired::Skip { retry: false }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// En release, ni validation ni débogage : leurs couches coûtent de la
+    /// mémoire et du temps ; les variables `WGPU_*` les rallument.
+    #[test]
+    fn les_drapeaux_de_l_instance_suivent_la_compilation() {
+        assert_eq!(instance_flags(false), wgpu::InstanceFlags::empty());
+        assert!(instance_flags(true).contains(wgpu::InstanceFlags::VALIDATION));
+    }
+
+    /// Les blocs de mémoire GPU au plus petit préréglage de wgpu : sur un
+    /// GPU intégré, ils comptent dans la mémoire privée du processus.
+    #[test]
+    fn la_memoire_gpu_est_allouee_par_petits_blocs() {
+        assert!(matches!(MEMORY_HINTS, wgpu::MemoryHints::MemoryUsage));
     }
 }
