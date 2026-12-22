@@ -95,6 +95,10 @@ pub fn template(platform: Platform) -> String {
 # Épaisseur du texte, de 1.0 (gras) à 3.0 (fin).
 # gamma = {gamma}
 
+[window]
+# Marge autour du texte, en points, de 0 à 64.
+# padding = {padding}
+
 [cursor]
 # Le curseur des programmes qui n'en demandent pas : block, bar, underline.
 # style = "{cursor_style}"
@@ -120,5 +124,6 @@ pub fn template(platform: Platform) -> String {
         option_as_alt = option_as_alt_name(defaults.option_as_alt),
         cursor_style = cursor_style_name(defaults.cursor_style),
         cursor_blink = defaults.cursor_blink,
+        padding = defaults.padding,
     )
 }

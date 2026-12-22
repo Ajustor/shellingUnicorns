@@ -202,6 +202,11 @@ pub fn parse_config(text: &str) -> Result<ReadConfig, ConfigError> {
                     read_font(&mut reader, table, &mut raw);
                 }
             }
+            "window" => {
+                if let Some(table) = reader.table(name, line, value) {
+                    read_window(&mut reader, table, &mut raw);
+                }
+            }
             "cursor" => {
                 if let Some(table) = reader.table(name, line, value) {
                     read_cursor(&mut reader, table, &mut raw);
@@ -248,6 +253,19 @@ fn read_font(reader: &mut Reader<'_>, table: &DeTable<'_>, raw: &mut RawConfig) 
             "family" => raw.font_family = reader.text(path, line, value),
             "size" => raw.font_size = reader.number(path, line, value),
             "gamma" => raw.font_gamma = reader.number(path, line, value),
+            _ => reader.unknown(path, line),
+        }
+    }
+}
+
+fn read_window(reader: &mut Reader<'_>, table: &DeTable<'_>, raw: &mut RawConfig) {
+    for (key, value) in table {
+        let name: &str = key.get_ref();
+        let line = reader.line(key);
+        let path = format!("window.{name}");
+        reader.lines.insert(path.clone(), line);
+        match name {
+            "padding" => raw.padding = reader.integer(path, line, value.get_ref()),
             _ => reader.unknown(path, line),
         }
     }
@@ -540,6 +558,19 @@ option_as_alt = "left"
             ]
         );
         assert_eq!(read.raw.cursor_blink, None);
+    }
+
+    #[test]
+    fn la_marge_se_lit_dans_la_section_window() {
+        let read = parse_config("[window]\npadding = 12\n").expect("lisible");
+        assert!(read.issues.is_empty(), "{:?}", read.issues);
+        assert_eq!(read.raw.padding, Some(12));
+        assert_eq!(read.lines.get("window.padding"), Some(&2));
+        let read = parse_config("[window]\npadding = 1.5\n").expect("lisible");
+        assert_eq!(
+            messages(&read.issues),
+            vec!["window.padding : ligne 2 : entier attendu, nombre trouvé, ignoré"]
+        );
     }
 
     #[test]
