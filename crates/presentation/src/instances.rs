@@ -3,7 +3,7 @@
 
 use application::grid::{CellFlags, CursorShape, GridBuffer};
 use bytemuck::{Pod, Zeroable};
-use domain::unicode::private_use;
+use domain::unicode::{cell_width, private_use};
 
 use crate::atlas::{Atlases, GlyphKey, Lookup};
 use crate::font::{CellMetrics, GlyphStyle, RasterGlyph};
@@ -45,6 +45,8 @@ pub struct Frame<'a> {
     pub focused: bool,
     /// Pixels par point : l'épaisseur du contour du curseur.
     pub scale: f32,
+    /// Le texte en composition de l'IME, dessiné au curseur (caché).
+    pub preedit: Option<&'a str>,
 }
 
 /// L'atlas a dû grandir pendant la construction : les instances sont
@@ -222,7 +224,8 @@ fn build_instances(
         cursor.col -= 1;
     }
     let cursor_cell = grid.cell(cursor.row, cursor.col);
-    let cursor_visible = cursor.visible && cursor_cell.is_some();
+    let preedit = frame.preedit.filter(|text| !text.is_empty());
+    let cursor_visible = cursor.visible && cursor_cell.is_some() && preedit.is_none();
     let cursor_span = if cursor_cell.is_some_and(|c| c.flags.contains(CellFlags::WIDE)) {
         2.0
     } else {
@@ -274,7 +277,6 @@ fn build_instances(
             } else {
                 1
             };
-            let span = f32::from(cells);
             // Soulignés et barrés : les cellules du caractère seulement (pas
             // le blanc où une icône déborde, qui a les siens).
             let width = if cell.flags.contains(CellFlags::WIDE) {
@@ -310,67 +312,22 @@ fn build_instances(
                 bold: cell.flags.contains(CellFlags::BOLD),
                 italic: cell.flags.contains(CellFlags::ITALIC),
             };
-            // Cadres, blocs et Powerline : dessinés par nous, un seul masque
-            // quel que soit le style (jamais penché ni épaissi).
-            let drawn = procedural::draws(cell.ch);
-            let (key, kind) = if drawn {
-                (
-                    GlyphKey {
-                        ch: cell.ch,
-                        style: GlyphStyle::default(),
-                        span: 1,
-                    },
-                    KIND_MASK,
-                )
-            } else {
-                (
-                    GlyphKey {
-                        ch: cell.ch,
-                        style,
-                        span: cells,
-                    },
-                    KIND_GLYPH,
-                )
-            };
-            let (lookup, in_color) = if drawn {
-                atlas.get_or_insert(key, || procedural::mask(cell.ch, &m))
-            } else {
-                atlas.get_or_insert(key, || raster(cell.ch, style, cells))
-            };
-            // En couleur : ni teinte ni opacité (sous le curseur bloc aussi).
-            let (kind, fg) = if in_color {
-                (KIND_COLOR, [1.0; 4])
-            } else {
-                (kind, fg)
-            };
-            let slot = match lookup {
-                Lookup::Found(Some(slot)) => slot,
-                // Atlas plein : ce glyphe reste sans dessin, le reste suit.
-                Lookup::Found(None) | Lookup::Full => continue,
-                Lookup::Grown => return Err(AtlasChanged),
-            };
-            // Le glyphe, découpé au rectangle de sa cellule (deux pour un
-            // caractère large). Voulu : ce qui dépasse à droite (pente de
-            // l'italique, épaississement du gras) ou à gauche est coupé,
-            // pour qu'une cellule ne déborde jamais sur sa voisine, qui
-            // peut être redessinée sans elle.
-            let gx = x0 + slot.left as f32;
-            let gy = y0 + m.baseline - slot.top as f32;
-            let left = gx.max(x0);
-            let top = gy.max(y0);
-            let right = (gx + slot.width as f32).min(x0 + m.width * span);
-            let bottom = (gy + slot.height as f32).min(y0 + m.height);
-            if right <= left || bottom <= top {
+            let Some(quad) = glyph(
+                GlyphAt {
+                    ch: cell.ch,
+                    style,
+                    cells,
+                    origin: [x0, y0],
+                    fg,
+                },
+                &m,
+                atlas,
+                raster,
+            )?
+            else {
                 continue;
-            }
-            let quad = Instance {
-                pos: [left, top],
-                size: [right - left, bottom - top],
-                uv: [slot.x as f32 + (left - gx), slot.y as f32 + (top - gy)],
-                color: fg,
-                kind,
             };
-            if under_block && kind != KIND_COLOR {
+            if under_block && quad.kind != KIND_COLOR {
                 patches.push((
                     out.len(),
                     quad,
@@ -422,7 +379,144 @@ fn build_instances(
             out.push(on);
         }
     }
+    if let (Some(text), Some(_)) = (preedit, cursor_cell) {
+        let origin = [cell_x(cursor.col), cell_y(cursor.row)];
+        push_preedit(
+            text,
+            origin,
+            size.cols - cursor.col,
+            frame,
+            atlas,
+            raster,
+            out,
+        )?;
+    }
     Ok(())
+}
+
+/// Le texte en composition à partir de `origin`, sur au plus `room`
+/// cellules (s'arrête au premier caractère qui ne tient plus) : le fond,
+/// les glyphes à leur largeur, un souligné.
+fn push_preedit(
+    text: &str,
+    origin: [f32; 2],
+    room: u16,
+    frame: &Frame<'_>,
+    atlas: &mut Atlases,
+    raster: &mut dyn FnMut(char, GlyphStyle, u8) -> Option<RasterGlyph>,
+    out: &mut Vec<Instance>,
+) -> Result<(), AtlasChanged> {
+    let m = frame.metrics;
+    let fg = frame
+        .palette
+        .cell_colors(&application::grid::Cell::default())
+        .0;
+    let background = out.len();
+    out.push(solid(origin, [0.0, m.height], frame.palette.background()));
+    let mut used: u16 = 0;
+    for ch in text.chars() {
+        let cells = cell_width(ch);
+        if used + u16::from(cells) > room {
+            break;
+        }
+        let at = GlyphAt {
+            ch,
+            style: GlyphStyle::default(),
+            cells,
+            origin: [origin[0] + f32::from(used) * m.width, origin[1]],
+            fg,
+        };
+        if let Some(quad) = glyph(at, &m, atlas, raster)? {
+            out.push(quad);
+        }
+        used += u16::from(cells);
+    }
+    let width = f32::from(used) * m.width;
+    out[background].size[0] = width;
+    out.push(solid(
+        [origin[0], origin[1] + m.underline],
+        [width, m.stroke],
+        fg,
+    ));
+    Ok(())
+}
+
+/// Un glyphe à dessiner : son caractère, son style, les cellules qu'il
+/// peut occuper, le coin haut gauche de sa première cellule, sa couleur.
+struct GlyphAt {
+    ch: char,
+    style: GlyphStyle,
+    cells: u8,
+    origin: [f32; 2],
+    fg: [f32; 4],
+}
+
+/// Le quad d'un glyphe (rangé dans l'atlas au besoin), ou `None` s'il n'y
+/// a rien à dessiner (atlas plein, glyphe vide ou hors de ses cellules).
+fn glyph(
+    at: GlyphAt,
+    m: &CellMetrics,
+    atlas: &mut Atlases,
+    raster: &mut dyn FnMut(char, GlyphStyle, u8) -> Option<RasterGlyph>,
+) -> Result<Option<Instance>, AtlasChanged> {
+    let GlyphAt {
+        ch,
+        style,
+        cells,
+        origin: [x0, y0],
+        fg,
+    } = at;
+    // Cadres, blocs et Powerline : dessinés par nous, un seul masque
+    // quel que soit le style (jamais penché ni épaissi).
+    let drawn = procedural::draws(ch);
+    let (lookup, in_color) = if drawn {
+        let key = GlyphKey {
+            ch,
+            style: GlyphStyle::default(),
+            span: 1,
+        };
+        atlas.get_or_insert(key, || procedural::mask(ch, m))
+    } else {
+        let key = GlyphKey {
+            ch,
+            style,
+            span: cells,
+        };
+        atlas.get_or_insert(key, || raster(ch, style, cells))
+    };
+    // En couleur : ni teinte ni opacité (sous le curseur bloc aussi).
+    let (kind, color) = match (in_color, drawn) {
+        (true, _) => (KIND_COLOR, [1.0; 4]),
+        (false, true) => (KIND_MASK, fg),
+        (false, false) => (KIND_GLYPH, fg),
+    };
+    let slot = match lookup {
+        Lookup::Found(Some(slot)) => slot,
+        // Atlas plein : ce glyphe reste sans dessin, le reste suit.
+        Lookup::Found(None) | Lookup::Full => return Ok(None),
+        Lookup::Grown => return Err(AtlasChanged),
+    };
+    // Le glyphe, découpé au rectangle de sa cellule (deux pour un
+    // caractère large). Voulu : ce qui dépasse à droite (pente de
+    // l'italique, épaississement du gras) ou à gauche est coupé,
+    // pour qu'une cellule ne déborde jamais sur sa voisine, qui
+    // peut être redessinée sans elle.
+    let gx = x0 + slot.left as f32;
+    let gy = y0 + m.baseline - slot.top as f32;
+    let left = gx.max(x0);
+    let top = gy.max(y0);
+    let right = (gx + slot.width as f32).min(x0 + m.width * f32::from(cells));
+    let bottom = (gy + slot.height as f32).min(y0 + m.height);
+    if right <= left || bottom <= top {
+        return Ok(None);
+    }
+    Ok(Some(Instance {
+        pos: [left, top],
+        size: [right - left, bottom - top],
+        uv: [slot.x as f32 + (left - gx), slot.y as f32 + (top - gy)],
+        color,
+        kind,
+    }))
 }
 
 /// Un quad éteint : à la même place, sans surface.
@@ -516,6 +610,15 @@ mod tests {
     /// Les quads (avec leurs retouches du curseur), fenêtre avec ou sans
     /// focus, à l'échelle `scale`.
     fn build_quads(grid: &GridBuffer, focused: bool, scale: f32) -> (Quads, Atlases) {
+        build_full(grid, focused, scale, None)
+    }
+
+    fn build_full(
+        grid: &GridBuffer,
+        focused: bool,
+        scale: f32,
+        preedit: Option<&str>,
+    ) -> (Quads, Atlases) {
         let mut atlas = atlases(512, 512);
         let mut quads = Quads::default();
         let frame = Frame {
@@ -524,6 +627,7 @@ mod tests {
             palette: &TermPalette::new(&Theme::unicorns()),
             focused,
             scale,
+            preedit,
         };
         quads
             .build(grid, &frame, &mut atlas, &mut fake)
@@ -876,6 +980,7 @@ mod tests {
             palette: &palette,
             focused: true,
             scale: 1.0,
+            preedit: None,
         };
         let mut atlas = atlases(32, 64);
         let calls = std::cell::Cell::new(0_u32);
@@ -918,6 +1023,7 @@ mod tests {
             palette: &palette,
             focused: true,
             scale: 1.0,
+            preedit: None,
         };
         let mut atlas = atlases(512, 512);
         let mut quads = Quads::default();
@@ -997,6 +1103,7 @@ mod tests {
             palette: &palette,
             focused: true,
             scale: 1.0,
+            preedit: None,
         };
         let mut atlas = atlases(512, 512);
         let mut asked = Vec::new();
@@ -1106,5 +1213,52 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2);
         assert!(lines.iter().all(|l| l.size[0] == M.width), "{lines:?}");
+    }
+
+    /// Le texte en composition de l'IME : au curseur, par-dessus la
+    /// grille (fond, glyphes à leur largeur, souligné), le curseur caché.
+    #[test]
+    fn la_composition_est_dessinee_au_curseur_par_dessus_la_grille() {
+        let g = with_cursor(grid(6, 1, "abcdef"), 1, CursorShape::Block);
+        let (plain, _) = build_full(&g, true, 1.0, None);
+        let (quads, _) = build_full(&g, true, 1.0, Some("にa"));
+        let out = quads.as_slice();
+        assert!(cursor_quads(out).is_empty(), "curseur caché");
+        assert_eq!(quads.cursor_patches(false).count(), 0);
+        let palette = TermPalette::new(&Theme::unicorns());
+        // Après les quads de la grille (sans curseur).
+        let mut hidden = g.clone();
+        hidden.cursor.visible = false;
+        let grid_part = build(&hidden);
+        assert_eq!(&out[..grid_part.len()], &grid_part[..]);
+        assert_ne!(out.len(), plain.as_slice().len());
+        let over = &out[grid_part.len()..];
+        // Le fond sur trois cellules (に en prend deux), puis les glyphes,
+        // puis le souligné.
+        assert_eq!(
+            over[0],
+            solid([15.0, 40.0], [30.0, 20.0], palette.background())
+        );
+        let glyphs: Vec<_> = over.iter().filter(|i| i.kind == KIND_GLYPH).collect();
+        assert_eq!(glyphs.len(), 2);
+        assert_eq!(glyphs[0].pos, [16.0, 43.0]);
+        assert_eq!(glyphs[1].pos, [36.0, 43.0]);
+        let fg = palette.cell_colors(&application::grid::Cell::default()).0;
+        assert!(glyphs.iter().all(|i| i.color == fg));
+        assert_eq!(
+            *over.last().expect("souligné"),
+            solid([15.0, 40.0 + M.underline], [30.0, M.stroke], fg)
+        );
+    }
+
+    #[test]
+    fn la_composition_s_arrete_au_bord_droit() {
+        let g = with_cursor(grid(4, 1, ""), 1, CursorShape::Block);
+        let (quads, _) = build_full(&g, true, 1.0, Some("ab漢"));
+        let out = quads.as_slice();
+        let palette = TermPalette::new(&Theme::unicorns());
+        // « a », « b » tiennent (colonnes 1 et 2) ; 漢 en demanderait deux.
+        assert_eq!(kinds(out, KIND_GLYPH).len(), 2);
+        assert!(out.contains(&solid([15.0, 40.0], [20.0, 20.0], palette.background())));
     }
 }

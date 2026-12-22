@@ -17,7 +17,7 @@ use domain::vt::{KeyInput, MouseButton};
 use egui::{ViewportEvent, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, KeyEvent, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::monitor::MonitorHandle;
@@ -32,6 +32,7 @@ use crate::font::{
 };
 use crate::gpu::{Acquired, Gpu};
 use crate::grid_renderer::{AtlasFrame, GridRenderer};
+use crate::ime::{ImeOutcome, ImeState};
 use crate::instances::{Frame, Quads};
 use crate::keymap::{self, KeyParts, Route};
 use crate::mouse::{
@@ -186,6 +187,8 @@ struct Running {
     /// La fenêtre a le focus (dernier `Focused`) : sans, le curseur est
     /// un contour et ne clignote pas.
     focused: bool,
+    /// La composition en cours de l'IME.
+    ime: ImeState,
     /// La dernière frappe ou sortie : le clignotement repart allumé.
     last_activity: Instant,
     /// Le curseur tel qu'il est dans le tampon du GPU (allumé ou éteint
@@ -356,14 +359,25 @@ impl ApplicationHandler<UserEvent> for App {
             } => {
                 // Synthétiques : les touches déjà enfoncées quand la fenêtre
                 // prend le focus (elles seraient tapées une seconde fois).
-                if !is_synthetic && running.key(key) {
+                // Pendant une composition, les touches sont à l'IME.
+                if !is_synthetic && running.ime.passes_keys() && running.key(key) {
                     running.request_repaint(&mut self.next_repaint);
                 }
                 return;
             }
             WindowEvent::Ime(ime) => {
-                if let Ime::Commit(text) = ime {
-                    running.pane.text(text);
+                match running.ime.on_event(ime) {
+                    ImeOutcome::Nothing => {}
+                    ImeOutcome::Redraw => {
+                        running.quads_stale = true;
+                        running.request_repaint(&mut self.next_repaint);
+                    }
+                    ImeOutcome::Commit(text) => {
+                        running.last_activity = Instant::now();
+                        running.pane.text(&text);
+                        running.quads_stale = true;
+                        running.request_repaint(&mut self.next_repaint);
+                    }
                 }
                 return;
             }
@@ -392,6 +406,11 @@ impl ApplicationHandler<UserEvent> for App {
                 if !focused {
                     let commands = running.pointer.cancel();
                     running.run_mouse(commands);
+                    // La composition est abandonnée (le clavier n'est jamais
+                    // laissé avalé).
+                    if running.ime.focus_lost() {
+                        running.quads_stale = true;
+                    }
                 }
                 running.pane.focus_changed(*focused);
                 log::debug!("focus : {focused}");
@@ -682,6 +701,7 @@ impl Running {
             pixels_per_point,
             modifiers: ModifiersState::empty(),
             focused: false,
+            ime: ImeState::default(),
             last_activity: Instant::now(),
             cursor_lit: true,
             session_stale: true,
@@ -1020,7 +1040,8 @@ impl Running {
     fn next_blink(&self) -> Option<Instant> {
         let cursor = self.grid.cursor;
         // `is_minimized` en dernier : un appel au système.
-        let blinking = blinks(cursor.blinking, cursor.visible, self.focused, false)
+        let visible = cursor.visible && self.ime.preedit().is_none();
+        let blinking = blinks(cursor.blinking, visible, self.focused, false)
             && self.window.is_minimized() != Some(true);
         blinking.then(|| blink_phase(Instant::now(), self.last_activity).1)
     }
@@ -1443,6 +1464,7 @@ impl Running {
                 palette: &self.palette,
                 focused: self.focused,
                 scale: pixels_per_point,
+                preedit: self.ime.preedit(),
             };
             let rasterizer = &mut self.rasterizer;
             let mut raster = |ch, style, span| rasterizer.rasterize(ch, style, span);
