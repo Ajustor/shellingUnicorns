@@ -17,9 +17,8 @@ use domain::vt::{KeyInput, MouseButton};
 use egui::{ViewportEvent, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, KeyEvent, Modifiers, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::ModifiersState;
 use winit::monitor::MonitorHandle;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
@@ -183,7 +182,7 @@ struct Running {
     /// Les pixels par point de la dernière image.
     pixels_per_point: f32,
     /// Les modificateurs du dernier `ModifiersChanged`.
-    modifiers: ModifiersState,
+    modifiers: Modifiers,
     /// La fenêtre a le focus (dernier `Focused`) : sans, le curseur est
     /// un contour et ne clignote pas.
     focused: bool,
@@ -381,7 +380,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
-            WindowEvent::ModifiersChanged(modifiers) => running.modifiers = modifiers.state(),
+            WindowEvent::ModifiersChanged(modifiers) => running.modifiers = *modifiers,
             // La souris sur la grille va au terminal ; ailleurs (barre de
             // titre, bords, bandes), à egui.
             WindowEvent::CursorMoved { position, .. } => {
@@ -699,7 +698,7 @@ impl Running {
             font_notches: NotchAccumulator::default(),
             cursor_px: None,
             pixels_per_point,
-            modifiers: ModifiersState::empty(),
+            modifiers: Modifiers::default(),
             focused: false,
             ime: ImeState::default(),
             last_activity: Instant::now(),
@@ -1066,9 +1065,18 @@ impl Running {
             pressed: event.state == ElementState::Pressed,
             location: event.location,
         };
-        let Some(input) = keymap::to_input(&parts, self.modifiers, cfg!(windows)) else {
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let Some(mut input) = keymap::to_input(&parts, self.modifiers.state(), cfg!(windows)) else {
             return false;
         };
+        // macOS : Option du côté non réglé compose, sans Alt.
+        #[cfg(target_os = "macos")]
+        keymap::apply_option_side(
+            &mut input,
+            self.config.option_as_alt,
+            self.modifiers.lalt_state(),
+            self.modifiers.ralt_state(),
+        );
         let pane = &self.pane;
         let has_selection = || pane.has_selection();
         match keymap::route(&self.keys, &input, keymap::implemented, has_selection) {
@@ -1132,7 +1140,7 @@ impl Running {
         };
         let held = self.pointer.is_held();
         if held || self.over_grid(&geometry, pos) {
-            let mods = keymap::mods(self.modifiers);
+            let mods = keymap::mods(self.modifiers.state());
             let commands = self
                 .pointer
                 .moved(geometry.cell_at(pos), mods, self.pane.modes());
@@ -1154,7 +1162,7 @@ impl Running {
             return false;
         };
         let at = geometry.cell_at(pos);
-        let mods = keymap::mods(self.modifiers);
+        let mods = keymap::mods(self.modifiers.state());
         let commands = match state {
             ElementState::Pressed if self.pointer.is_held() || self.over_grid(&geometry, pos) => {
                 self.pointer
@@ -1187,7 +1195,7 @@ impl Running {
             MouseScrollDelta::LineDelta(_, y) => WheelDelta::Lines(y),
             MouseScrollDelta::PixelDelta(p) => WheelDelta::Pixels(p.y as f32),
         };
-        let mods = keymap::mods(self.modifiers);
+        let mods = keymap::mods(self.modifiers.state());
         let outcome = route_wheel(
             delta,
             mods,

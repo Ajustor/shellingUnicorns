@@ -7,10 +7,12 @@
 //! touche physique : Ctrl+C en cyrillique envoie bien `^C`.
 
 use domain::keys::{
-    Action, Key as DomainKey, KeyBindings, KeyChord, Mods, NamedKey as DomainNamed,
+    Action, Key as DomainKey, KeyBindings, KeyChord, Mods, NamedKey as DomainNamed, OptionAsAlt,
 };
 use domain::vt::KeyInput;
-use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{
+    Key, KeyCode, KeyLocation, ModifiersKeyState, ModifiersState, NamedKey, PhysicalKey,
+};
 
 /// Les morceaux d'un `KeyEvent` de winit dont la traduction a besoin (un
 /// `KeyEvent` ne se construit pas hors de winit, ces morceaux si).
@@ -136,6 +138,26 @@ pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState, altgr: bool) -> Opt
         altgr,
         keypad: parts.location == KeyLocation::Numpad,
     })
+}
+
+/// macOS : Option pressée d'un côté que `option_as_alt` ne règle pas
+/// compose un caractère ; elle n'ajoute alors pas Alt (`ESC`). Côtés
+/// inconnus du système : rien ne change.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn apply_option_side(
+    input: &mut KeyInput,
+    option: OptionAsAlt,
+    left: ModifiersKeyState,
+    right: ModifiersKeyState,
+) {
+    let known = |state| state != ModifiersKeyState::Unknown;
+    if !known(left) && !known(right) {
+        return;
+    }
+    let pressed = |state| state == ModifiersKeyState::Pressed;
+    if input.mods.alt && !option.alt_applies(pressed(left), pressed(right)) {
+        input.mods.alt = false;
+    }
 }
 
 /// Le caractère de la touche : le premier de `base`, en minuscule ; avec
@@ -267,7 +289,8 @@ mod tests {
     use domain::vt::{encode_key, TermModes};
     use rstest::rstest;
     use winit::keyboard::{
-        Key, KeyCode, KeyLocation, ModifiersState, NamedKey, NativeKey, PhysicalKey, SmolStr,
+        Key, KeyCode, KeyLocation, ModifiersKeyState, ModifiersState, NamedKey, NativeKey,
+        PhysicalKey, SmolStr,
     };
 
     fn ch(s: &str) -> Key {
@@ -775,5 +798,49 @@ mod tests {
             encode_key(&input, TermModes::default()),
             Some("\x1bé".as_bytes().to_vec())
         );
+    }
+
+    #[rstest]
+    #[case::gauche_reglee(
+        OptionAsAlt::Left,
+        ModifiersKeyState::Pressed,
+        ModifiersKeyState::Unknown,
+        true
+    )]
+    #[case::droite_non_reglee(
+        OptionAsAlt::Left,
+        ModifiersKeyState::Unknown,
+        ModifiersKeyState::Pressed,
+        false
+    )]
+    #[case::aucune(
+        OptionAsAlt::None,
+        ModifiersKeyState::Pressed,
+        ModifiersKeyState::Unknown,
+        false
+    )]
+    #[case::les_deux(
+        OptionAsAlt::Both,
+        ModifiersKeyState::Unknown,
+        ModifiersKeyState::Pressed,
+        true
+    )]
+    #[case::cotes_inconnus(
+        OptionAsAlt::None,
+        ModifiersKeyState::Unknown,
+        ModifiersKeyState::Unknown,
+        true
+    )]
+    fn option_n_ajoute_alt_que_du_cote_regle(
+        #[case] option: OptionAsAlt,
+        #[case] left: ModifiersKeyState,
+        #[case] right: ModifiersKeyState,
+        #[case] alt: bool,
+    ) {
+        let e = ch("é");
+        let mut input =
+            convert(&e, &ch("e"), KeyCode::KeyE, Some("é"), true, ALT).expect("une saisie");
+        apply_option_side(&mut input, option, left, right);
+        assert_eq!(input.mods.alt, alt);
     }
 }
