@@ -324,6 +324,26 @@ mod surveillance {
     }
 
     #[test]
+    fn une_copie_rangee_plus_bas_ne_previent_pas() {
+        let dir = temp();
+        fs::create_dir_all(dir.path().join("backup")).expect("dossier");
+        fs::create_dir_all(dir.path().join("old").join("themes")).expect("dossier");
+        let store = store(dir.path());
+        let (_watch, rx) = watch(&store);
+        fs::write(
+            dir.path().join("backup").join("config.toml"),
+            "theme = \"b\"\n",
+        )
+        .expect("écriture");
+        fs::write(
+            dir.path().join("old").join("themes").join("x.toml"),
+            "foreground = \"#ffffff\"\n",
+        )
+        .expect("écriture");
+        assert_quiet(&rx, "backup/config.toml et old/themes/x.toml");
+    }
+
+    #[test]
     fn lacher_la_garde_arrete_tout() {
         let dir = temp();
         let store = store(dir.path());

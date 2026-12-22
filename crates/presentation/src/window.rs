@@ -530,6 +530,7 @@ impl Running {
                 }
             }
         };
+        steps.mark("surveillance de la configuration");
         // Les polices du système sur un fil à part : la première image
         // n'attend pas (le repli vient après, à l'arrivée).
         let fonts_slot: Arc<OnceLock<Arc<dyn SystemFonts>>> = Arc::new(OnceLock::new());

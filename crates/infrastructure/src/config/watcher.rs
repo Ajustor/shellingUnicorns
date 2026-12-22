@@ -6,7 +6,7 @@
 //! seul se perdrait. Récursive : un dossier `themes/` créé après coup est
 //! vu sans rien ajouter.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,27 +22,27 @@ use super::store::{CONFIG_FILE, THEMES_DIR};
 /// Le délai de regroupement des événements.
 const DEBOUNCE: Duration = Duration::from_millis(200);
 
-/// L'événement compte : config.toml ou un `themes/*.toml` touché, ou le
-/// dossier themes/ créé, supprimé ou renommé (pas seulement modifié :
-/// Windows le dit modifié dès qu'un fichier y change, `notes.txt` compris).
-/// Par noms, pas par chemin entier : le système peut écrire le dossier
-/// autrement (`\\?\`, noms courts…).
-fn relevant(kind: &EventKind, path: &Path) -> bool {
+/// L'événement compte : `config.toml` à la racine, un `themes/*.toml`
+/// juste sous `themes/`, ou ce dossier créé, supprimé ou renommé (pas
+/// seulement modifié : Windows le dit modifié dès qu'un fichier y change,
+/// `notes.txt` compris). Le chemin est pris relativement à l'une des
+/// `roots` : le dossier tel que donné et tel que le système le résout (un
+/// lien, `/var` → `/private/var` sous macOS) ; hors d'elles, rien ne compte.
+fn relevant(roots: &[PathBuf], kind: &EventKind, path: &Path) -> bool {
     if matches!(kind, EventKind::Access(_)) {
         return false;
     }
-    let name = path.file_name().and_then(|name| name.to_str());
-    let parent = path
-        .parent()
-        .and_then(|parent| parent.file_name())
-        .and_then(|name| name.to_str());
-    match (name, parent) {
-        (Some(CONFIG_FILE), _) => true,
-        (Some(THEMES_DIR), _) => !matches!(
+    let Some(inside) = roots.iter().find_map(|root| path.strip_prefix(root).ok()) else {
+        return false;
+    };
+    let names: Option<Vec<&str>> = inside.iter().map(|name| name.to_str()).collect();
+    match names.as_deref() {
+        Some([CONFIG_FILE]) => true,
+        Some([THEMES_DIR]) => !matches!(
             kind,
             EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Any)
         ),
-        (Some(_), Some(THEMES_DIR)) => path.extension().is_some_and(|ext| ext == "toml"),
+        Some([THEMES_DIR, _]) => inside.extension().is_some_and(|ext| ext == "toml"),
         _ => false,
     }
 }
@@ -69,6 +69,13 @@ impl Drop for Guard {
 pub fn watch(dir: &Path, changed: Box<dyn Fn() + Send + Sync>) -> Result<Watch, ConfigError> {
     std::fs::create_dir_all(dir)
         .map_err(|error| ConfigError::Io(format!("{} : {error}", dir.display())))?;
+    // Le dossier tel que donné, et tel que le système le résout.
+    let mut roots = vec![dir.to_path_buf()];
+    if let Ok(resolved) = dir.canonicalize() {
+        if resolved != dir {
+            roots.push(resolved);
+        }
+    }
     let alive = Arc::new(AtomicBool::new(true));
     let still = Arc::clone(&alive);
     let mut debouncer =
@@ -77,9 +84,12 @@ pub fn watch(dir: &Path, changed: Box<dyn Fn() + Send + Sync>) -> Result<Watch, 
             None,
             move |result: DebounceEventResult| match result {
                 Ok(events) => {
-                    let touched = events
-                        .iter()
-                        .any(|event| event.paths.iter().any(|path| relevant(&event.kind, path)));
+                    let touched = events.iter().any(|event| {
+                        event
+                            .paths
+                            .iter()
+                            .any(|path| relevant(&roots, &event.kind, path))
+                    });
                     if touched && still.load(Ordering::SeqCst) {
                         changed();
                     }
@@ -131,11 +141,25 @@ mod tests {
     #[case(WRITE, "/c/shellingUnicorns/autre.txt", false)]
     #[case(WRITE, "/c/shellingUnicorns/themes/notes.txt", false)]
     #[case(WRITE, "/c/shellingUnicorns/sauvegarde/nuit.toml", false)]
+    // Seulement à la racine : pas une copie rangée plus bas.
+    #[case(WRITE, "/c/shellingUnicorns/backup/config.toml", false)]
+    #[case(WRITE, "/c/shellingUnicorns/old/themes/x.toml", false)]
+    #[case(CREATE, "/c/shellingUnicorns/old/themes", false)]
+    #[case(WRITE, "/c/shellingUnicorns/themes/vieux/x.toml", false)]
+    // Hors du dossier surveillé.
+    #[case(WRITE, "/c/ailleurs/config.toml", false)]
+    // Le dossier écrit autrement par le système (lien résolu) : compte.
+    #[case(WRITE, "/private/c/shellingUnicorns/config.toml", true)]
+    #[case(WRITE, "/private/c/shellingUnicorns/themes/nuit.toml", true)]
     fn seuls_config_toml_et_les_themes_comptent(
         #[case] kind: EventKind,
         #[case] path: &str,
         #[case] expected: bool,
     ) {
-        assert_eq!(relevant(&kind, &PathBuf::from(path)), expected);
+        let roots = [
+            PathBuf::from("/c/shellingUnicorns"),
+            PathBuf::from("/private/c/shellingUnicorns"),
+        ];
+        assert_eq!(relevant(&roots, &kind, &PathBuf::from(path)), expected);
     }
 }
