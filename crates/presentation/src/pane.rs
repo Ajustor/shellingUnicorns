@@ -1285,9 +1285,10 @@ mod tests {
         s.pane.set_cell_pixels(10, 21);
         s.pane.set_size(SIZE);
         s.settle();
+        // Ceux en vigueur au moment même de l'ouverture.
         assert_eq!(
-            s.factory.lock().expect("fabrique").replies(),
-            Some(&(theme, (10, 21)))
+            s.factory.lock().expect("fabrique").replies_at_open(),
+            &[Some((theme, (10, 21)))]
         );
     }
 }

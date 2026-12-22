@@ -485,6 +485,7 @@ pub struct FakeSessionFactory {
     handles: Vec<FakeSessionHandle>,
     scrollback: Option<u32>,
     replies: Option<(Theme, (u16, u16))>,
+    replies_at_open: Vec<Option<(Theme, (u16, u16))>>,
 }
 
 impl FakeSessionFactory {
@@ -507,6 +508,11 @@ impl FakeSessionFactory {
     /// `set_replies`.
     pub fn replies(&self) -> Option<&(Theme, (u16, u16))> {
         self.replies.as_ref()
+    }
+
+    /// Le thème et la taille de cellule en vigueur à chaque ouverture.
+    pub fn replies_at_open(&self) -> &[Option<(Theme, (u16, u16))>] {
+        &self.replies_at_open
     }
 }
 
@@ -535,6 +541,7 @@ impl SessionFactory for FakeSessionFactory {
             cell_pixels: None,
         }));
         self.opened.push((profile.name.clone(), size));
+        self.replies_at_open.push(self.replies.clone());
         self.handles.push(FakeSessionHandle {
             screen: Arc::clone(&screen),
             notify: Arc::clone(&notify),
