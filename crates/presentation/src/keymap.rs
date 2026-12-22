@@ -64,8 +64,8 @@ pub fn implemented(action: Action) -> bool {
         | Action::ScrollToBottom
         | Action::FontLarger
         | Action::FontSmaller
-        | Action::FontReset => true,
-        Action::OpenSettings => false,
+        | Action::FontReset
+        | Action::OpenSettings => true,
     }
 }
 
@@ -548,23 +548,28 @@ mod tests {
         );
     }
 
+    /// Au jalon 4c, OpenSettings (Ctrl+,) rejoint celles du 4a : toutes
+    /// les actions sont implémentées.
     #[test]
-    fn les_actions_du_jalon_4a_sont_implementees() {
+    fn toutes_les_actions_sont_implementees() {
         for action in Action::ALL {
-            let expected = matches!(
-                action,
-                Action::Copy
-                    | Action::Paste
-                    | Action::ScrollPageUp
-                    | Action::ScrollPageDown
-                    | Action::ScrollToTop
-                    | Action::ScrollToBottom
-                    | Action::FontLarger
-                    | Action::FontSmaller
-                    | Action::FontReset
-            );
-            assert_eq!(implemented(action), expected, "{action}");
+            assert!(implemented(action), "{action}");
         }
+    }
+
+    #[rstest]
+    #[case::windows(Platform::Windows, CTRL)]
+    #[case::linux(Platform::Linux, CTRL)]
+    #[case::macos(Platform::MacOs, LOGO)]
+    fn ctrl_virgule_ouvre_les_reglages(#[case] platform: Platform, #[case] state: ModifiersState) {
+        let bindings = KeyBindings::defaults(platform);
+        let comma = ch(",");
+        let input =
+            convert(&comma, &comma, KeyCode::Comma, Some(","), true, state).expect("une saisie");
+        assert_eq!(
+            route(&bindings, &input, implemented, || false),
+            Route::Action(Action::OpenSettings)
+        );
     }
 
     /// Ctrl+= / Ctrl+- / Ctrl+0 changent la taille de la police, aussi en
