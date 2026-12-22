@@ -137,14 +137,15 @@ fn une_touche_qui_n_envoie_rien_ne_touche_ni_a_la_vue_ni_a_la_selection() {
         at: at(0, 0),
         kind: SelectKind::Line,
     });
-    let f13 = KeyInput {
-        key: Key::Named(NamedKey::F(13)),
+    // F25 : aucune séquence (F13 en a depuis le jalon 4d).
+    let f25 = KeyInput {
+        key: Key::Named(NamedKey::F(25)),
         mods: Mods::NONE,
         text: None,
         altgr: false,
         keypad: false,
     };
-    s.session.send_key(&f13).expect("touche");
+    s.session.send_key(&f25).expect("touche");
     assert_eq!(grid(s.session.as_ref()).scroll.offset, 2);
     assert!(s.session.selection_text().is_some());
 }

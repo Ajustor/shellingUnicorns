@@ -133,6 +133,7 @@ pub(crate) fn modes<L>(term: &Term<L>) -> TermModes {
         focus_events: mode.contains(TermMode::FOCUS_IN_OUT),
         alt_screen: mode.contains(TermMode::ALT_SCREEN),
         alternate_scroll: mode.contains(TermMode::ALTERNATE_SCROLL),
+        line_feed: mode.contains(TermMode::LINE_FEED_NEW_LINE),
     }
 }
 
@@ -146,6 +147,8 @@ const ALT_SCREEN: u32 = 1 << 6;
 const ALTERNATE_SCROLL: u32 = 1 << 7;
 /// Deux bits pour le suivi de la souris.
 const MOUSE_SHIFT: u32 = 8;
+/// Après les deux bits de la souris.
+const LINE_FEED: u32 = 1 << 10;
 
 /// Les modes dans un mot, pour les publier dans un atomique.
 pub(crate) fn pack_modes(modes: TermModes) -> u32 {
@@ -158,6 +161,7 @@ pub(crate) fn pack_modes(modes: TermModes) -> u32 {
         (modes.focus_events, FOCUS_EVENTS),
         (modes.alt_screen, ALT_SCREEN),
         (modes.alternate_scroll, ALTERNATE_SCROLL),
+        (modes.line_feed, LINE_FEED),
     ];
     let mouse = match modes.mouse {
         MouseTracking::Off => 0,
@@ -189,6 +193,7 @@ pub(crate) fn unpack_modes(bits: u32) -> TermModes {
         focus_events: on(FOCUS_EVENTS),
         alt_screen: on(ALT_SCREEN),
         alternate_scroll: on(ALTERNATE_SCROLL),
+        line_feed: on(LINE_FEED),
     }
 }
 
@@ -614,6 +619,13 @@ mod tests {
     }
 
     #[test]
+    fn le_mode_lnm_se_lit() {
+        assert!(!modes(&term(10, 1, b"")).line_feed);
+        assert!(modes(&term(10, 1, b"\x1b[20h")).line_feed);
+        assert!(!modes(&term(10, 1, b"\x1b[20h\x1b[20l")).line_feed);
+    }
+
+    #[test]
     fn les_modes_tiennent_dans_un_mot() {
         let all = [
             TermModes::OFF,
@@ -635,6 +647,11 @@ mod tests {
             },
             TermModes {
                 mouse: MouseTracking::Click,
+                ..TermModes::OFF
+            },
+            TermModes {
+                line_feed: true,
+                mouse: MouseTracking::Motion,
                 ..TermModes::OFF
             },
         ];

@@ -53,6 +53,8 @@ pub struct TermModes {
     pub alt_screen: bool,
     /// 1007 : sur l'écran alternatif, la molette devient des flèches.
     pub alternate_scroll: bool,
+    /// LNM (`ESC [ 20 h`) : Entrée envoie CR LF.
+    pub line_feed: bool,
 }
 
 impl TermModes {
@@ -67,6 +69,7 @@ impl TermModes {
         focus_events: false,
         alt_screen: false,
         alternate_scroll: false,
+        line_feed: false,
     };
 }
 
@@ -115,7 +118,7 @@ pub enum WheelRoute {
 const ESC: u8 = 0x1b;
 
 /// Les octets à envoyer au shell pour `input`, ou `None` si la touche n'en
-/// produit pas (touche logo, F13 et au-delà, texte vide).
+/// produit pas (touche logo, F25 et au-delà, texte vide).
 pub fn encode_key(input: &KeyInput, modes: TermModes) -> Option<Vec<u8>> {
     if input.mods.logo {
         return None;
@@ -198,9 +201,18 @@ fn encode_named(key: NamedKey, mods: Mods, modes: TermModes) -> Option<Vec<u8>> 
             const CODES: [u8; 8] = [15, 17, 18, 19, 20, 21, 23, 24];
             tilde(CODES[usize::from(n - 5)], mods)
         }
+        // F13 à F24 : F1 à F12 avec Maj (xterm, `modifyFunctionKeys`).
+        NamedKey::F(n @ 13..=24) => {
+            let shifted = Mods {
+                shift: true,
+                ..mods
+            };
+            return encode_named(NamedKey::F(n - 12), shifted, modes);
+        }
         NamedKey::F(_) => return None,
+        NamedKey::Enter if modes.line_feed => with_alt(mods, b"\r\n"),
         NamedKey::Enter => with_alt(mods, b"\r"),
-        NamedKey::Tab if mods.shift => b"\x1b[Z".to_vec(),
+        NamedKey::Tab if mods.shift => with_alt(mods, b"\x1b[Z"),
         NamedKey::Tab => with_alt(mods, b"\t"),
         NamedKey::Escape => with_alt(mods, &[ESC]),
         NamedKey::Backspace if mods.ctrl => with_alt(mods, &[0x08]),
@@ -520,9 +532,11 @@ mod tests {
         assert_eq!(enc(named(NamedKey::Up, Mods::LOGO), NORMAL), None);
     }
 
+    /// F13 à F24 ont des séquences depuis le jalon 4d (voir
+    /// `keypad_tests::f13_a_f24`) : au-delà, rien.
     #[test]
-    fn au_dela_de_f12_rien_n_est_envoye() {
-        assert_eq!(enc(named(NamedKey::F(13), Mods::NONE), NORMAL), None);
+    fn au_dela_de_f24_rien_n_est_envoye() {
+        assert_eq!(enc(named(NamedKey::F(25), Mods::NONE), NORMAL), None);
     }
 
     #[test]
@@ -915,6 +929,58 @@ mod keypad_tests {
         assert_eq!(
             enc(ch('5', Mods::NONE, Some("5")), KEYPAD_APP),
             Some(b"5".to_vec())
+        );
+    }
+
+    /// F13 à F24 : F1 à F12 avec Maj de plus (convention de xterm par
+    /// défaut, `modifyFunctionKeys`), les autres modificateurs gardés.
+    #[rstest]
+    #[case(13, Mods::NONE, "\x1b[1;2P")]
+    #[case(14, Mods::NONE, "\x1b[1;2Q")]
+    #[case(16, Mods::NONE, "\x1b[1;2S")]
+    #[case(17, Mods::NONE, "\x1b[15;2~")]
+    #[case(20, Mods::NONE, "\x1b[19;2~")]
+    #[case(24, Mods::NONE, "\x1b[24;2~")]
+    #[case(13, Mods::CTRL, "\x1b[1;6P")]
+    #[case(24, Mods::SHIFT, "\x1b[24;2~")]
+    fn f13_a_f24(#[case] n: u8, #[case] mods: Mods, #[case] expected: &str) {
+        assert_eq!(
+            enc(named(NamedKey::F(n), mods), NORMAL),
+            Some(expected.as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn alt_maj_tab_ajoute_echap() {
+        let alt_shift = Mods {
+            alt: true,
+            shift: true,
+            ..Mods::NONE
+        };
+        assert_eq!(
+            enc(named(NamedKey::Tab, alt_shift), NORMAL),
+            Some(b"\x1b\x1b[Z".to_vec())
+        );
+    }
+
+    /// Mode LNM (`ESC [ 20 h`) : Entrée envoie CR LF.
+    #[test]
+    fn en_mode_lnm_entree_envoie_cr_lf() {
+        let lnm = TermModes {
+            line_feed: true,
+            ..TermModes::OFF
+        };
+        assert_eq!(
+            enc(named(NamedKey::Enter, Mods::NONE), lnm),
+            Some(b"\r\n".to_vec())
+        );
+        let alt = Mods {
+            alt: true,
+            ..Mods::NONE
+        };
+        assert_eq!(
+            enc(named(NamedKey::Enter, alt), lnm),
+            Some(b"\x1b\r\n".to_vec())
         );
     }
 }
