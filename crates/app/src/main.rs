@@ -4,10 +4,14 @@
 // Pas de console noire derrière la fenêtre sous Windows, en release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use domain::config::Config;
+use std::sync::Arc;
+
+use application::use_cases::load_config::LoadConfig;
 use domain::keys::Platform;
 use infrastructure::clipboard::SystemClipboard;
+use infrastructure::config::TomlConfigStore;
 use infrastructure::local_session::LocalSessionFactory;
+use infrastructure::opener::SystemOpener;
 use infrastructure::shell_detector::SystemShellDetector;
 use infrastructure::system_fonts::FontdbFonts;
 
@@ -40,16 +44,28 @@ fn main() -> anyhow::Result<()> {
     // Au niveau info : visible avec le filtre par défaut (la cible du
     // binaire est `shelling_unicorns`, pas `app`).
     log::info!("shellingUnicorns {} : démarrage", env!("CARGO_PKG_VERSION"));
-    // La configuration TOML arrive au jalon 4 : les défauts d'ici là.
-    let mut config = Config::defaults(platform());
-    // Débogage, en attendant la configuration TOML (4c) : la police
-    // principale par son nom de famille.
-    if let Ok(family) = std::env::var("SHELLING_UNICORNS_FONT") {
-        let family = family.trim();
-        if !family.is_empty() {
-            config.font_family = Some(family.to_string());
-        }
+    // config.toml (dossier de l'OS, ou SHELLING_UNICORNS_CONFIG_DIR pour
+    // les essais) : petits fichiers, lus avant la fenêtre.
+    let platform = platform();
+    let config_start = std::time::Instant::now();
+    let config_store = Arc::new(TomlConfigStore::in_config_dir(platform));
+    let loaded = LoadConfig {
+        store: config_store.as_ref(),
+        platform,
     }
+    .execute();
+    log::info!(
+        "configuration lue en {:.1} ms ({}) : {} problème(s)",
+        config_start.elapsed().as_secs_f64() * 1000.0,
+        config_store
+            .dir()
+            .map_or_else(|| "pas de dossier".into(), |dir| dir.display().to_string()),
+        loaded.issues.len()
+    );
+    for issue in &loaded.issues {
+        log::warn!("configuration : {issue}");
+    }
+    let config = loaded.config;
     let services = presentation::Services {
         sessions: Box::new(LocalSessionFactory {
             scrollback: usize::try_from(config.scrollback).unwrap_or(usize::MAX),
@@ -60,6 +76,10 @@ fn main() -> anyhow::Result<()> {
         // Appelé sur un fil à part, la fenêtre ouverte.
         fonts: Box::new(|| std::sync::Arc::new(FontdbFonts::load())),
         config,
+        config_issues: loaded.issues,
+        config_store,
+        opener: Box::new(SystemOpener { platform }),
+        platform,
         started,
         #[cfg(feature = "memstats")]
         heap: Some(heap_bytes),

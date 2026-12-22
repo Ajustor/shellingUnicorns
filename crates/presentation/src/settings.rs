@@ -1,6 +1,7 @@
 //! La configuration relue à chaud : ce qui change (effets à appliquer par
 //! la fenêtre) et le bandeau des problèmes.
 
+use application::ports::{ConfigStore, Opener};
 use domain::config::{Config, ConfigIssue};
 
 /// Ce qu'une configuration relue demande à la fenêtre. Chacun se lit dans
@@ -75,6 +76,24 @@ pub fn issues_banner(issues: &[ConfigIssue]) -> Option<String> {
             if n == 1 { "autre" } else { "autres" }
         ),
     })
+}
+
+/// Le bandeau de la configuration : l'échec de l'ouverture des réglages
+/// s'il y en a un, sinon les problèmes.
+pub fn banner(issues: &[ConfigIssue], open_error: Option<&str>) -> Option<String> {
+    match open_error {
+        Some(error) => Some(format!("Impossible d'ouvrir config.toml : {error}")),
+        None => issues_banner(issues),
+    }
+}
+
+/// Ctrl+, : écrit le modèle commenté s'il n'y a pas encore de fichier,
+/// puis l'ouvre dans l'éditeur du système. L'erreur, en texte, pour le
+/// bandeau.
+pub fn open_settings(store: &dyn ConfigStore, opener: &dyn Opener) -> Result<(), String> {
+    let path = store.ensure_template().map_err(|error| error.to_string())?;
+    log::info!("réglages : ouverture de {}", path.display());
+    opener.open(&path).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -198,5 +217,58 @@ mod tests {
                 "config.toml : 2 problèmes — fonte : ligne 2 : clé inconnue, ignorée (et 1 autre)"
             )
         );
+    }
+
+    #[test]
+    fn une_ouverture_ratee_passe_avant_les_problemes() {
+        let issues = [ConfigIssue::new("fonte", "ligne 2 : clé inconnue, ignorée")];
+        assert_eq!(
+            banner(&issues, Some("refusé")).as_deref(),
+            Some("Impossible d'ouvrir config.toml : refusé")
+        );
+        assert_eq!(banner(&issues, None), issues_banner(&issues));
+        assert_eq!(banner(&[], None), None);
+    }
+
+    mod ouverture {
+        use super::*;
+        use application::errors::ConfigError;
+        use application::fakes::{FakeConfigStore, FakeOpener};
+        use std::path::PathBuf;
+
+        #[test]
+        fn le_modele_est_ecrit_puis_ouvert() {
+            let mut store = FakeConfigStore::new(Ok(None));
+            store.path = Some(PathBuf::from("/c/config.toml"));
+            let opener = FakeOpener::default();
+            assert_eq!(open_settings(&store, &opener), Ok(()));
+            assert_eq!(store.templates(), 1);
+            assert_eq!(opener.opened(), vec![PathBuf::from("/c/config.toml")]);
+        }
+
+        #[test]
+        fn sans_modele_rien_n_est_ouvert() {
+            let store = FakeConfigStore::new(Ok(None));
+            let opener = FakeOpener::default();
+            assert_eq!(
+                open_settings(&store, &opener),
+                Err(ConfigError::Io("pas de dossier de configuration".into()).to_string())
+            );
+            assert!(opener.opened().is_empty());
+        }
+
+        #[test]
+        fn un_refus_de_l_ouvreur_est_rendu() {
+            let mut store = FakeConfigStore::new(Ok(None));
+            store.path = Some(PathBuf::from("/c/config.toml"));
+            let opener = FakeOpener {
+                refuse: true,
+                ..FakeOpener::default()
+            };
+            assert_eq!(
+                open_settings(&store, &opener),
+                Err("impossible d'ouvrir le fichier : refusé".to_string())
+            );
+        }
     }
 }

@@ -29,6 +29,18 @@ pub struct ChromeState {
     pub info: Option<String>,
     /// L'étiquette de l'historique quand la vue est remontée.
     pub scroll: Option<String>,
+    /// Bande de la configuration (problèmes, ouverture ratée), avec le
+    /// bouton « Ouvrir ».
+    pub config: Option<String>,
+}
+
+/// Ce que l'interface rend à la fenêtre.
+#[derive(Debug, Clone, Copy)]
+pub struct ChromeOutput {
+    /// La zone de la grille, en points.
+    pub grid: egui::Rect,
+    /// Le bouton « Ouvrir » de la bande de la configuration a été cliqué.
+    pub open_settings: bool,
 }
 
 impl ChromeState {
@@ -45,7 +57,14 @@ impl ChromeState {
             warning: warning_text(state, cfg!(windows)),
             info: missing_preferred.map(|missing| missing_text(missing, profile)),
             scroll: None,
+            config: None,
         }
+    }
+
+    /// Avec la bande de la configuration.
+    pub fn with_config(mut self, config: Option<String>) -> Self {
+        self.config = config;
+        self
     }
 
     /// Avec l'étiquette de l'historique (vue remontée).
@@ -161,9 +180,32 @@ fn band(ui: &mut egui::Ui, id: &str, text: &str, color: egui::Color32) {
         });
 }
 
-/// Dessine une image de l'interface et rend le rectangle de la zone de la
-/// grille, en points.
-pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> egui::Rect {
+/// La bande de la configuration, couleur d'avertissement, avec le bouton
+/// « Ouvrir » (config.toml dans l'éditeur). Rend `true` s'il est cliqué.
+fn config_band(ui: &mut egui::Ui, text: &str) -> bool {
+    let p = Palette::of(ui);
+    egui::Panel::bottom("config band".to_string())
+        .frame(
+            egui::Frame::NONE
+                .fill(p.panel)
+                .inner_margin(egui::Margin::symmetric(12, 6)),
+        )
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let clicked = ui.button("Ouvrir").clicked();
+                let color = unicorns_ui::kit::readable(ui, p.warning);
+                ui.label(RichText::new(text).color(color).strong());
+                clicked
+            })
+            .inner
+        })
+        .inner
+}
+
+/// Dessine une image de l'interface et rend la zone de la grille (en
+/// points) et ce que l'utilisateur a demandé.
+pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> ChromeOutput {
     let p = Palette::of(ui);
     egui::Panel::top("title bar")
         .frame(egui::Frame::NONE)
@@ -180,6 +222,10 @@ pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> egui::Rect {
     if let Some(info) = &state.info {
         band(ui, "info band", info, p.accent);
     }
+    let open_settings = state
+        .config
+        .as_deref()
+        .is_some_and(|text| config_band(ui, text));
     let grid = egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ui, |ui| ui.max_rect())
@@ -204,7 +250,10 @@ pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> egui::Rect {
     }
     // En dernier : les bords passent au-dessus du reste de l'interface.
     unicorns_ui::window::resize_edges(ui.ctx());
-    grid
+    ChromeOutput {
+        grid,
+        open_settings,
+    }
 }
 
 #[cfg(test)]
@@ -333,5 +382,19 @@ mod tests {
             .as_deref(),
             Some("↑ 1\u{a0}000\u{a0}000 / 1\u{a0}000\u{a0}000")
         );
+    }
+
+    #[test]
+    fn la_bande_de_la_configuration() {
+        let state = ChromeState::new(None, &PaneState::Running, None, None);
+        assert_eq!(state.config, None);
+        let state = state.with_config(Some("config.toml : fonte : ligne 2 : clé inconnue".into()));
+        assert_eq!(
+            state.config.as_deref(),
+            Some("config.toml : fonte : ligne 2 : clé inconnue")
+        );
+        // Les autres bandes n'en changent pas.
+        assert_eq!(state.warning, None);
+        assert_eq!(state.info, None);
     }
 }
