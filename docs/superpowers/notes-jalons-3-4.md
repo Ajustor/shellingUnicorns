@@ -120,6 +120,35 @@ Relevé à la revue du 3b.
     sous Unix, un fichier tronqué pendant la projection donne un SIGBUS.
     « Sans unsafe dans nos crates » ne veut pas dire sans risque.
 
+## Mémoire (relevé au 4b, 22/12/2026)
+
+Release, Radeon 780M (GPU intégré), fenêtre par défaut, invite affichée,
+mesure à 12 s (`Get-Process` : WS / privé). Le tas Rust vient de la
+feature `memstats` de l'app (`cap`, allocateur compté).
+
+- Tas Rust : 5,4 Mo à la première image, 5,7 Mo à l'invite (dont l'index
+  de couverture des polices : 103 000 plages, 807 Kio). Le reste est au
+  pilote et au runtime GPU.
+- Avant : Vulkan 305 / 282 Mo, DX12 334 / 311, GL 130–149 / 138–146.
+- Les blocs de mémoire GPU de wgpu (préréglage `Performance` : 128 à
+  256 Mo) sont, sur un GPU intégré, de la mémoire privée du processus.
+  `MemoryHints::MemoryUsage` (8 à 64 Mo) : Vulkan 120 / 102 Mo, DX12
+  154 / 134 Mo, soit ≈ 180 Mo de moins. Adopté.
+- `Manual` à 4–16 Mo : encore ≈ 5 Mo de moins ; pas retenu (au plancher
+  de gpu-allocator, gain faible).
+- Historique 10 000 lignes contre 0 : aucune différence à l'invite
+  (alacritty alloue au fil de l'eau).
+- `WGPU_VALIDATION=1` en release : aucune différence (pas de couches de
+  validation installées) ; l'instance est maintenant explicitement sans
+  drapeaux en release.
+- Reste ≈ 95 Mo privés sous Vulkan : pilote AMD (compilateur de shaders,
+  tampons de commandes), runtime Vulkan, chaîne d'échange. Pistes, non
+  faites : chaîne d'échange `Fifo` à 2 images au lieu de `Mailbox` (à
+  mesurer, quelques Mo à la taille de la fenêtre) ; GL par défaut sur les
+  GPU intégrés (≈ 140 Mo mais démarrage et pilotes moins sûrs) ; viser
+  < 50 Mo demande sans doute un autre backend que Vulkan/DX12 ou un
+  pilote plus sobre, à rediscuter avec le brief.
+
 ## Branchement (jalon 3c)
 
 Relevé à la revue du 3a, à traiter en branchant clavier, fenêtre et session.
