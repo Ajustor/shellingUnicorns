@@ -302,12 +302,29 @@ Relevé à la revue du 4a (pour plus tard) :
   change de police (éclair). Pas corrigé : résoudre la famille seule
   (base fontdb sans l'index) ne gagnerait que ≈ 10 %. Piste : un fil qui
   ne cherche que cette famille, avec un événement dédié, avant l'index.
-- Une erreur de syntaxe enregistrée pendant que l'app tourne remet tous
-  les réglages aux défauts jusqu'à la correction (le bandeau donne la
-  ligne). Garder la dernière configuration valide serait plus doux.
-- Les problèmes de `[keys]` portent la ligne de la table, pas celle de
-  l'action fautive (les problèmes des raccourcis sont rangés sous `keys`).
+- Corrigé à la revue du 4c : un config.toml illisible relu à chaud
+  (syntaxe, fichier verrouillé) garde les réglages en cours ; les
+  problèmes de `[keys]` portent la ligne de l'action fautive.
 - Réponses OSC 4/10/11/12 : les couleurs du thème, pas celles qu'un
   programme a changées par OSC (l'écouteur ne lit pas le `Term`).
+- macOS : avec `option_as_alt = "none"`, Option seule est encore envoyée
+  comme Alt (ESC devant) par notre encodage : il faudrait savoir quel côté
+  est pressé (winit le donne par `KeyLocation`) pour n'envoyer Alt que du
+  côté réglé. À vérifier sur un Mac.
+- Surveillance : si le dossier de configuration est supprimé pendant que
+  l'app tourne, la surveillance n'est pas réarmée quand il revient
+  (relancer l'app).
+- Pas de taille maximale pour config.toml et les thèmes (un fichier énorme
+  est lu en entier), et tous les thèmes sont lus à chaque relecture ; on
+  pourrait ne lire que celui choisi.
+- `close_on_exit` changé à chaud ne vaut pas pour un panneau déjà terminé
+  (la politique s'applique au moment de la fin ; commentaire corrigé).
+- Couleurs changées par un programme (OSC 4/10/11 en écriture) : ni
+  affichées, ni rapportées (les réponses donnent celles du thème).
+- Message des nombres : un nombre que Rust ne relit pas (entier hors
+  d'i64, `1_000.5`…) donne « nombre attendu, nombre trouvé » ; à préciser.
+- Couverture des polices : les sous-tables Unicode sont maintenant
+  additionnées, format 13 (plusieurs codes vers un glyphe, polices
+  « dernier recours ») compris : une telle police couvrirait tout.
 - Fenêtre de réglages graphique (unicorns-ui) : plus tard. Profils
   multiples : v0.2.

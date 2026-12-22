@@ -144,7 +144,9 @@ impl Pane {
         }
     }
 
-    /// Ce que fait la fin du processus, dès maintenant.
+    /// Ce que fera la fin du processus en cours et des suivants. Un
+    /// processus déjà terminé n'est pas rejugé : le panneau garde sa bande
+    /// de fin (la politique ne s'applique qu'au moment de la fin).
     pub fn set_close_on_exit(&mut self, policy: CloseOnExit) {
         self.close_on_exit = policy;
     }
