@@ -928,12 +928,17 @@ mod tests {
         String::from_utf8(bytes).expect("utf-8")
     }
 
+    /// Fond, texte, curseur et rouge (ANSI 1) différents d'Unicorns : une
+    /// réponse juste prouve que le thème réglé sert.
     fn nuit() -> Theme {
+        let mut ansi = Theme::unicorns().ansi;
+        ansi[1] = Rgb::hex(0xaa0011);
         Theme {
             name: "Nuit".into(),
             foreground: Rgb::hex(0xece7ff),
             background: Rgb::hex(0x101820),
             cursor: Rgb::hex(0x5adcff),
+            ansi,
             ..Theme::unicorns()
         }
     }
@@ -943,7 +948,7 @@ mod tests {
     #[case::avant_plan(b"\x1b]10;?\x07", "\x1b]10;rgb:ecec/e7e7/ffff\x07")]
     #[case::curseur(b"\x1b]12;?\x07", "\x1b]12;rgb:5a5a/dcdc/ffff\x07")]
     #[case::fond_termine_par_st(b"\x1b]11;?\x1b\\", "\x1b]11;rgb:1010/1818/2020\x1b\\")]
-    #[case::ansi_1(b"\x1b]4;1;?\x07", "\x1b]4;1;rgb:f2f2/8b8b/8282\x07")]
+    #[case::ansi_1(b"\x1b]4;1;?\x07", "\x1b]4;1;rgb:aaaa/0000/1111\x07")]
     #[case::cube_196(b"\x1b]4;196;?\x07", "\x1b]4;196;rgb:ffff/0000/0000\x07")]
     fn les_demandes_de_couleur_recoivent_celles_du_theme(
         #[case] query: &[u8],
