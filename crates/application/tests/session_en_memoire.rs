@@ -94,6 +94,7 @@ fn une_touche_et_la_fermeture_passent_par_la_session() {
         key: Key::Char(c),
         mods: Mods::NONE,
         text: Some(c.to_string()),
+        altgr: false,
     };
     session.send_key(&key('o')).expect("touche");
     session.send_key(&key('k')).expect("touche");

@@ -82,8 +82,10 @@ pub fn mods(state: ModifiersState) -> Mods {
 /// La saisie d'une touche pressée (ou répétée), ou `None` si elle n'en
 /// produit pas : touche relâchée, touche morte, modificateur seul, touche
 /// en cours de composition par l'IME (`Process`), touche sans nom ni texte.
-/// `state` : les modificateurs du dernier `ModifiersChanged`.
-pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState) -> Option<KeyInput> {
+/// `state` : les modificateurs du dernier `ModifiersChanged`. `altgr` :
+/// Ctrl+Alt peut être AltGr (vrai sous Windows seulement, voir
+/// [`KeyInput::altgr`]).
+pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState, altgr: bool) -> Option<KeyInput> {
     if !parts.pressed {
         return None;
     }
@@ -109,7 +111,12 @@ pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState) -> Option<KeyInput>
         DomainKey::Named(_) => None,
         DomainKey::Char(_) => parts.text.map(str::to_string),
     };
-    Some(KeyInput { key, mods, text })
+    Some(KeyInput {
+        key,
+        mods,
+        text,
+        altgr,
+    })
 }
 
 /// Le caractère de la touche : le premier de `base`, en minuscule ; avec
@@ -250,6 +257,7 @@ mod tests {
             key,
             mods,
             text: text.map(str::to_string),
+            altgr: true,
         })
     }
 
@@ -268,7 +276,7 @@ mod tests {
             text,
             pressed,
         };
-        to_input(&parts, state)
+        to_input(&parts, state, true)
     }
 
     #[rstest]
@@ -486,6 +494,7 @@ mod tests {
             key,
             mods,
             text: None,
+            altgr: true,
         }
     }
 
@@ -594,6 +603,24 @@ mod tests {
         assert_eq!(
             encode_key(&input, TermModes::default()),
             Some("€".as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn hors_windows_ctrl_alt_e_reste_ctrl_alt() {
+        let (logical, without) = (ch("€"), ch("e"));
+        let parts = KeyParts {
+            logical: &logical,
+            without_modifiers: &without,
+            physical: PhysicalKey::Code(KeyCode::KeyE),
+            text: Some("€"),
+            pressed: true,
+        };
+        let input = to_input(&parts, CTRL_ALT, false).expect("une saisie");
+        assert!(!input.altgr);
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some(vec![0x1b, 0x05])
         );
     }
 }

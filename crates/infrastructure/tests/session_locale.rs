@@ -88,6 +88,7 @@ fn on_tape_une_commande_on_redimensionne_puis_on_quitte() {
                 key: Key::Char(c),
                 mods: Mods::NONE,
                 text: Some(c.to_string()),
+                altgr: false,
             };
             session.send_key(&input).expect("touche");
         }
@@ -95,6 +96,7 @@ fn on_tape_une_commande_on_redimensionne_puis_on_quitte() {
             key: Key::Named(NamedKey::Enter),
             mods: Mods::NONE,
             text: None,
+            altgr: false,
         };
         session.send_key(&enter).expect("entrée");
     };
@@ -395,6 +397,7 @@ fn une_saisie_ramene_en_bas_et_efface_la_selection() {
         key: Key::Char('x'),
         mods: Mods::NONE,
         text: Some("x".into()),
+        altgr: false,
     };
     session.send_key(&x).expect("touche");
     assert_eq!(grid(session.as_ref()).scroll.offset, 0);

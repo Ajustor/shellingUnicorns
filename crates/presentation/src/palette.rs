@@ -42,31 +42,11 @@ fn mix(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     ]
 }
 
-/// La couleur indexée `i` hors du thème (16 à 255) : cube 6×6×6 puis gris.
-fn xterm(i: usize) -> Rgb {
-    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
-    if i < 232 {
-        let n = i - 16;
-        Rgb {
-            r: LEVELS[n / 36],
-            g: LEVELS[(n / 6) % 6],
-            b: LEVELS[n % 6],
-        }
-    } else {
-        let level = u8::try_from(8 + 10 * (i - 232)).unwrap_or(u8::MAX);
-        Rgb {
-            r: level,
-            g: level,
-            b: level,
-        }
-    }
-}
-
 impl TermPalette {
     pub fn new(theme: &Theme) -> Self {
         let mut indexed = [[0.0; 4]; 256];
-        for (i, slot) in indexed.iter_mut().enumerate() {
-            *slot = rgba(theme.ansi.get(i).copied().unwrap_or_else(|| xterm(i)));
+        for (i, slot) in (0..=u8::MAX).zip(indexed.iter_mut()) {
+            *slot = rgba(theme.indexed(i));
         }
         Self {
             indexed,

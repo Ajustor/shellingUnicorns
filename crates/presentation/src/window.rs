@@ -755,7 +755,7 @@ impl Running {
             text: event.text.as_deref(),
             pressed: event.state == ElementState::Pressed,
         };
-        let Some(input) = keymap::to_input(&parts, self.modifiers) else {
+        let Some(input) = keymap::to_input(&parts, self.modifiers, cfg!(windows)) else {
             return false;
         };
         let pane = &self.pane;
@@ -927,6 +927,7 @@ impl Running {
                         key: Key::Named(if up { NamedKey::Up } else { NamedKey::Down }),
                         mods: Mods::NONE,
                         text: None,
+                        altgr: false,
                     };
                     for _ in 0..count {
                         self.pane.key(&arrow);

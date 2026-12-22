@@ -14,6 +14,37 @@ pub enum Platform {
     Linux,
 }
 
+/// Sous macOS, les touches Option qui servent d'Alt (`ESC` + la touche de
+/// base) au lieu de composer un caractère (Option+e → « é »).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptionAsAlt {
+    /// Option compose (comportement de macOS).
+    #[default]
+    None,
+    Left,
+    Right,
+    Both,
+}
+
+/// Une valeur de `macos.option_as_alt` qui n'existe pas.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("« {0} » inconnu (attendu : none, left, right ou both)")]
+pub struct BadOptionAsAlt(pub String);
+
+impl FromStr for OptionAsAlt {
+    type Err = BadOptionAsAlt;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            "both" => Ok(Self::Both),
+            _ => Err(BadOptionAsAlt(text.trim().to_string())),
+        }
+    }
+}
+
 /// Les touches de modification d'une combinaison. `logo` : Cmd sur macOS,
 /// la touche Windows ou Super ailleurs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

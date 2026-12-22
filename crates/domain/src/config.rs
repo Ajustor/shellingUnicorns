@@ -3,7 +3,7 @@
 use std::fmt;
 use std::ops::RangeInclusive;
 
-use crate::keys::{KeyBindings, Platform};
+use crate::keys::{KeyBindings, OptionAsAlt, Platform};
 use crate::session::CloseOnExit;
 use crate::theme::Theme;
 use crate::update::UpdatePolicy;
@@ -14,6 +14,10 @@ pub const DEFAULT_FONT_SIZE: f32 = 12.0;
 /// Lignes d'historique permises (au-delà, la mémoire part trop vite).
 pub const MAX_SCROLLBACK: u32 = 100_000;
 pub const DEFAULT_SCROLLBACK: u32 = 10_000;
+/// L'épaisseur du texte (gamma de la couverture des glyphes) : 1 donne le
+/// trait le plus gras, 3 le plus fin.
+pub const FONT_GAMMA_RANGE: RangeInclusive<f32> = 1.0..=3.0;
+pub const DEFAULT_FONT_GAMMA: f32 = 1.8;
 
 /// Les valeurs telles que lues dans config.toml, toutes facultatives,
 /// au type du TOML. Les raccourcis sont, pour chaque action, la liste de ses
@@ -31,6 +35,8 @@ pub struct RawConfig {
     pub right_click_paste: Option<bool>,
     pub updates: Option<String>,
     pub keys: Vec<(String, Vec<String>)>,
+    pub font_gamma: Option<f64>,
+    pub option_as_alt: Option<String>,
 }
 
 /// La configuration de l'app, chaque valeur valide.
@@ -48,6 +54,10 @@ pub struct Config {
     pub right_click_paste: bool,
     pub updates: UpdatePolicy,
     pub keys: KeyBindings,
+    /// Dans [`FONT_GAMMA_RANGE`].
+    pub font_gamma: f32,
+    /// macOS seulement.
+    pub option_as_alt: OptionAsAlt,
 }
 
 /// Une valeur de la configuration remplacée par son défaut.
@@ -92,6 +102,8 @@ impl Config {
             right_click_paste: platform == Platform::Windows,
             updates: UpdatePolicy::default(),
             keys: KeyBindings::defaults(platform),
+            font_gamma: DEFAULT_FONT_GAMMA,
+            option_as_alt: OptionAsAlt::None,
         }
     }
 
@@ -168,6 +180,29 @@ impl Config {
                 Err(error) => issues.push(ConfigIssue::new("updates", error.to_string())),
             }
         }
+        if let Some(gamma) = raw.font_gamma {
+            let value = gamma as f32;
+            if gamma.is_finite() && FONT_GAMMA_RANGE.contains(&value) {
+                config.font_gamma = value;
+            } else {
+                issues.push(ConfigIssue::new(
+                    "font.gamma",
+                    format!(
+                        "{gamma} hors de {} à {}, {DEFAULT_FONT_GAMMA} gardé",
+                        FONT_GAMMA_RANGE.start(),
+                        FONT_GAMMA_RANGE.end()
+                    ),
+                ));
+            }
+        }
+        if let Some(text) = &raw.option_as_alt {
+            match text.parse() {
+                Ok(option) => config.option_as_alt = option,
+                Err(error) => {
+                    issues.push(ConfigIssue::new("macos.option_as_alt", error.to_string()))
+                }
+            }
+        }
         let (keys, key_issues) = KeyBindings::with_overrides(platform, &raw.keys);
         config.keys = keys;
         issues.extend(
@@ -183,7 +218,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::{Action, KeyChord};
+    use crate::keys::{Action, KeyChord, OptionAsAlt};
     use rstest::rstest;
 
     fn load(raw: RawConfig) -> (Config, Vec<ConfigIssue>) {
@@ -216,6 +251,9 @@ mod tests {
         assert!(!config.right_click_paste);
         assert_eq!(config.updates, UpdatePolicy::Automatic);
         assert_eq!(config.keys, KeyBindings::defaults(Platform::Linux));
+        assert_eq!(config.font_gamma, DEFAULT_FONT_GAMMA);
+        assert_eq!(config.font_gamma, 1.8);
+        assert_eq!(config.option_as_alt, OptionAsAlt::None);
     }
 
     #[test]
@@ -236,6 +274,8 @@ mod tests {
             right_click_paste: Some(true),
             updates: Some("off".into()),
             keys: vec![("copy".into(), vec!["Ctrl+Insert".into()])],
+            font_gamma: Some(1.2),
+            option_as_alt: Some("left".into()),
         });
         assert!(issues.is_empty(), "{issues:?}");
         assert_eq!(config.font_family.as_deref(), Some("Cascadia Code"));
@@ -246,6 +286,8 @@ mod tests {
         assert!(config.copy_on_select);
         assert!(config.right_click_paste);
         assert_eq!(config.updates, UpdatePolicy::Off);
+        assert_eq!(config.font_gamma, 1.2);
+        assert_eq!(config.option_as_alt, OptionAsAlt::Left);
         let insert: KeyChord = "Ctrl+Insert".parse().expect("raccourci valide");
         assert_eq!(config.keys.lookup(&insert), Some(Action::Copy));
     }
@@ -364,6 +406,75 @@ mod tests {
                 "scrollback : -5 hors de 0 à 100000, 10000 gardé",
                 "theme : thème « solarized » inconnu, « unicorns » gardé",
             ]
+        );
+    }
+
+    #[rstest]
+    #[case(1.0)]
+    #[case(3.0)]
+    #[case(2.2)]
+    fn les_bornes_de_l_epaisseur_du_texte_sont_permises(#[case] gamma: f64) {
+        let (config, issues) = load(RawConfig {
+            font_gamma: Some(gamma),
+            ..RawConfig::default()
+        });
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(f64::from(config.font_gamma), f64::from(gamma as f32));
+    }
+
+    #[rstest]
+    #[case(0.9)]
+    #[case(3.1)]
+    #[case(-1.8)]
+    #[case(f64::NAN)]
+    #[case(f64::INFINITY)]
+    fn une_epaisseur_hors_bornes_garde_le_defaut(#[case] gamma: f64) {
+        let (config, issues) = load(RawConfig {
+            font_gamma: Some(gamma),
+            ..RawConfig::default()
+        });
+        assert_eq!(config.font_gamma, DEFAULT_FONT_GAMMA);
+        assert_eq!(keys_of(&issues), vec!["font.gamma"]);
+    }
+
+    #[test]
+    fn le_message_de_l_epaisseur_donne_les_bornes() {
+        let (_, issues) = load(RawConfig {
+            font_gamma: Some(4.0),
+            ..RawConfig::default()
+        });
+        assert_eq!(
+            issues[0].to_string(),
+            "font.gamma : 4 hors de 1 à 3, 1.8 gardé"
+        );
+    }
+
+    #[rstest]
+    #[case("none", OptionAsAlt::None)]
+    #[case("left", OptionAsAlt::Left)]
+    #[case("right", OptionAsAlt::Right)]
+    #[case("both", OptionAsAlt::Both)]
+    #[case(" Both ", OptionAsAlt::Both)]
+    #[case("LEFT", OptionAsAlt::Left)]
+    fn la_touche_option_de_macos(#[case] text: &str, #[case] expected: OptionAsAlt) {
+        let (config, issues) = load(RawConfig {
+            option_as_alt: Some(text.into()),
+            ..RawConfig::default()
+        });
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(config.option_as_alt, expected);
+    }
+
+    #[test]
+    fn une_touche_option_inconnue_garde_le_defaut() {
+        let (config, issues) = load(RawConfig {
+            option_as_alt: Some("gauche".into()),
+            ..RawConfig::default()
+        });
+        assert_eq!(config.option_as_alt, OptionAsAlt::None);
+        assert_eq!(
+            issues.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["macos.option_as_alt : « gauche » inconnu (attendu : none, left, right ou both)"]
         );
     }
 }

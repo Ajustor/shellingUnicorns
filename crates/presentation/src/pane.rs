@@ -573,6 +573,7 @@ mod tests {
             key: Key::Char(c),
             mods: Mods::NONE,
             text: Some(c.to_string()),
+            altgr: false,
         }
     }
 
@@ -581,6 +582,7 @@ mod tests {
             key: Key::Named(NamedKey::Enter),
             mods: Mods::NONE,
             text: None,
+            altgr: false,
         }
     }
 
