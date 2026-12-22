@@ -3,6 +3,7 @@
 pub mod clipboard;
 pub mod config;
 pub mod local_session;
+pub mod opener;
 pub mod shell_detector;
 pub mod system_fonts;
 mod term_grid;
