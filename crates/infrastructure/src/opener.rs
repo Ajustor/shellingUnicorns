@@ -11,17 +11,20 @@ use domain::keys::Platform;
 /// Le programme et ses arguments pour ouvrir `path` sur `platform`. Sous
 /// Windows, `explorer.exe` (pas `cmd /c start`, qui réinterprète `&` et
 /// `%`) : l'application associée aux `.toml`, sinon le choix d'une
-/// application.
+/// application ; le chemin y est écrit avec des `\`.
 fn open_command(platform: Platform, path: &Path) -> (OsString, Vec<OsString>) {
     let program = match platform {
         Platform::Windows => "explorer.exe",
         Platform::MacOs => "open",
         Platform::Linux => "xdg-open",
     };
-    (
-        OsString::from(program),
-        vec![path.as_os_str().to_os_string()],
-    )
+    let arg = match (platform, path.to_str()) {
+        // explorer.exe ne lit que `\` : un `/` (venu d'une variable
+        // d'environnement, par exemple) lui fait ouvrir un autre dossier.
+        (Platform::Windows, Some(text)) => OsString::from(text.replace('/', "\\")),
+        _ => path.as_os_str().to_os_string(),
+    };
+    (OsString::from(program), vec![arg])
 }
 
 /// Ouvre avec la commande du système, sans attendre l'éditeur.
@@ -62,18 +65,32 @@ mod tests {
     use std::ffi::OsString;
     use std::path::Path;
 
+    // `&` et `%` passent tels quels : pas de `cmd /c start`. Sous
+    // Windows, explorer.exe ne comprend que `\` (avec `/`, il ouvre
+    // « Documents » au lieu du fichier).
     #[rstest]
-    #[case(Platform::Windows, "explorer.exe")]
-    #[case(Platform::MacOs, "open")]
-    #[case(Platform::Linux, "xdg-open")]
+    #[case(
+        Platform::Windows,
+        "explorer.exe",
+        "C:\\Users\\a & b\\100%\\config.toml"
+    )]
+    #[case(Platform::MacOs, "open", "C:/Users/a & b/100%/config.toml")]
+    #[case(Platform::Linux, "xdg-open", "C:/Users/a & b/100%/config.toml")]
     fn la_commande_du_systeme_recoit_le_chemin_seul(
         #[case] platform: Platform,
         #[case] program: &str,
+        #[case] arg: &str,
     ) {
-        // `&` et `%` passent tels quels : pas de `cmd /c start`.
         let path = Path::new("C:/Users/a & b/100%/config.toml");
         let (got, args) = open_command(platform, path);
         assert_eq!(got, OsString::from(program));
-        assert_eq!(args, vec![path.as_os_str().to_os_string()]);
+        assert_eq!(args, vec![OsString::from(arg)]);
+    }
+
+    #[test]
+    fn sous_windows_un_chemin_deja_en_barres_inverses_ne_change_pas() {
+        let path = Path::new("C:\\Users\\a\\config.toml");
+        let (_, args) = open_command(Platform::Windows, path);
+        assert_eq!(args, vec![OsString::from("C:\\Users\\a\\config.toml")]);
     }
 }
