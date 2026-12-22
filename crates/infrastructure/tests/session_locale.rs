@@ -466,3 +466,28 @@ fn les_modes_demandes_par_le_programme_sont_publies_et_le_collage_arrive() {
     });
     session.close();
 }
+
+/// Le curseur réglé : celui des sessions ouvertes ensuite, et changé à
+/// chaud dans la session en cours, l'historique gardé.
+#[test]
+fn le_curseur_regle_vaut_a_l_ouverture_et_a_chaud() {
+    use application::grid::CursorShape;
+    use domain::cursor::CursorStyle;
+
+    let mut factory = LocalSessionFactory::new(1000);
+    factory.set_default_cursor(CursorStyle::Bar, true);
+    let mut session = factory
+        .open(&interactive(), SIZE, Arc::new(CountingNotify::default()))
+        .expect("le shell démarre");
+    let cursor = |session: &dyn TerminalSession| grid(session).cursor;
+    // ConPTY peut demander lui-même une forme au démarrage : on attend
+    // celle du réglage.
+    wait_for("curseur barre clignotant", || {
+        let c = cursor(session.as_ref());
+        c.shape == CursorShape::Bar && c.blinking
+    });
+    session.set_default_cursor(CursorStyle::Underline, false);
+    let c = cursor(session.as_ref());
+    assert_eq!((c.shape, c.blinking), (CursorShape::Underline, false));
+    session.close();
+}

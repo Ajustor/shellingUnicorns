@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use domain::config::{ConfigIssue, RawConfig};
+use domain::cursor::CursorStyle;
 use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
@@ -88,6 +89,10 @@ pub trait TerminalSession: Send {
     /// La taille d'une cellule en pixels physiques, pour répondre à
     /// `CSI 14 t` (taille de la zone de texte en pixels).
     fn set_cell_pixels(&mut self, width: u16, height: u16);
+    /// Le curseur réglé (`[cursor]`) : celui que le terminal montre tant
+    /// que le programme n'en demande pas un autre (DECSCUSR), et après
+    /// DECSCUSR 0. Vaut tout de suite ; l'historique ne change pas.
+    fn set_default_cursor(&mut self, style: CursorStyle, blink: bool);
     /// Arrête le processus (fermeture du panneau). Ne bloque pas : la fin
     /// est signalée comme d'habitude par [`Notify`] et `exit_status`. Un
     /// processus encore en vie est alors rapporté « tué » (`code: None`),
@@ -109,6 +114,9 @@ pub trait SessionFactory: Send {
     /// réponses (OSC 4/10/11/12, CSI 14 t) des sessions ouvertes ensuite :
     /// juste dès la première question, avant tout `set_colors`.
     fn set_replies(&mut self, theme: &Theme, cell_pixels: (u16, u16));
+    /// Le curseur réglé des sessions ouvertes ensuite (voir
+    /// [`TerminalSession::set_default_cursor`]).
+    fn set_default_cursor(&mut self, style: CursorStyle, blink: bool);
 }
 
 /// Les shells présents sur ce système, le plus adapté en premier

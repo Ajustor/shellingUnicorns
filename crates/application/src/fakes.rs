@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use domain::cursor::CursorStyle;
 use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
@@ -86,6 +87,7 @@ struct Screen {
     modes: TermModes,
     colors: Option<Theme>,
     cell_pixels: Option<(u16, u16)>,
+    default_cursor: Option<(CursorStyle, bool)>,
 }
 
 /// Une sélection du faux, en lignes absolues (indices de `lines`) : les
@@ -277,6 +279,11 @@ impl FakeSessionHandle {
     pub fn cell_pixels(&self) -> Option<(u16, u16)> {
         lock(&self.screen).cell_pixels
     }
+
+    /// Le dernier curseur réglé reçu par `set_default_cursor`.
+    pub fn default_cursor(&self) -> Option<(CursorStyle, bool)> {
+        lock(&self.screen).default_cursor
+    }
 }
 
 /// Une session qui renvoie en écho ce qu'on lui écrit.
@@ -466,6 +473,10 @@ impl TerminalSession for FakeSession {
         lock(&self.screen).cell_pixels = Some((width, height));
     }
 
+    fn set_default_cursor(&mut self, style: CursorStyle, blink: bool) {
+        lock(&self.screen).default_cursor = Some((style, blink));
+    }
+
     fn close(&mut self) {
         {
             let mut screen = lock(&self.screen);
@@ -486,6 +497,7 @@ pub struct FakeSessionFactory {
     scrollback: Option<u32>,
     replies: Option<(Theme, (u16, u16))>,
     replies_at_open: Vec<Option<(Theme, (u16, u16))>>,
+    default_cursor: Option<(CursorStyle, bool)>,
 }
 
 impl FakeSessionFactory {
@@ -514,6 +526,11 @@ impl FakeSessionFactory {
     pub fn replies_at_open(&self) -> &[Option<(Theme, (u16, u16))>] {
         &self.replies_at_open
     }
+
+    /// Le dernier curseur réglé reçu par `set_default_cursor`.
+    pub fn default_cursor(&self) -> Option<(CursorStyle, bool)> {
+        self.default_cursor
+    }
 }
 
 impl SessionFactory for FakeSessionFactory {
@@ -539,6 +556,8 @@ impl SessionFactory for FakeSessionFactory {
             modes: TermModes::default(),
             colors: None,
             cell_pixels: None,
+            // La session neuve part du curseur réglé de la fabrique.
+            default_cursor: self.default_cursor,
         }));
         self.opened.push((profile.name.clone(), size));
         self.replies_at_open.push(self.replies.clone());
@@ -555,6 +574,10 @@ impl SessionFactory for FakeSessionFactory {
 
     fn set_replies(&mut self, theme: &Theme, cell_pixels: (u16, u16)) {
         self.replies = Some((theme.clone(), cell_pixels));
+    }
+
+    fn set_default_cursor(&mut self, style: CursorStyle, blink: bool) {
+        self.default_cursor = Some((style, blink));
     }
 }
 

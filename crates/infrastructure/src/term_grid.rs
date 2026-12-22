@@ -6,11 +6,14 @@ use alacritty_terminal::grid::{Dimensions, Scroll as AlacScroll};
 use alacritty_terminal::index::{Column, Point, Side as AlacSide};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{point_to_viewport, viewport_to_point, TermMode};
-use alacritty_terminal::vte::ansi::{Color, CursorShape as AlacShape, NamedColor};
+use alacritty_terminal::term::{point_to_viewport, viewport_to_point, Config, TermMode};
+use alacritty_terminal::vte::ansi::{
+    Color, CursorShape as AlacShape, CursorStyle as AlacStyle, NamedColor,
+};
 use alacritty_terminal::Term;
 use application::grid::{Cell, CellColor, CellFlags, CursorShape, GridBuffer, ScrollState};
 use domain::color::Rgb;
+use domain::cursor::CursorStyle;
 use domain::grid::GridSize;
 use domain::view::{Scroll, SelectKind, SelectOp, Side, ViewPoint};
 use domain::vt::{MouseTracking, TermModes};
@@ -259,6 +262,25 @@ pub(crate) fn selection_text<L>(term: &Term<L>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// La configuration d'un `Term` : son historique, et le curseur réglé
+/// (celui que donne alacritty tant que le programme n'en demande pas, et
+/// après DECSCUSR 0).
+pub(crate) fn term_config(scrollback: usize, cursor: CursorStyle, blink: bool) -> Config {
+    let shape = match cursor {
+        CursorStyle::Block => AlacShape::Block,
+        CursorStyle::Bar => AlacShape::Beam,
+        CursorStyle::Underline => AlacShape::Underline,
+    };
+    Config {
+        scrolling_history: scrollback,
+        default_cursor_style: AlacStyle {
+            shape,
+            blinking: blink,
+        },
+        ..Config::default()
+    }
+}
+
 /// La forme du curseur d'alacritty ; `None` : caché.
 fn cursor_shape(shape: AlacShape) -> Option<CursorShape> {
     match shape {
@@ -357,6 +379,7 @@ mod tests {
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
     use application::grid::{CellColor, CellFlags, CursorShape, ScrollState};
     use domain::color::Rgb;
+    use domain::cursor::CursorStyle;
 
     fn term(cols: usize, rows: usize, bytes: &[u8]) -> Term<VoidListener> {
         let mut term = Term::new(Config::default(), &TermDims { cols, rows }, VoidListener);
@@ -450,6 +473,46 @@ mod tests {
     #[case(AlacShape::Hidden, None)]
     fn les_formes_du_curseur(#[case] shape: AlacShape, #[case] expected: Option<CursorShape>) {
         assert_eq!(cursor_shape(shape), expected);
+    }
+
+    fn feed_term(t: &mut Term<VoidListener>, bytes: &[u8]) {
+        let mut parser: Processor<StdSyncHandler> = Processor::new();
+        parser.advance(t, bytes);
+    }
+
+    fn cursor_of(t: &Term<VoidListener>) -> (CursorShape, bool) {
+        let grid = grid_of(t);
+        (grid.cursor.shape, grid.cursor.blinking)
+    }
+
+    /// Le réglage `[cursor]` vaut tant que le programme ne demande rien,
+    /// et de nouveau après DECSCUSR 0.
+    #[test]
+    fn le_curseur_regle_vaut_sans_demande_du_programme() {
+        let config = term_config(100, CursorStyle::Bar, true);
+        assert_eq!(config.scrolling_history, 100);
+        let mut t = Term::new(config, &TermDims { cols: 10, rows: 2 }, VoidListener);
+        assert_eq!(cursor_of(&t), (CursorShape::Bar, true));
+        feed_term(&mut t, b"\x1b[2 q");
+        assert_eq!(cursor_of(&t), (CursorShape::Block, false));
+        feed_term(&mut t, b"\x1b[0 q");
+        assert_eq!(cursor_of(&t), (CursorShape::Bar, true));
+    }
+
+    /// Changé à chaud, le réglage vaut tout de suite sans toucher à ce que
+    /// le programme a demandé ni à l'historique.
+    #[test]
+    fn le_curseur_regle_change_a_chaud() {
+        let mut t = Term::new(
+            term_config(100, CursorStyle::Block, false),
+            &TermDims { cols: 10, rows: 2 },
+            VoidListener,
+        );
+        t.set_options(term_config(100, CursorStyle::Underline, true));
+        assert_eq!(cursor_of(&t), (CursorShape::Underline, true));
+        feed_term(&mut t, b"\x1b[6 q");
+        t.set_options(term_config(100, CursorStyle::Block, false));
+        assert_eq!(cursor_of(&t), (CursorShape::Bar, false));
     }
 
     #[test]

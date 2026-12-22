@@ -585,6 +585,7 @@ impl Running {
         );
         let metrics = rasterizer.metrics();
         pane.set_colors(&config.theme);
+        pane.set_default_cursor(config.cursor_style, config.cursor_blink);
         let (cell_w, cell_h) = cell_pixels(metrics.width, metrics.height);
         pane.set_cell_pixels(cell_w, cell_h);
         let inner = window.inner_size();
@@ -804,6 +805,17 @@ impl Running {
                     );
                     #[cfg(target_os = "macos")]
                     crate::macos::set_option_as_alt(&self.window, new.option_as_alt);
+                }
+                Effect::Cursor => {
+                    log::info!(
+                        "réglage : cursor.style {:?}, cursor.blink {}",
+                        new.cursor_style,
+                        new.cursor_blink
+                    );
+                    self.pane
+                        .set_default_cursor(new.cursor_style, new.cursor_blink);
+                    // Le curseur se relit dans la session.
+                    self.session_stale = true;
                 }
                 Effect::NextSession => {
                     log::info!(

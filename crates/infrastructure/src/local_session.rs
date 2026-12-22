@@ -11,13 +11,13 @@ use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::Config;
 use alacritty_terminal::vte::ansi::{NamedColor, Processor, Rgb as VtRgb, StdSyncHandler};
 use alacritty_terminal::Term;
 use application::errors::SessionError;
 use application::grid::GridBuffer;
 use application::ports::{Notify, SessionFactory, TerminalSession};
 use domain::color::Rgb;
+use domain::cursor::CursorStyle;
 use domain::grid::GridSize;
 use domain::profile::Profile;
 use domain::session::ExitStatus;
@@ -29,8 +29,8 @@ use domain::vt::{
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
 use crate::term_grid::{
-    has_selection, modes, pack_modes, scroll, select, selection_text, snapshot, unpack_modes,
-    TermDims,
+    has_selection, modes, pack_modes, scroll, select, selection_text, snapshot, term_config,
+    unpack_modes, TermDims,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -208,6 +208,8 @@ pub struct LocalSessionFactory {
     /// Le thème et la taille de cellule dont partent les réponses.
     colors: Theme,
     cell_pixels: (u16, u16),
+    /// Le curseur réglé des sessions ouvertes ensuite.
+    cursor: (CursorStyle, bool),
 }
 
 impl LocalSessionFactory {
@@ -218,6 +220,7 @@ impl LocalSessionFactory {
             scrollback: 0,
             colors: Theme::unicorns(),
             cell_pixels: (0, 0),
+            cursor: (CursorStyle::default(), false),
         };
         factory.set_scrollback(scrollback);
         factory
@@ -240,6 +243,10 @@ impl SessionFactory for LocalSessionFactory {
     fn set_replies(&mut self, theme: &Theme, cell_pixels: (u16, u16)) {
         self.colors = theme.clone();
         self.cell_pixels = cell_pixels;
+    }
+
+    fn set_default_cursor(&mut self, style: CursorStyle, blink: bool) {
+        self.cursor = (style, blink);
     }
 
     fn open(
@@ -302,10 +309,7 @@ impl SessionFactory for LocalSessionFactory {
         let pid = child.process_id();
 
         let title = Arc::new(Mutex::new(None));
-        let config = Config {
-            scrolling_history: self.scrollback,
-            ..Config::default()
-        };
+        let config = term_config(self.scrollback, self.cursor.0, self.cursor.1);
         let replies = Arc::new(self.replies(size));
         let listener = Listener {
             writer: input.clone(),
@@ -383,6 +387,7 @@ impl SessionFactory for LocalSessionFactory {
             notify,
             view_moved: false,
             replies,
+            scrollback: self.scrollback,
         }))
     }
 }
@@ -520,6 +525,8 @@ pub struct LocalSession {
     view_moved: bool,
     /// Partagé avec l'écouteur (réponses aux demandes du programme).
     replies: Arc<Replies>,
+    /// L'historique de l'ouverture, gardé quand le curseur réglé change.
+    scrollback: usize,
 }
 
 impl TerminalSession for LocalSession {
@@ -624,6 +631,12 @@ impl TerminalSession for LocalSession {
 
     fn set_cell_pixels(&mut self, width: u16, height: u16) {
         self.replies.set_cell_pixels(width, height);
+    }
+
+    fn set_default_cursor(&mut self, style: CursorStyle, blink: bool) {
+        self.term
+            .lock()
+            .set_options(term_config(self.scrollback, style, blink));
     }
 
     fn close(&mut self) {
@@ -780,7 +793,7 @@ mod tests {
         };
         let size = TermDims { cols: 20, rows: 3 };
         let term: SharedTerm = Arc::new(FairMutex::new(Term::new(
-            Config::default(),
+            alacritty_terminal::term::Config::default(),
             &size,
             listener,
         )));
