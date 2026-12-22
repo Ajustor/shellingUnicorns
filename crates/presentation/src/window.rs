@@ -701,6 +701,14 @@ impl Running {
         // plus (sinon le bandeau resterait sur une configuration propre).
         self.settings_error = None;
         let mut rescale = false;
+        // La police en cours, rendue si la nouvelle ne se charge pas.
+        let saved = (
+            self.font_points,
+            self.default_font_points,
+            self.font_family.clone(),
+            self.primary.clone(),
+            self.font_info.clone(),
+        );
         for effect in effects {
             let new = &self.config;
             match effect {
@@ -781,12 +789,30 @@ impl Running {
                 }
             }
         }
-        if rescale && self.rescale(self.window.scale_factor()) {
+        if !rescale {
+            return;
+        }
+        if self.rescale(self.window.scale_factor()) {
             log::info!(
                 "police : {} pt, cellule {:?}",
                 self.font_points,
                 self.rasterizer.metrics()
             );
+        } else {
+            // Le rastériseur et l'atlas sont restés ceux d'avant : la
+            // police décrite doit l'être aussi (zoom, repli, nom affiché).
+            log::warn!("police non chargée : la précédente reste");
+            (
+                self.font_points,
+                self.default_font_points,
+                self.font_family,
+                self.primary,
+                self.font_info,
+            ) = saved;
+            // Et la configuration retenue aussi : la prochaine relecture du
+            // même fichier réessaiera.
+            self.config.font_family = old.font_family;
+            self.config.font_size = old.font_size;
         }
     }
 
