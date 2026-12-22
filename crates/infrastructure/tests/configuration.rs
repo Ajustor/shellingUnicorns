@@ -186,3 +186,128 @@ fn le_modele_se_relit_sans_probleme_et_donne_les_defauts() {
         }
     }
 }
+
+mod surveillance {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use application::ports::Watch;
+
+    /// Moins que les 2 s du jalon, débounce de 200 ms compris.
+    const SOON: Duration = Duration::from_secs(2);
+    /// Assez pour qu'un lot de 200 ms soit parti s'il devait partir.
+    const QUIET: Duration = Duration::from_millis(1000);
+
+    fn watch(store: &TomlConfigStore) -> (Watch, mpsc::Receiver<Instant>) {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let watch = store
+            .watch(Box::new(move || {
+                let _ = tx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .send(Instant::now());
+            }))
+            .expect("surveillance");
+        // Laisser le temps à la surveillance de démarrer.
+        std::thread::sleep(Duration::from_millis(100));
+        (watch, rx)
+    }
+
+    fn assert_called(rx: &mpsc::Receiver<Instant>, what: &str) {
+        let start = Instant::now();
+        rx.recv_timeout(SOON)
+            .unwrap_or_else(|_| panic!("pas prévenu en {SOON:?} : {what}"));
+        eprintln!("{what} : prévenu en {:?}", start.elapsed());
+        // Le reste du lot.
+        while rx.recv_timeout(QUIET).is_ok() {}
+    }
+
+    fn assert_quiet(rx: &mpsc::Receiver<Instant>, what: &str) {
+        assert!(rx.recv_timeout(QUIET).is_err(), "prévenu à tort : {what}");
+    }
+
+    #[test]
+    fn une_ecriture_en_place_previent() {
+        let dir = temp();
+        fs::write(dir.path().join("config.toml"), "theme = \"a\"\n").expect("écriture");
+        let store = store(dir.path());
+        let (_watch, rx) = watch(&store);
+        fs::write(dir.path().join("config.toml"), "theme = \"b\"\n").expect("écriture");
+        assert_called(&rx, "écriture en place");
+    }
+
+    #[test]
+    fn un_remplacement_par_renommage_previent() {
+        let dir = temp();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "theme = \"a\"\n").expect("écriture");
+        let store = store(dir.path());
+        let (_watch, rx) = watch(&store);
+        let tmp = dir.path().join("config.toml.tmp");
+        fs::write(&tmp, "theme = \"b\"\n").expect("écriture");
+        fs::rename(&tmp, &path).expect("renommage");
+        assert_called(&rx, "remplacement par renommage");
+    }
+
+    #[test]
+    fn un_theme_modifie_ou_ajoute_previent() {
+        let dir = temp();
+        let themes = dir.path().join("themes");
+        fs::create_dir_all(&themes).expect("dossier");
+        fs::write(themes.join("nuit.toml"), "background = \"#000000\"\n").expect("écriture");
+        let store = store(dir.path());
+        let (_watch, rx) = watch(&store);
+        fs::write(themes.join("nuit.toml"), "background = \"#101010\"\n").expect("écriture");
+        assert_called(&rx, "thème modifié");
+        fs::write(themes.join("jour.toml"), "background = \"#ffffff\"\n").expect("écriture");
+        assert_called(&rx, "thème ajouté");
+    }
+
+    #[test]
+    fn un_dossier_themes_cree_ensuite_est_surveille() {
+        let dir = temp();
+        let store = store(dir.path());
+        let (_watch, rx) = watch(&store);
+        let themes = dir.path().join("themes");
+        fs::create_dir_all(&themes).expect("dossier");
+        // La création du dossier peut prévenir ; on la laisse passer.
+        while rx.recv_timeout(QUIET).is_ok() {}
+        fs::write(themes.join("nuit.toml"), "background = \"#101010\"\n").expect("écriture");
+        assert_called(&rx, "thème dans un dossier créé ensuite");
+    }
+
+    #[test]
+    fn un_fichier_sans_rapport_ne_previent_pas() {
+        let dir = temp();
+        fs::create_dir_all(dir.path().join("themes")).expect("dossier");
+        let store = store(dir.path());
+        let (_watch, rx) = watch(&store);
+        fs::write(dir.path().join("autre.txt"), "rien").expect("écriture");
+        fs::write(dir.path().join("themes").join("notes.txt"), "rien").expect("écriture");
+        assert_quiet(&rx, "autre.txt");
+    }
+
+    #[test]
+    fn lacher_la_garde_arrete_tout() {
+        let dir = temp();
+        let store = store(dir.path());
+        let (watch, rx) = watch(&store);
+        drop(watch);
+        fs::write(dir.path().join("config.toml"), "theme = \"b\"\n").expect("écriture");
+        assert_quiet(&rx, "après l'arrêt");
+    }
+
+    #[test]
+    fn un_dossier_absent_est_cree_vide_avant_d_etre_surveille() {
+        let dir = temp();
+        let config = dir.path().join("neuf");
+        let store = store(&config);
+        let (_watch, rx) = watch(&store);
+        assert!(config.is_dir());
+        assert!(!config.join("config.toml").exists(), "pas de modèle");
+        fs::write(config.join("config.toml"), "theme = \"b\"\n").expect("écriture");
+        assert_called(&rx, "premier fichier");
+    }
+}
