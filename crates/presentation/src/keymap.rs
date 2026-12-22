@@ -123,6 +123,10 @@ pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState, altgr: bool) -> Opt
     // texte (Entrée, Tab et les blancs comme touches).
     let text = match key {
         DomainKey::Named(_) => None,
+        // Alt (ou Ctrl) seul + lettre non latine : la lettre de la touche
+        // physique, sans le texte de la disposition (Alt+ф → ESC a). Avec
+        // Ctrl+Alt (AltGr sous Windows), le texte reste.
+        DomainKey::Char(_) if (mods.ctrl != mods.alt) && latin_fallback(parts) => None,
         DomainKey::Char(_) => parts.text.map(str::to_string),
     };
     Some(KeyInput {
@@ -145,6 +149,20 @@ fn char_key(base: &str, physical: PhysicalKey, mods: Mods) -> Option<char> {
         }
     }
     Some(c)
+}
+
+/// La touche produit une lettre non latine sur une touche de lettre (une
+/// disposition non latine) : Ctrl et Alt visent alors la lettre physique.
+fn latin_fallback(parts: &KeyParts<'_>) -> bool {
+    let base = match parts.without_modifiers {
+        Key::Character(without) => without.as_str(),
+        _ => match parts.logical {
+            Key::Character(logical) => logical.as_str(),
+            _ => return false,
+        },
+    };
+    base.chars().next().is_some_and(|c| !c.is_ascii())
+        && physical_char(parts.physical).is_some_and(|c| c.is_ascii_alphabetic())
 }
 
 /// La lettre ou le chiffre d'une touche physique (disposition US).
@@ -405,8 +423,9 @@ mod tests {
         CTRL,
         input(DKey::Char('c'), Mods::CTRL, None)
     )]
+    // Jalon 4d : sans le texte cyrillique, pour envoyer ESC c (Meta-c).
     #[case::cyrillique_alt_c(ch("с"), ch("с"), KeyCode::KeyC, Some("с"), ALT,
-        input(DKey::Char('c'), Mods { alt: true, ..Mods::NONE }, Some("с")))]
+        input(DKey::Char('c'), Mods { alt: true, ..Mods::NONE }, None))]
     #[case::azerty_ctrl_a_grave(
         ch("à"),
         ch("à"),
@@ -712,5 +731,49 @@ mod tests {
         let input =
             convert(&five, &five, KeyCode::Digit5, Some("5"), true, NONE).expect("une saisie");
         assert!(!input.keypad);
+    }
+
+    /// Disposition non latine : Alt + lettre envoie ESC et la lettre de la
+    /// touche physique (Meta-a pour readline), pas la lettre cyrillique.
+    #[test]
+    fn alt_lettre_cyrillique_envoie_echap_et_la_lettre_latine() {
+        let ef = ch("ф");
+        let input = convert(&ef, &ef, KeyCode::KeyA, Some("ф"), true, ALT).expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some(b"\x1ba".to_vec())
+        );
+    }
+
+    /// AltGr en AZERTY (Ctrl+Alt sous Windows) sur la touche « à » donne
+    /// « @ » : le texte reste celui de la disposition.
+    #[test]
+    fn altgr_a_grave_envoie_l_arobase() {
+        let (logical, without) = (ch("@"), ch("à"));
+        let input = convert(
+            &logical,
+            &without,
+            KeyCode::Digit0,
+            Some("@"),
+            true,
+            CTRL_ALT,
+        )
+        .expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some(b"@".to_vec())
+        );
+    }
+
+    /// Alt + lettre accentuée de la rangée des chiffres (AZERTY) : ESC et
+    /// le caractère de la disposition.
+    #[test]
+    fn alt_e_aigu_garde_le_caractere_de_la_disposition() {
+        let e = ch("é");
+        let input = convert(&e, &e, KeyCode::Digit2, Some("é"), true, ALT).expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some("\x1bé".as_bytes().to_vec())
+        );
     }
 }
