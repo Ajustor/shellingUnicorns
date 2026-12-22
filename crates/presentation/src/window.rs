@@ -614,6 +614,7 @@ impl Running {
                 width: metrics.width,
                 height: metrics.height,
             },
+            config.padding,
         );
         if let Some(size) = grid_size {
             pane.set_size(size);
@@ -835,6 +836,12 @@ impl Running {
                         .set_default_cursor(new.cursor_style, new.cursor_blink);
                     // Le curseur se relit dans la session.
                     self.session_stale = true;
+                }
+                Effect::Padding => {
+                    log::info!("réglage : window.padding {} → {}", old.padding, new.padding);
+                    // La zone change : grille, PTY et quads suivent à la
+                    // prochaine image (`prepare_grid`).
+                    self.quads_stale = true;
                 }
                 Effect::NextSession => {
                     log::info!(
@@ -1430,14 +1437,14 @@ impl Running {
     /// au GPU. Rend `Close` si le processus vient de se terminer et que le
     /// panneau doit se fermer.
     fn prepare_grid(&mut self, area: egui::Rect, pixels_per_point: f32) -> PaneEvent {
-        // En pixels physiques entiers : l'échantillonnage au plus proche et
-        // les décalages entiers des glyphes en dépendent.
-        let origin = [
-            (area.min.x * pixels_per_point).round(),
-            (area.min.y * pixels_per_point).round(),
-        ];
-        let width = (area.max.x * pixels_per_point).round() - origin[0];
-        let height = (area.max.y * pixels_per_point).round() - origin[1];
+        // En pixels physiques entiers, la marge retirée (le fond de
+        // l'image la remplit).
+        let (origin, [width, height]) = chrome::padded_area(
+            area.min.into(),
+            area.max.into(),
+            self.config.padding,
+            pixels_per_point,
+        );
         let metrics = self.rasterizer.metrics();
         // Jamais de taille dégénérée pour la session (fenêtre réduite, zone
         // plus petite qu'une cellule) : elle garde la dernière valide.
