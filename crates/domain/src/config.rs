@@ -3,6 +3,7 @@
 use std::fmt;
 use std::ops::RangeInclusive;
 
+use crate::cursor::CursorStyle;
 use crate::keys::{KeyBindings, OptionAsAlt, Platform};
 use crate::session::CloseOnExit;
 use crate::theme::Theme;
@@ -37,6 +38,8 @@ pub struct RawConfig {
     pub keys: Vec<(String, Vec<String>)>,
     pub font_gamma: Option<f64>,
     pub option_as_alt: Option<String>,
+    pub cursor_style: Option<String>,
+    pub cursor_blink: Option<bool>,
 }
 
 /// La configuration de l'app, chaque valeur valide.
@@ -58,6 +61,9 @@ pub struct Config {
     pub font_gamma: f32,
     /// macOS seulement.
     pub option_as_alt: OptionAsAlt,
+    /// Le curseur des programmes qui n'en demandent pas.
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
 }
 
 /// Une valeur de la configuration remplacée par son défaut.
@@ -104,6 +110,8 @@ impl Config {
             keys: KeyBindings::defaults(platform),
             font_gamma: DEFAULT_FONT_GAMMA,
             option_as_alt: OptionAsAlt::None,
+            cursor_style: CursorStyle::Block,
+            cursor_blink: false,
         }
     }
 
@@ -203,6 +211,15 @@ impl Config {
                 }
             }
         }
+        if let Some(text) = &raw.cursor_style {
+            match text.parse() {
+                Ok(style) => config.cursor_style = style,
+                Err(error) => issues.push(ConfigIssue::new("cursor.style", error.to_string())),
+            }
+        }
+        if let Some(on) = raw.cursor_blink {
+            config.cursor_blink = on;
+        }
         let (keys, key_issues) = KeyBindings::with_overrides(platform, &raw.keys);
         config.keys = keys;
         issues.extend(
@@ -218,6 +235,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::CursorStyle;
     use crate::keys::{Action, KeyChord, OptionAsAlt};
     use rstest::rstest;
 
@@ -254,6 +272,8 @@ mod tests {
         assert_eq!(config.font_gamma, DEFAULT_FONT_GAMMA);
         assert_eq!(config.font_gamma, 1.8);
         assert_eq!(config.option_as_alt, OptionAsAlt::None);
+        assert_eq!(config.cursor_style, CursorStyle::Block);
+        assert!(!config.cursor_blink);
     }
 
     #[test]
@@ -276,6 +296,8 @@ mod tests {
             keys: vec![("copy".into(), vec!["Ctrl+Insert".into()])],
             font_gamma: Some(1.2),
             option_as_alt: Some("left".into()),
+            cursor_style: Some("bar".into()),
+            cursor_blink: Some(true),
         });
         assert!(issues.is_empty(), "{issues:?}");
         assert_eq!(config.font_family.as_deref(), Some("Cascadia Code"));
@@ -288,6 +310,8 @@ mod tests {
         assert_eq!(config.updates, UpdatePolicy::Off);
         assert_eq!(config.font_gamma, 1.2);
         assert_eq!(config.option_as_alt, OptionAsAlt::Left);
+        assert_eq!(config.cursor_style, CursorStyle::Bar);
+        assert!(config.cursor_blink);
         let insert: KeyChord = "Ctrl+Insert".parse().expect("raccourci valide");
         assert_eq!(config.keys.lookup(&insert), Some(Action::Copy));
     }
@@ -475,6 +499,19 @@ mod tests {
         assert_eq!(
             issues.iter().map(ToString::to_string).collect::<Vec<_>>(),
             vec!["macos.option_as_alt : « gauche » inconnu (attendu : none, left, right ou both)"]
+        );
+    }
+
+    #[test]
+    fn une_forme_de_curseur_inconnue_garde_le_bloc() {
+        let (config, issues) = load(RawConfig {
+            cursor_style: Some("carré".into()),
+            ..RawConfig::default()
+        });
+        assert_eq!(config.cursor_style, CursorStyle::Block);
+        assert_eq!(
+            issues.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["cursor.style : « carré » inconnu (attendu : block, bar ou underline)"]
         );
     }
 

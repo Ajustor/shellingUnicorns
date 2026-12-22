@@ -202,6 +202,11 @@ pub fn parse_config(text: &str) -> Result<ReadConfig, ConfigError> {
                     read_font(&mut reader, table, &mut raw);
                 }
             }
+            "cursor" => {
+                if let Some(table) = reader.table(name, line, value) {
+                    read_cursor(&mut reader, table, &mut raw);
+                }
+            }
             "keys" => {
                 if let Some(table) = reader.table(name, line, value) {
                     read_keys(&mut reader, table, &mut raw);
@@ -243,6 +248,21 @@ fn read_font(reader: &mut Reader<'_>, table: &DeTable<'_>, raw: &mut RawConfig) 
             "family" => raw.font_family = reader.text(path, line, value),
             "size" => raw.font_size = reader.number(path, line, value),
             "gamma" => raw.font_gamma = reader.number(path, line, value),
+            _ => reader.unknown(path, line),
+        }
+    }
+}
+
+fn read_cursor(reader: &mut Reader<'_>, table: &DeTable<'_>, raw: &mut RawConfig) {
+    for (key, value) in table {
+        let name: &str = key.get_ref();
+        let line = reader.line(key);
+        let path = format!("cursor.{name}");
+        reader.lines.insert(path.clone(), line);
+        let value = value.get_ref();
+        match name {
+            "style" => raw.cursor_style = reader.text(path, line, value),
+            "blink" => raw.cursor_blink = reader.boolean(path, line, value),
             _ => reader.unknown(path, line),
         }
     }
@@ -497,6 +517,29 @@ option_as_alt = "left"
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn le_curseur_se_lit_dans_sa_section() {
+        let read = parse_config("[cursor]\nstyle = \"bar\"\nblink = true\n").expect("lisible");
+        assert!(read.issues.is_empty(), "{:?}", read.issues);
+        assert_eq!(read.raw.cursor_style.as_deref(), Some("bar"));
+        assert_eq!(read.raw.cursor_blink, Some(true));
+        assert_eq!(read.lines.get("cursor.style"), Some(&2));
+        assert_eq!(read.lines.get("cursor.blink"), Some(&3));
+    }
+
+    #[test]
+    fn le_curseur_mal_ecrit_est_signale() {
+        let read = parse_config("[cursor]\nblink = \"oui\"\nforme = \"bar\"\n").expect("lisible");
+        assert_eq!(
+            messages(&read.issues),
+            vec![
+                "cursor.blink : ligne 2 : booléen attendu, texte trouvé, ignoré",
+                "cursor.forme : ligne 3 : clé inconnue, ignorée",
+            ]
+        );
+        assert_eq!(read.raw.cursor_blink, None);
     }
 
     #[test]

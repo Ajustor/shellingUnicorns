@@ -211,6 +211,8 @@ fn le_modele_se_relit_sans_probleme_et_donne_les_defauts() {
             "copy",
             "open_settings",
             "option_as_alt",
+            "style",
+            "blink",
         ] {
             assert!(
                 open.lines()

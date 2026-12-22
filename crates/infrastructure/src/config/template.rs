@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 
 use domain::config::Config;
+use domain::cursor::CursorStyle;
 use domain::keys::{Action, OptionAsAlt, Platform};
 use domain::session::CloseOnExit;
 use domain::update::UpdatePolicy;
@@ -30,6 +31,14 @@ fn option_as_alt_name(option: OptionAsAlt) -> &'static str {
         OptionAsAlt::Left => "left",
         OptionAsAlt::Right => "right",
         OptionAsAlt::Both => "both",
+    }
+}
+
+fn cursor_style_name(style: CursorStyle) -> &'static str {
+    match style {
+        CursorStyle::Block => "block",
+        CursorStyle::Bar => "bar",
+        CursorStyle::Underline => "underline",
     }
 }
 
@@ -86,6 +95,12 @@ pub fn template(platform: Platform) -> String {
 # Épaisseur du texte, de 1.0 (gras) à 3.0 (fin).
 # gamma = {gamma}
 
+[cursor]
+# Le curseur des programmes qui n'en demandent pas : block, bar, underline.
+# style = "{cursor_style}"
+# Clignotant (530 ms, seulement quand la fenêtre a le focus).
+# blink = {cursor_blink}
+
 [keys]
 # Raccourcis : un texte ou un tableau de textes par action, comme
 # "Ctrl+Shift+C". Le premier d'un conflit gagne.
@@ -103,5 +118,7 @@ pub fn template(platform: Platform) -> String {
         size = defaults.font_size,
         gamma = defaults.font_gamma,
         option_as_alt = option_as_alt_name(defaults.option_as_alt),
+        cursor_style = cursor_style_name(defaults.cursor_style),
+        cursor_blink = defaults.cursor_blink,
     )
 }
