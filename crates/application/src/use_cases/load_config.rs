@@ -5,6 +5,7 @@ use domain::config::{Config, ConfigIssue};
 use domain::keys::Platform;
 use domain::theme::Theme;
 
+use crate::errors::ConfigError;
 use crate::ports::ConfigStore;
 
 /// La configuration à utiliser et ce qui a été remplacé par un défaut.
@@ -20,11 +21,37 @@ pub struct LoadConfig<'a> {
 }
 
 impl LoadConfig<'_> {
-    /// N'échoue jamais : un fichier absent ou illisible donne les défauts.
-    /// Les problèmes : ceux de la lecture de config.toml, puis de sa
-    /// validation (préfixés de leur ligne quand elle est connue), puis ceux
-    /// des thèmes.
+    /// Au démarrage. N'échoue jamais : un fichier absent ou illisible
+    /// donne les défauts. Les problèmes : ceux de la lecture de
+    /// config.toml, puis de sa validation (préfixés de leur ligne quand
+    /// elle est connue), puis ceux des thèmes.
     pub fn execute(&self) -> LoadedConfig {
+        self.load(|error| {
+            (
+                Config::defaults(self.platform),
+                ConfigIssue::new("config.toml", error.to_string()),
+            )
+        })
+    }
+
+    /// Le fichier a changé, l'app tourne avec `current`. Comme
+    /// [`LoadConfig::execute`], sauf un fichier illisible (TOML invalide
+    /// enregistré en cours de frappe, fichier verrouillé par l'éditeur) :
+    /// `current` est gardée, seul le bandeau le dit. Un fichier supprimé
+    /// redonne les défauts (voulu).
+    pub fn reload(&self, current: &Config) -> LoadedConfig {
+        self.load(|error| {
+            (
+                current.clone(),
+                ConfigIssue::new(
+                    "config.toml",
+                    format!("{error} ; réglages précédents gardés"),
+                ),
+            )
+        })
+    }
+
+    fn load(&self, unreadable: impl FnOnce(ConfigError) -> (Config, ConfigIssue)) -> LoadedConfig {
         let (themes, theme_issues) = self.themes();
         let (config, mut issues) =
             match self.store.load() {
@@ -43,10 +70,10 @@ impl LoadConfig<'_> {
                     ));
                     (config, issues)
                 }
-                Err(error) => (
-                    Config::defaults(self.platform),
-                    vec![ConfigIssue::new("config.toml", error.to_string())],
-                ),
+                Err(error) => {
+                    let (config, issue) = unreadable(error);
+                    (config, vec![issue])
+                }
             };
         issues.extend(theme_issues);
         LoadedConfig { config, issues }
@@ -293,5 +320,70 @@ mod tests {
         let loaded = run(store);
         let keys: Vec<&str> = loaded.issues.iter().map(|i| i.key.as_str()).collect();
         assert_eq!(keys, vec!["config.toml", "themes/faux.toml"]);
+    }
+
+    mod relecture {
+        use super::*;
+
+        fn reload(store: FakeConfigStore, current: &Config) -> LoadedConfig {
+            LoadConfig {
+                store: &store,
+                platform: Platform::Linux,
+            }
+            .reload(current)
+        }
+
+        fn current() -> Config {
+            Config {
+                font_size: 16.0,
+                ..Config::defaults(Platform::Linux)
+            }
+        }
+
+        #[rstest::rstest]
+        #[case::toml_invalide(ConfigError::Parse { line: 3, message: "valeur attendue".into() },
+            "ligne 3 : valeur attendue ; réglages précédents gardés")]
+        #[case::fichier_verrouille(ConfigError::Io("partage refusé".into()),
+            "illisible : partage refusé ; réglages précédents gardés")]
+        fn un_fichier_illisible_garde_les_reglages_en_cours(
+            #[case] error: ConfigError,
+            #[case] message: &str,
+        ) {
+            let mut store = FakeConfigStore::new(Err(error));
+            store.themes = ReadThemes {
+                themes: Vec::new(),
+                issues: vec![ConfigIssue::new("themes/faux.toml", "…")],
+            };
+            let loaded = reload(store, &current());
+            assert_eq!(loaded.config, current());
+            assert_eq!(
+                loaded.issues,
+                vec![
+                    ConfigIssue::new("config.toml", message),
+                    ConfigIssue::new("themes/faux.toml", "…"),
+                ]
+            );
+        }
+
+        #[test]
+        fn un_fichier_supprime_redonne_les_defauts() {
+            let loaded = reload(FakeConfigStore::new(Ok(None)), &current());
+            assert_eq!(loaded.config, Config::defaults(Platform::Linux));
+            assert!(loaded.issues.is_empty());
+        }
+
+        #[test]
+        fn un_fichier_lisible_est_lu_comme_au_demarrage() {
+            let read = ReadConfig {
+                raw: RawConfig {
+                    font_size: Some(11.0),
+                    ..RawConfig::default()
+                },
+                ..ReadConfig::default()
+            };
+            let loaded = reload(FakeConfigStore::new(Ok(Some(read.clone()))), &current());
+            assert_eq!(loaded, run(FakeConfigStore::new(Ok(Some(read)))));
+            assert_eq!(loaded.config.font_size, 11.0);
+        }
     }
 }

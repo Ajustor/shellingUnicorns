@@ -271,4 +271,39 @@ mod tests {
             );
         }
     }
+
+    /// Un config.toml illisible enregistré à chaud (TOML invalide, fichier
+    /// verrouillé) garde la configuration : aucun effet, la taille choisie
+    /// au clavier reste.
+    #[test]
+    fn un_fichier_illisible_a_chaud_ne_change_rien() {
+        use application::errors::ConfigError;
+        use application::fakes::FakeConfigStore;
+        use application::use_cases::load_config::LoadConfig;
+
+        let current = Config {
+            font_size: 16.0,
+            theme: Theme {
+                background: Rgb::hex(0),
+                ..Theme::unicorns()
+            },
+            ..base()
+        };
+        let store = FakeConfigStore::new(Err(ConfigError::Parse {
+            line: 2,
+            message: "valeur attendue".into(),
+        }));
+        let reloaded = LoadConfig {
+            store: &store,
+            platform: Platform::Windows,
+        }
+        .reload(&current);
+        assert_eq!(apply(&current, &reloaded.config), Vec::<Effect>::new());
+        let zoomed = 20.0;
+        assert_eq!(
+            font_points_after(zoomed, current.font_size, reloaded.config.font_size),
+            zoomed
+        );
+        assert_eq!(reloaded.issues.len(), 1);
+    }
 }

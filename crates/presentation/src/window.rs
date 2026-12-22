@@ -684,7 +684,7 @@ impl Running {
             store: self.config_store.as_ref(),
             platform: self.platform,
         }
-        .execute();
+        .reload(&self.config);
         let old = std::mem::replace(&mut self.config, loaded.config);
         let effects = settings::apply(&old, &self.config);
         log::info!(
