@@ -64,14 +64,26 @@ pub fn font_points_after(current: f32, old_file: f32, new_file: f32) -> f32 {
     }
 }
 
+/// Un problème avec son fichier : config.toml devant ses clés, son nom
+/// seul quand le fichier entier est en cause, rien devant un thème (sa
+/// clé est déjà son fichier, ou le dossier themes).
+fn issue_text(issue: &ConfigIssue) -> String {
+    if issue.key == "config.toml" || issue.key == "themes" || issue.key.starts_with("themes/") {
+        issue.to_string()
+    } else {
+        format!("config.toml : {issue}")
+    }
+}
+
 /// Le texte du bandeau des problèmes de la configuration : le premier en
 /// entier, le nombre des autres ; `None` s'il n'y en a pas.
 pub fn issues_banner(issues: &[ConfigIssue]) -> Option<String> {
     let (first, others) = issues.split_first()?;
+    let first = issue_text(first);
     Some(match others.len() {
-        0 => format!("config.toml : {first}"),
+        0 => first,
         n => format!(
-            "config.toml : {} problèmes — {first} (et {n} {})",
+            "{} problèmes de configuration — {first} (et {n} {})",
             n + 1,
             if n == 1 { "autre" } else { "autres" }
         ),
@@ -186,16 +198,30 @@ mod tests {
         assert_eq!(issues_banner(&[]), None);
     }
 
-    #[test]
-    fn le_bandeau_d_un_probleme() {
-        let issues = [ConfigIssue::new(
-            "font.size",
-            "ligne 4 : 100 hors de 6 à 72, 12 gardé",
-        )];
-        assert_eq!(
-            issues_banner(&issues).as_deref(),
-            Some("config.toml : font.size : ligne 4 : 100 hors de 6 à 72, 12 gardé")
-        );
+    #[rstest]
+    #[case::une_cle(
+        ConfigIssue::new("font.size", "ligne 4 : 100 hors de 6 à 72, 12 gardé"),
+        "config.toml : font.size : ligne 4 : 100 hors de 6 à 72, 12 gardé"
+    )]
+    // Le fichier entier en cause : son nom une seule fois.
+    #[case::le_fichier(
+        ConfigIssue::new(
+            "config.toml",
+            "ligne 3 : valeur attendue ; réglages précédents gardés"
+        ),
+        "config.toml : ligne 3 : valeur attendue ; réglages précédents gardés"
+    )]
+    // Un thème : son fichier, pas config.toml.
+    #[case::un_theme(
+        ConfigIssue::new("themes/nuit.toml", "ligne 2 : background : « x » illisible"),
+        "themes/nuit.toml : ligne 2 : background : « x » illisible"
+    )]
+    #[case::un_nom_de_theme_pris(
+        ConfigIssue::new("themes", "thème « Nuit » : nom déjà pris"),
+        "themes : thème « Nuit » : nom déjà pris"
+    )]
+    fn le_bandeau_d_un_probleme(#[case] issue: ConfigIssue, #[case] expected: &str) {
+        assert_eq!(issues_banner(&[issue]).as_deref(), Some(expected));
     }
 
     #[test]
@@ -208,14 +234,19 @@ mod tests {
         assert_eq!(
             issues_banner(&issues).as_deref(),
             Some(
-                "config.toml : 3 problèmes — fonte : ligne 2 : clé inconnue, ignorée (et 2 autres)"
+                "3 problèmes de configuration — config.toml : fonte : ligne 2 : clé inconnue, ignorée (et 2 autres)"
             )
         );
         assert_eq!(
             issues_banner(&issues[..2]).as_deref(),
             Some(
-                "config.toml : 2 problèmes — fonte : ligne 2 : clé inconnue, ignorée (et 1 autre)"
+                "2 problèmes de configuration — config.toml : fonte : ligne 2 : clé inconnue, ignorée (et 1 autre)"
             )
+        );
+        // Un thème en premier : sans config.toml.
+        assert_eq!(
+            issues_banner(&[issues[2].clone(), issues[0].clone()]).as_deref(),
+            Some("2 problèmes de configuration — themes/nuit.toml : ligne 1 : … (et 1 autre)")
         );
     }
 

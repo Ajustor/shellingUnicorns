@@ -195,7 +195,9 @@ fn config_band(ui: &mut egui::Ui, text: &str) -> bool {
             ui.horizontal(|ui| {
                 let clicked = ui.button("Ouvrir").clicked();
                 let color = unicorns_ui::kit::readable(ui, p.warning);
-                ui.label(RichText::new(text).color(color).strong());
+                // Une ligne, coupée à la largeur de la fenêtre : egui montre
+                // le texte entier au survol d'un libellé tronqué.
+                ui.add(egui::Label::new(RichText::new(text).color(color).strong()).truncate());
                 clicked
             })
             .inner
@@ -396,5 +398,53 @@ mod tests {
         // Les autres bandes n'en changent pas.
         assert_eq!(state.warning, None);
         assert_eq!(state.info, None);
+    }
+
+    /// Une image sans GPU, fenêtre de `width` × 600 points : la zone de la
+    /// grille, et le texte de la bande de la configuration tel que dessiné
+    /// (sa largeur, coupé ou non).
+    fn frame_with_config(width: f32, config: Option<&str>) -> (egui::Rect, Option<(f32, bool)>) {
+        let ctx = egui::Context::default();
+        let state = ChromeState::new(None, &PaneState::Running, None, None)
+            .with_config(config.map(Into::into));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut grid = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| grid = super::ui(ui, &state).grid);
+        output.textures_delta.clear();
+        let band = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text.starts_with("config.toml") => {
+                    Some((text.galley.rect.width(), text.galley.elided))
+                }
+                _ => None,
+            });
+        (grid, band)
+    }
+
+    /// Un long problème tient sur une ligne, coupé à la largeur de la
+    /// fenêtre (le texte entier au survol, comme tout libellé tronqué
+    /// d'egui) : la grille ne rétrécit pas plus que pour un court.
+    #[test]
+    fn un_long_probleme_tient_sur_une_ligne() {
+        let (short, band) = frame_with_config(500.0, Some("config.toml : fonte : ligne 2"));
+        assert_eq!(band.map(|(_, elided)| elided), Some(false));
+        let long =
+            "config.toml : font.family : ligne 3 : « Une police au nom très long » introuvable ; "
+                .repeat(4);
+        let (truncated, band) = frame_with_config(500.0, Some(&long));
+        let (without, _) = frame_with_config(500.0, None);
+        assert!(short.height() < without.height());
+        assert_eq!(truncated.height(), short.height());
+        let (drawn, elided) = band.expect("la bande");
+        assert!(elided, "texte coupé");
+        assert!(drawn < 500.0, "dessiné sur {drawn}");
     }
 }

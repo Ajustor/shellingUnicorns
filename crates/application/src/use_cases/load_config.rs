@@ -88,7 +88,7 @@ impl LoadConfig<'_> {
         for theme in read.themes {
             if Theme::find(&theme.name, &themes).is_some() {
                 issues.push(ConfigIssue::new(
-                    "theme",
+                    "themes",
                     format!("thème « {} » : nom déjà pris", theme.name),
                 ));
             } else {
@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(
             loaded.issues,
             vec![ConfigIssue::new(
-                "theme",
+                "themes",
                 "thème « Unicorns » : nom déjà pris"
             )]
         );
@@ -262,7 +262,7 @@ mod tests {
         assert_eq!(loaded.config.theme, nuit());
         assert_eq!(
             loaded.issues,
-            vec![ConfigIssue::new("theme", "thème « Nuit » : nom déjà pris")]
+            vec![ConfigIssue::new("themes", "thème « Nuit » : nom déjà pris")]
         );
     }
 
