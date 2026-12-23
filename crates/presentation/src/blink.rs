@@ -28,6 +28,37 @@ pub fn blink_phase(now: Instant, last_activity: Instant) -> (bool, Instant) {
     )
 }
 
+/// Ce que la boucle fait avant d'attendre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopWake {
+    /// Une image maintenant.
+    Redraw,
+    /// Dormir jusque-là.
+    Until(Instant),
+    /// Dormir jusqu'au prochain événement.
+    Wait,
+}
+
+/// La décision de `about_to_wait` : l'image demandée (`next_repaint`) et
+/// le clignotement (`blink` : le curseur dessiné n'est plus dans la bonne
+/// phase, et le prochain basculement). L'échéance d'un basculement passe
+/// avant que la boucle la voie : c'est la phase dessinée qui dit s'il faut
+/// une image, pas l'heure.
+pub fn wake(
+    next_repaint: Option<Instant>,
+    blink: Option<(bool, Instant)>,
+    now: Instant,
+) -> LoopWake {
+    if blink.is_some_and(|(stale, _)| stale) {
+        return LoopWake::Redraw;
+    }
+    match (next_repaint, blink.map(|(_, at)| at)) {
+        (Some(at), _) if now >= at => LoopWake::Redraw,
+        (Some(a), Some(b)) => LoopWake::Until(a.min(b)),
+        (a, b) => a.or(b).map_or(LoopWake::Wait, LoopWake::Until),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +116,36 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(blinks(blinking, visible, focused, minimized), expected);
+    }
+
+    #[test]
+    fn un_curseur_dessine_dans_la_mauvaise_phase_demande_une_image() {
+        let now = Instant::now();
+        // Réveillée juste après le basculement : le suivant est à 530 ms,
+        // mais l'image dessinée est encore dans l'ancienne phase.
+        assert_eq!(
+            wake(None, Some((true, now + MS(529))), now),
+            LoopWake::Redraw
+        );
+        assert_eq!(
+            wake(None, Some((false, now + MS(529))), now),
+            LoopWake::Until(now + MS(529))
+        );
+    }
+
+    #[test]
+    fn la_premiere_echeance_l_emporte() {
+        let now = Instant::now();
+        assert_eq!(
+            wake(Some(now + MS(100)), Some((false, now + MS(300))), now),
+            LoopWake::Until(now + MS(100))
+        );
+        assert_eq!(
+            wake(Some(now + MS(400)), Some((false, now + MS(300))), now),
+            LoopWake::Until(now + MS(300))
+        );
+        assert_eq!(wake(Some(now), None, now), LoopWake::Redraw);
+        assert_eq!(wake(Some(now - MS(1)), None, now), LoopWake::Redraw);
+        assert_eq!(wake(None, None, now), LoopWake::Wait);
     }
 }

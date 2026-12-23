@@ -24,7 +24,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
 use crate::atlas::{Atlases, GlyphAtlas};
-use crate::blink::{blink_phase, blinks};
+use crate::blink::{self, blink_phase, blinks, LoopWake};
 use crate::chrome::ChromeState;
 use crate::font::{
     choose_primary, missing_font_text, PrimaryChoice, Rasterizer, Variants, EMBEDDED,
@@ -459,19 +459,21 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // Le clignotement du curseur : un réveil à son prochain
         // basculement, seulement s'il clignote (focus, pas réduite).
-        let blink = self.running.as_ref().and_then(Running::next_blink);
-        let next = match (self.next_repaint, blink) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let Some(running) = self.running.as_ref() else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
         };
-        match (next, self.running.as_ref()) {
-            (Some(at), Some(running)) if Instant::now() >= at => {
+        let blink = running
+            .next_blink()
+            .map(|at| (running.cursor_lit_now() != running.cursor_lit, at));
+        match blink::wake(self.next_repaint, blink, Instant::now()) {
+            LoopWake::Redraw => {
                 self.next_repaint = None;
                 running.window.request_redraw();
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
-            (Some(at), Some(_)) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
-            _ => event_loop.set_control_flow(ControlFlow::Wait),
+            LoopWake::Until(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            LoopWake::Wait => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 }
