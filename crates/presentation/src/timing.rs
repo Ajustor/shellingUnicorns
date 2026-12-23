@@ -22,9 +22,13 @@ pub enum Milestone {
     FirstBytes,
     /// La première image présentée avec du texte du programme.
     FirstText,
-    /// Le fil des polices du système a fini.
+    /// Le fil des polices du système a fini. Le dernier : voir
+    /// l'assertion sur la taille de `Passed`.
     SystemFonts,
 }
+
+// Un bit par jalon dans `Passed` (u16) : le dernier doit y tenir.
+const _: () = assert!((Milestone::SystemFonts as u32) < u16::BITS);
 
 impl Milestone {
     pub fn label(self) -> &'static str {

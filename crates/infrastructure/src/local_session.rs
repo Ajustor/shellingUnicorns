@@ -74,7 +74,7 @@ struct ParserShared {
     modes: AtomicU32,
     /// Les octets analysés depuis l'ouverture : un `fetch_add` par passage
     /// sous le verrou, pas par octet.
-    bytes: AtomicU64,
+    bytes: Arc<AtomicU64>,
     /// La sortie est entièrement analysée (fin de fichier vue) ou le fil
     /// d'analyse s'est arrêté.
     drained: AtomicBool,
@@ -686,8 +686,8 @@ impl TerminalSession for LocalSession {
         lock(&self.title).clone()
     }
 
-    fn bytes_received(&self) -> u64 {
-        self.shared.bytes.load(Ordering::Relaxed)
+    fn bytes_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.shared.bytes)
     }
 
     fn set_colors(&mut self, theme: &Theme) {

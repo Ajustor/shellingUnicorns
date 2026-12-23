@@ -2,9 +2,9 @@
 //! son redimensionnement, la fin de son processus et sa relance.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Instant;
 
@@ -39,14 +39,31 @@ impl Drop for NotifyOnDrop {
 /// programme » au premier appel, puis transmet.
 struct FirstNotify {
     inner: Arc<dyn Notify>,
+    /// Le compteur d'octets de la session, une fois ouverte.
+    counter: OnceLock<Arc<AtomicU64>>,
     seen: AtomicBool,
+}
+
+impl FirstNotify {
+    /// Le jalon, la première fois que le compteur est non nul (pas sur un
+    /// réveil de fin, de défilement ou de sélection).
+    fn check(&self) {
+        if self.seen.load(Ordering::Relaxed) {
+            return;
+        }
+        let received = self
+            .counter
+            .get()
+            .is_some_and(|counter| counter.load(Ordering::Relaxed) > 0);
+        if received && !self.seen.swap(true, Ordering::Relaxed) {
+            timing::milestone(Milestone::FirstBytes, None);
+        }
+    }
 }
 
 impl Notify for FirstNotify {
     fn notify(&self) {
-        if !self.seen.swap(true, Ordering::Relaxed) {
-            timing::milestone(Milestone::FirstBytes, None);
-        }
+        self.check();
         self.inner.notify();
     }
 }
@@ -318,14 +335,22 @@ impl Pane {
                         factory: factory.as_mut(),
                         detector: shells.as_ref(),
                     };
-                    let notify: Arc<dyn Notify> = Arc::new(FirstNotify {
+                    let first = Arc::new(FirstNotify {
                         inner: Arc::clone(&notify),
+                        counter: OnceLock::new(),
                         seen: AtomicBool::new(false),
                     });
-                    match command {
+                    let notify = Arc::clone(&first) as Arc<dyn Notify>;
+                    let opened = match command {
                         Some(command) => open.launch(command, size, notify),
                         None => open.execute(preferred.as_deref(), size, notify),
+                    };
+                    if let Ok(opened) = &opened {
+                        let _ = first.counter.set(opened.session.bytes_counter());
+                        // Des octets ont pu arriver avant : vus maintenant.
+                        first.check();
                     }
+                    opened
                 };
                 if let Ok(opened) = &opened {
                     timing::milestone(Milestone::ProcessSpawned, Some(&opened.profile.name));

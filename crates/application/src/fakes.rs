@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use domain::cursor::CursorStyle;
@@ -89,7 +89,7 @@ struct Screen {
     cell_pixels: Option<(u16, u16)>,
     default_cursor: Option<(CursorStyle, bool)>,
     /// Les octets écrits à l'écran (écho et `print`).
-    received: u64,
+    received: Arc<AtomicU64>,
 }
 
 /// Une sélection du faux, en lignes absolues (indices de `lines`) : les
@@ -142,7 +142,8 @@ impl Screen {
     }
 
     fn push_text(&mut self, text: &str) -> usize {
-        self.received += text.len() as u64;
+        self.received
+            .fetch_add(text.len() as u64, Ordering::Relaxed);
         let before = self.lines.len();
         for ch in text.chars() {
             match ch {
@@ -469,8 +470,8 @@ impl TerminalSession for FakeSession {
         lock(&self.screen).title.clone()
     }
 
-    fn bytes_received(&self) -> u64 {
-        lock(&self.screen).received
+    fn bytes_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&lock(&self.screen).received)
     }
 
     fn set_colors(&mut self, theme: &Theme) {
@@ -573,7 +574,7 @@ impl SessionFactory for FakeSessionFactory {
             cell_pixels: None,
             // La session neuve part du curseur réglé de la fabrique.
             default_cursor: self.default_cursor,
-            received: 0,
+            received: Arc::default(),
         }));
         self.opened.push((profile.name.clone(), size));
         self.profiles.push(profile.clone());

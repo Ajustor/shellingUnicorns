@@ -5,6 +5,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use domain::config::{ConfigIssue, RawConfig};
@@ -83,9 +84,14 @@ pub trait TerminalSession: Send {
     /// Le titre demandé par le programme (OSC 0/2), s'il y en a un. Lu
     /// après un [`Notify`].
     fn title(&self) -> Option<String>;
-    /// Les octets reçus du programme et analysés depuis l'ouverture
-    /// (mesure du flot ; sans verrou).
-    fn bytes_received(&self) -> u64;
+    /// Le compteur des octets reçus du programme et analysés depuis
+    /// l'ouverture (mesures du flot et du démarrage), lisible depuis
+    /// n'importe quel fil sans la session.
+    fn bytes_counter(&self) -> Arc<AtomicU64>;
+    /// La valeur du compteur (sans verrou).
+    fn bytes_received(&self) -> u64 {
+        self.bytes_counter().load(Ordering::Relaxed)
+    }
     /// Les couleurs du thème, pour répondre aux demandes du programme
     /// (OSC 4, 10, 11, 12). Ne change pas l'affichage.
     fn set_colors(&mut self, theme: &Theme);
