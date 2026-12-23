@@ -1072,18 +1072,19 @@ impl Running {
             pressed: event.state == ElementState::Pressed,
             location: event.location,
         };
-        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-        let Some(mut input) = keymap::to_input(&parts, self.modifiers.state(), cfg!(windows)) else {
-            return false;
-        };
         // macOS : Option du côté non réglé compose, sans Alt.
         #[cfg(target_os = "macos")]
-        keymap::apply_option_side(
-            &mut input,
+        let state = keymap::option_modifiers(
+            self.modifiers.state(),
             self.config.option_as_alt,
             self.modifiers.lalt_state(),
             self.modifiers.ralt_state(),
         );
+        #[cfg(not(target_os = "macos"))]
+        let state = self.modifiers.state();
+        let Some(input) = keymap::to_input(&parts, state, cfg!(windows)) else {
+            return false;
+        };
         let pane = &self.pane;
         let has_selection = || pane.has_selection();
         match keymap::route(&self.keys, &input, keymap::implemented, has_selection) {

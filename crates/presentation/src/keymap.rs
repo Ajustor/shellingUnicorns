@@ -126,9 +126,12 @@ pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState, altgr: bool) -> Opt
     let text = match key {
         DomainKey::Named(_) => None,
         // Alt (ou Ctrl) seul + lettre non latine : la lettre de la touche
-        // physique, sans le texte de la disposition (Alt+ф → ESC a). Avec
-        // Ctrl+Alt (AltGr sous Windows), le texte reste.
-        DomainKey::Char(_) if (mods.ctrl != mods.alt) && latin_fallback(parts) => None,
+        // physique, sans le texte de la disposition (Alt+ф → ESC a,
+        // Maj+Alt+Ф → ESC A). Avec Ctrl+Alt (AltGr sous Windows), le texte
+        // reste.
+        DomainKey::Char(c) if (mods.ctrl != mods.alt) && latin_fallback(parts) => {
+            (mods.alt && mods.shift).then(|| c.to_ascii_uppercase().to_string())
+        }
         DomainKey::Char(_) => parts.text.map(str::to_string),
     };
     Some(KeyInput {
@@ -141,22 +144,25 @@ pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState, altgr: bool) -> Opt
 }
 
 /// macOS : Option pressée d'un côté que `option_as_alt` ne règle pas
-/// compose un caractère ; elle n'ajoute alors pas Alt (`ESC`). Côtés
-/// inconnus du système : rien ne change.
+/// compose un caractère ; elle n'est alors pas Alt, et la touche garde le
+/// texte composé. À appliquer avant [`to_input`] (qui, avec Alt, prend la
+/// lettre physique). Côtés inconnus du système : rien ne change.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn apply_option_side(
-    input: &mut KeyInput,
+pub fn option_modifiers(
+    state: ModifiersState,
     option: OptionAsAlt,
     left: ModifiersKeyState,
     right: ModifiersKeyState,
-) {
-    let known = |state| state != ModifiersKeyState::Unknown;
-    if !known(left) && !known(right) {
-        return;
-    }
-    let pressed = |state| state == ModifiersKeyState::Pressed;
-    if input.mods.alt && !option.alt_applies(pressed(left), pressed(right)) {
-        input.mods.alt = false;
+) -> ModifiersState {
+    let known = |side| side != ModifiersKeyState::Unknown;
+    let pressed = |side| side == ModifiersKeyState::Pressed;
+    if state.alt_key()
+        && (known(left) || known(right))
+        && !option.alt_applies(pressed(left), pressed(right))
+    {
+        state - ModifiersState::ALT
+    } else {
+        state
     }
 }
 
@@ -837,10 +843,41 @@ mod tests {
         #[case] right: ModifiersKeyState,
         #[case] alt: bool,
     ) {
+        let state = option_modifiers(ALT, option, left, right);
+        assert_eq!(state.alt_key(), alt);
         let e = ch("é");
-        let mut input =
-            convert(&e, &ch("e"), KeyCode::KeyE, Some("é"), true, ALT).expect("une saisie");
-        apply_option_side(&mut input, option, left, right);
+        let input =
+            convert(&e, &ch("e"), KeyCode::KeyE, Some("é"), true, state).expect("une saisie");
         assert_eq!(input.mods.alt, alt);
+    }
+
+    /// Disposition russe, Option du côté non réglé : le caractère composé
+    /// part tel quel (pas la lettre physique sans Alt).
+    #[test]
+    fn option_non_reglee_garde_le_texte_d_une_disposition_non_latine() {
+        let state = option_modifiers(
+            ALT,
+            OptionAsAlt::None,
+            ModifiersKeyState::Pressed,
+            ModifiersKeyState::Unknown,
+        );
+        let ef = ch("ф");
+        let input = convert(&ef, &ef, KeyCode::KeyA, Some("ф"), true, state).expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some("ф".as_bytes().to_vec())
+        );
+    }
+
+    /// Maj+Alt sur une lettre cyrillique : ESC et la majuscule physique.
+    #[test]
+    fn maj_alt_lettre_cyrillique_envoie_echap_et_la_majuscule() {
+        let (big, small) = (ch("Ф"), ch("ф"));
+        let input =
+            convert(&big, &small, KeyCode::KeyA, Some("Ф"), true, ALT | SHIFT).expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some(b"\x1bA".to_vec())
+        );
     }
 }
