@@ -335,8 +335,13 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         running.session_stale = true;
-        running.flow.woken(Instant::now());
         let minimized = running.window.is_minimized() == Some(true);
+        // Réduite, la fenêtre ne dessine pas : pas un gel.
+        if minimized {
+            running.flow.suspend();
+        } else {
+            running.flow.woken(Instant::now());
+        }
         if rearm_on_event(
             minimized,
             running.last_frame,

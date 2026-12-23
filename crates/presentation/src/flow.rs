@@ -38,16 +38,25 @@ impl FlowStats {
         self.woken.get_or_insert(now);
     }
 
-    /// Une image est présentée ; `bytes` : les octets reçus jusqu'ici. Si
-    /// de la sortie est arrivée depuis l'image précédente, l'écart compte
-    /// depuis cette image, ou depuis le réveil s'il est plus récent (une
-    /// sortie après un long repos n'est pas une interface figée).
+    /// La fenêtre est réduite : pas d'images à attendre, l'écart en cours
+    /// ne compte pas (le réveil vu avant est oublié).
+    pub fn suspend(&mut self) {
+        self.woken = None;
+    }
+
+    /// Une image est présentée ; `bytes` : les octets qu'elle montre. Si de
+    /// la sortie est arrivée depuis l'image précédente, l'écart compte
+    /// depuis le réveil par la session, ou depuis l'image précédente si
+    /// elle est plus récente (une sortie après un long repos n'est pas une
+    /// interface figée). Sans réveil vu (fenêtre réduite, image demandée
+    /// par autre chose), pas d'écart : rien ne dit depuis quand la sortie
+    /// attendait.
     pub fn frame(&mut self, now: Instant, bytes: u64) {
         if bytes > self.bytes {
-            let since = match (self.last_frame, self.woken) {
-                (Some(frame), Some(woken)) => Some(frame.max(woken)),
-                (frame, woken) => frame.or(woken),
-            };
+            let since = self.woken.map(|woken| match self.last_frame {
+                Some(frame) => frame.max(woken),
+                None => woken,
+            });
             if let Some(since) = since {
                 self.max_gap = self.max_gap.max(now.saturating_duration_since(since));
                 self.first.get_or_insert(since);
