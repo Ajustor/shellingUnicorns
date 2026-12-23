@@ -633,3 +633,20 @@ Décomposition et pistes chiffrées :
   visible en release sous Windows (pas de console : `AttachConsole`
   demanderait de l'`unsafe` ou une dépendance) ; la ligne `latence :` ne
   compte pas l'IME.
+
+### Décisions de l'utilisateur (23/12/2026)
+
+- Mémoire : objectif du brief révisé à **< 150 Mo privés** (≈ 105 mesurés).
+- Démarrage : objectif révisé à **fenêtre affichée en < 500 ms**, sans le
+  chargement du shell (300–470 ms mesurés).
+- ConPTY récente : essayée avant de décider. NuGet
+  `Microsoft.Windows.Console.ConPTY` 1.25.261218001 (`conpty.dll` et
+  `OpenConsole.exe` x64 posés à côté d'une copie de l'exécutable ;
+  portable-pty les charge depuis le dossier de l'exe). `cat` de 100 Mo,
+  3 runs complets : 59,7 / 100,0 / 66,2 s (1,7 / 1,0 / 1,5 Mo/s), écart
+  max 18–36 ms ; 100,01 Mo reçus au lieu de 104,2 (c'est bien elle qui
+  sert). **Aucun gain** : on ne la livre pas. Le plafond est côté hôte de
+  console (`type` de cmd vers une console), pas dans l'app. La
+  comparaison avec Windows Terminal reste à faire à la main.
+- Liste de vérification macOS et Linux : faite par l'utilisateur, avant
+  le jalon 5.
