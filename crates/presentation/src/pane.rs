@@ -2,6 +2,7 @@
 //! son redimensionnement, la fin de son processus et sa relance.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -19,6 +20,8 @@ use domain::theme::Theme;
 use domain::view::{Scroll, SelectOp};
 use domain::vt::{KeyInput, MouseInput, TermModes};
 
+use crate::timing::{self, Milestone};
+
 /// Le message d'un fil d'ouverture arrêté sans résultat (panique).
 const OPENING_THREAD_STOPPED: &str = "le fil d'ouverture s'est arrêté";
 
@@ -29,6 +32,22 @@ struct NotifyOnDrop(Arc<dyn Notify>);
 impl Drop for NotifyOnDrop {
     fn drop(&mut self) {
         self.0.notify();
+    }
+}
+
+/// Le `Notify` donné aux sessions : marque le jalon « premiers octets du
+/// programme » au premier appel, puis transmet.
+struct FirstNotify {
+    inner: Arc<dyn Notify>,
+    seen: AtomicBool,
+}
+
+impl Notify for FirstNotify {
+    fn notify(&self) {
+        if !self.seen.swap(true, Ordering::Relaxed) {
+            timing::milestone(Milestone::FirstBytes, None);
+        }
+        self.inner.notify();
     }
 }
 
@@ -278,12 +297,17 @@ impl Pane {
                         factory: factory.as_mut(),
                         detector: shells.as_ref(),
                     };
+                    let notify: Arc<dyn Notify> = Arc::new(FirstNotify {
+                        inner: Arc::clone(&notify),
+                        seen: AtomicBool::new(false),
+                    });
                     match command {
-                        Some(command) => open.launch(command, size, Arc::clone(&notify)),
-                        None => open.execute(preferred.as_deref(), size, Arc::clone(&notify)),
+                        Some(command) => open.launch(command, size, notify),
+                        None => open.execute(preferred.as_deref(), size, notify),
                     }
                 };
                 if let Ok(opened) = &opened {
+                    timing::milestone(Milestone::ProcessSpawned, Some(&opened.profile.name));
                     log::debug!(
                         "session « {} » ouverte en {:?}",
                         opened.profile.name,

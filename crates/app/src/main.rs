@@ -85,6 +85,11 @@ fn main() -> anyhow::Result<()> {
             .map_or_else(|| "pas de dossier".into(), |dir| dir.display().to_string()),
         loaded.issues.len()
     );
+    // Le premier jalon du démarrage (les suivants : `presentation`).
+    log::info!(
+        "démarrage : configuration lue à {:.1} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
     for issue in &loaded.issues {
         log::warn!("configuration : {issue}");
     }

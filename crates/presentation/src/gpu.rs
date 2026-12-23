@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use winit::window::Window;
 
-use crate::timing::Steps;
+use crate::timing::{self, Milestone, Steps};
 
 /// Ce qui empêche d'obtenir un GPU pour la fenêtre.
 #[derive(Debug, thiserror::Error)]
@@ -140,7 +140,8 @@ impl Gpu {
         let window = Arc::clone(window);
         let size = window.inner_size();
         let (instance, surface, adapter) = open_adapter(&window, backends, steps)?;
-        log::info!("adaptateur GPU : {:?}", adapter.get_info());
+        let info = adapter.get_info();
+        log::info!("adaptateur GPU : {info:?}");
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 memory_hints: MEMORY_HINTS,
@@ -159,7 +160,9 @@ impl Gpu {
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or(GpuError::Unsupported)?;
+        steps.mark("configuration par défaut de la surface");
         let caps = surface.get_capabilities(&adapter);
+        steps.mark("capacités de la surface");
         config.present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
             wgpu::PresentMode::Mailbox
         } else {
@@ -187,6 +190,10 @@ impl Gpu {
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
         steps.mark("surface configurée");
+        timing::milestone(
+            Milestone::GpuReady,
+            Some(&format!("{:?}, {}", info.backend, info.name)),
+        );
 
         Ok(Self {
             instance,

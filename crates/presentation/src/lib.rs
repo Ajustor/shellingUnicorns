@@ -74,6 +74,7 @@ pub struct Services {
 
 /// Ouvre la fenêtre et rend la main quand elle est fermée.
 pub fn run(services: Services) -> Result<(), PresentationError> {
+    timing::set_start(services.started);
     let event_loop = EventLoop::<window::UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = window::App::new(services, event_loop.create_proxy());

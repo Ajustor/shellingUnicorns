@@ -437,3 +437,61 @@ arrêt par PID.
 - `Ime::Enabled` n'est pas suivi (seule la composition non vide compte).
 - IME sous Wayland et macOS non essayée ; le clignotement n'a pas de
   délai d'arrêt après inactivité.
+
+## Jalon 4e (bancs d'essai)
+
+Mesures en release, Windows 11, Radeon 780M (GPU intégré, Vulkan),
+écran à 165 Hz, 23/12/2026. Configuration dans un dossier de mesure
+(`SHELLING_UNICORNS_CONFIG_DIR`), aucune saisie simulée, arrêt par PID.
+
+### Démarrage
+
+`scripts/mesure-demarrage.ps1 -ConfigDir <dossier> [-Command prog,args] [-Runs 5]`
+relève les jalons `démarrage :` du journal (`info`, ms depuis le début du
+processus) et la mémoire 3 s après le texte. Médianes de 5 lancements :
+
+| Jalon (ms) | défaut (pwsh + profil) | `-e pwsh -NoLogo -NoProfile` | `-e cmd` |
+| --- | ---: | ---: | ---: |
+| configuration lue | 4 | 5 | 4 |
+| processus lancé | 113 | 135 | 67 |
+| premiers octets du programme | 132 | 163 | 83 |
+| polices du système chargées | 181 | 228 | 173 |
+| adaptateur GPU prêt | 304 | 386 | 296 |
+| première image présentée | 328 | 411 | 318 |
+| première image avec du texte du programme | 2786 | 843 | 318 |
+| fenêtre montrée | 384 | 467 | 356 |
+| working set / privée (Mo) | 132 / 106 | 131 / 105 | 126 / 106 |
+
+- **Part de l'app** (jusqu'à « fenêtre montrée ») : 355 à 470 ms, au-dessus
+  des 300 ms visés. Avec cmd, le texte du shell est dans la première image
+  (318 ms) : le shell est prêt avant le GPU.
+- **Part du shell** : pwsh sans profil met ≈ 700 ms de plus que la
+  fenêtre à écrire son invite (démarrage de .NET). « Texte » est la
+  première cellule non blanche, pas une invite prête : avec le profil de
+  l'utilisateur (≈ 7 s à lui seul), c'est son premier affichage, à 2,3 à
+  4,5 s ; l'invite vient plus tard. Le terminal n'y est pour rien : le processus
+  est lancé à ≈ 110 ms, sur son fil, pendant que le GPU s'ouvre.
+- Où va le temps de l'app (`-Log 'info,presentation=debug'`, `-e cmd`,
+  3 lancements) :
+  1. `surface.configure` (création de la chaîne d'échange Vulkan par le
+     pilote AMD) : 170 à 290 ms. Le reste de la configuration de la
+     surface (défauts, capacités) : 1 ms.
+  2. L'instance wgpu (chargeur Vulkan, couches et ICD du registre) : 90 à
+     115 ms.
+  3. `set_visible(true)` jusqu'au retour : 35 à 60 ms ; la création de
+     la fenêtre (cachée) : 18 à 24 ms ; le device : 22 à 30 ms.
+  egui, unicorns-ui, l'atlas, les pipelines et la première image (egui
+  + grille + présentation) font ensemble ≈ 30 ms.
+- Autres backends (`WGPU_BACKEND`, `-e cmd`, médianes de 3) : DX12 fenêtre
+  montrée à 473 ms (GPU prêt à 291, mais la première image à 435 :
+  compilation FXC des shaders), 160 / 143 Mo ; GL 498 ms (GPU prêt à 209,
+  première image à 457), 125 / 140 Mo. Vulkan reste le plus rapide.
+- Pas de gain simple : les deux postes lourds sont dans le pilote et le
+  chargeur Vulkan. Pistes, non faites (refonte de l'initialisation) :
+  créer l'instance wgpu sur un fil dès le début de `main`, en parallèle
+  de la boucle et de la fenêtre (≈ 100 ms au mieux, mais l'instance
+  demande aujourd'hui le handle d'affichage de la fenêtre) ; montrer la
+  fenêtre avant la configuration de la surface, avec un fond peint par
+  le système (au prix de l'éclair évité au jalon 4) ; mesurer si
+  `PresentMode::Immediate` ou une autre latence de chaîne d'échange
+  raccourcit `configure` sur ce pilote.

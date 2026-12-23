@@ -41,7 +41,7 @@ use crate::mouse::{
 use crate::palette::TermPalette;
 use crate::pane::{Pane, PaneEvent, PaneState};
 use crate::settings::{self, Effect};
-use crate::timing::Steps;
+use crate::timing::{self, Milestone, Steps};
 use crate::wake::Wake;
 use crate::{chrome, fonts_loader, PresentationError, Services};
 
@@ -295,7 +295,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 window.set_visible(true);
                 if let Some(running) = self.running.as_mut() {
-                    running.steps.mark("fenêtre affichée");
+                    running.steps.milestone(Milestone::WindowShown);
                 }
             }
             Err(error) => {
@@ -590,6 +590,7 @@ impl Running {
                 load_fonts,
                 Arc::clone(&fonts_slot),
                 move || {
+                    timing::milestone(Milestone::SystemFonts, None);
                     // La boucle est fermée : plus personne à prévenir.
                     let _ = proxy.send_event(UserEvent::FontsLoaded);
                 },
@@ -965,10 +966,6 @@ impl Running {
         let Some(fonts) = self.fonts_slot.get().cloned() else {
             return false;
         };
-        log::info!(
-            "polices du système prêtes à {:.0} ms du démarrage",
-            self.steps.total().as_secs_f64() * 1000.0
-        );
         self.rasterizer.set_fonts(Arc::clone(&fonts));
         self.fonts = Some(Arc::clone(&fonts));
         self.atlas.forget_missing();
@@ -1429,17 +1426,13 @@ impl Running {
         }
         let retry = self.paint(output.textures_delta, &primitives, pixels_per_point);
         if self.frames == 1 {
-            self.steps.mark("image 1 : présentée");
+            self.steps.milestone(Milestone::FirstFrame);
             self.log_heap("première image");
         }
         if self.text_pending && !retry {
             self.text_pending = false;
             self.text_shown = true;
-            self.steps.mark("première image avec le texte du shell");
-            log::info!(
-                "shell affiché en {:.0} ms",
-                self.steps.total().as_secs_f64() * 1000.0
-            );
+            self.steps.milestone(Milestone::FirstText);
             self.log_heap("invite affichée");
         }
 
