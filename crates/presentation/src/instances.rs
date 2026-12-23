@@ -46,7 +46,39 @@ pub struct Frame<'a> {
     /// Pixels par point : l'épaisseur du contour du curseur.
     pub scale: f32,
     /// Le texte en composition de l'IME, dessiné au curseur (caché).
-    pub preedit: Option<&'a str>,
+    pub preedit: Option<Preedit<'a>>,
+}
+
+/// Le texte en composition et la position de son curseur (octets), si
+/// l'IME la donne.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preedit<'a> {
+    pub text: &'a str,
+    pub caret: Option<usize>,
+}
+
+/// Où dessiner une composition de `text` pour le curseur en colonne
+/// `cursor_col` d'une grille de `cols` colonnes : la colonne de départ et
+/// les cellules du début à sauter. Elle commence au curseur si elle tient
+/// jusqu'au bord droit ; sinon elle recule pour finir au bord ; plus large
+/// que la grille, elle montre le côté du curseur de l'IME (`caret`,
+/// octets ; la fin sans lui).
+pub fn preedit_span(text: &str, caret: Option<usize>, cursor_col: u16, cols: u16) -> (u16, u16) {
+    let width = |s: &str| -> u16 {
+        s.chars()
+            .fold(0u16, |n, ch| n.saturating_add(u16::from(cell_width(ch))))
+    };
+    let total = width(text);
+    if cursor_col.saturating_add(total) <= cols {
+        return (cursor_col, 0);
+    }
+    if total <= cols {
+        return (cols - total, 0);
+    }
+    // Le curseur de l'IME en cellules (la fin sans lui, ou s'il ne tombe
+    // pas entre deux caractères).
+    let caret = caret.and_then(|at| text.get(..at)).map_or(total, width);
+    (0, caret.saturating_sub(cols).min(total - cols))
 }
 
 /// L'atlas a dû grandir pendant la construction : les instances sont
@@ -224,7 +256,10 @@ fn build_instances(
         cursor.col -= 1;
     }
     let cursor_cell = grid.cell(cursor.row, cursor.col);
-    let preedit = frame.preedit.filter(|text| !text.is_empty());
+    // Pas de composition à une case périmée (historique remonté).
+    let preedit = frame
+        .preedit
+        .filter(|p| !p.text.is_empty() && cursor.in_view);
     let cursor_visible = cursor.visible && cursor_cell.is_some() && preedit.is_none();
     let cursor_span = if cursor_cell.is_some_and(|c| c.flags.contains(CellFlags::WIDE)) {
         2.0
@@ -379,28 +414,34 @@ fn build_instances(
             out.push(on);
         }
     }
-    if let (Some(text), Some(_)) = (preedit, cursor_cell) {
-        let origin = [cell_x(cursor.col), cell_y(cursor.row)];
-        push_preedit(
-            text,
+    if let (Some(p), Some(_)) = (preedit, cursor_cell) {
+        let (start, skip) = preedit_span(p.text, p.caret, cursor.col, size.cols);
+        let origin = [cell_x(start), cell_y(cursor.row)];
+        let span = PreeditSpan {
             origin,
-            size.cols - cursor.col,
-            frame,
-            atlas,
-            raster,
-            out,
-        )?;
+            room: size.cols.saturating_sub(start),
+            skip,
+        };
+        push_preedit(p.text, span, frame, atlas, raster, out)?;
     }
     Ok(())
 }
 
-/// Le texte en composition à partir de `origin`, sur au plus `room`
-/// cellules (s'arrête au premier caractère qui ne tient plus) : le fond,
-/// les glyphes à leur largeur, un souligné.
-fn push_preedit(
-    text: &str,
+/// Où dessiner la composition : le coin de sa première cellule, les
+/// cellules disponibles, les cellules du début sautées.
+struct PreeditSpan {
     origin: [f32; 2],
     room: u16,
+    skip: u16,
+}
+
+/// Le texte en composition à partir de `span.origin`, ses `span.skip`
+/// premières cellules sautées, sur au plus `span.room` cellules (s'arrête
+/// au premier caractère qui ne tient plus) : le fond, les glyphes à leur
+/// largeur, un souligné.
+fn push_preedit(
+    text: &str,
+    span: PreeditSpan,
     frame: &Frame<'_>,
     atlas: &mut Atlases,
     raster: &mut dyn FnMut(char, GlyphStyle, u8) -> Option<RasterGlyph>,
@@ -411,11 +452,20 @@ fn push_preedit(
         .palette
         .cell_colors(&application::grid::Cell::default())
         .0;
+    let PreeditSpan { origin, room, skip } = span;
     let background = out.len();
     out.push(solid(origin, [0.0, m.height], frame.palette.background()));
     let mut used: u16 = 0;
+    let mut pos: u16 = 0;
     for ch in text.chars() {
         let cells = cell_width(ch);
+        let start = pos;
+        pos = pos.saturating_add(u16::from(cells));
+        // Un caractère commencé avant la coupe est sauté entier.
+        if start < skip {
+            used = pos.saturating_sub(skip);
+            continue;
+        }
         if used + u16::from(cells) > room {
             break;
         }
@@ -618,6 +668,16 @@ mod tests {
         focused: bool,
         scale: f32,
         preedit: Option<&str>,
+    ) -> (Quads, Atlases) {
+        let preedit = preedit.map(|text| Preedit { text, caret: None });
+        build_preedit(grid, focused, scale, preedit)
+    }
+
+    fn build_preedit(
+        grid: &GridBuffer,
+        focused: bool,
+        scale: f32,
+        preedit: Option<Preedit<'_>>,
     ) -> (Quads, Atlases) {
         let mut atlas = atlases(512, 512);
         let mut quads = Quads::default();
@@ -1251,14 +1311,72 @@ mod tests {
         );
     }
 
+    /// Jalon 4d (revue) : une composition qui ne tient pas jusqu'au bord
+    /// recule pour finir au bord (avant : coupée au bord droit).
     #[test]
-    fn la_composition_s_arrete_au_bord_droit() {
+    fn la_composition_recule_pour_finir_au_bord_droit() {
         let g = with_cursor(grid(4, 1, ""), 1, CursorShape::Block);
         let (quads, _) = build_full(&g, true, 1.0, Some("ab漢"));
         let out = quads.as_slice();
         let palette = TermPalette::new(&Theme::unicorns());
-        // « a », « b » tiennent (colonnes 1 et 2) ; 漢 en demanderait deux.
-        assert_eq!(kinds(out, KIND_GLYPH).len(), 2);
-        assert!(out.contains(&solid([15.0, 40.0], [20.0, 20.0], palette.background())));
+        // Quatre cellules : depuis la colonne 0.
+        assert_eq!(kinds(out, KIND_GLYPH).len(), 3);
+        assert!(out.contains(&solid([5.0, 40.0], [40.0, 20.0], palette.background())));
+    }
+
+    #[rstest::rstest]
+    #[case::tient(&"a".repeat(10), None, 40, 80, (40, 0))]
+    #[case::recule(&"a".repeat(50), None, 40, 80, (30, 0))]
+    #[case::large_en_derniere_colonne("漢a", None, 79, 80, (77, 0))]
+    #[case::plus_large_la_fin(&"a".repeat(15), None, 3, 10, (0, 5))]
+    #[case::plus_large_le_curseur_de_l_ime(&"a".repeat(15), Some(3), 3, 10, (0, 0))]
+    #[case::plus_large_le_curseur_au_milieu(&"a".repeat(30), Some(18), 3, 10, (0, 8))]
+    #[case::curseur_large_compte_double("漢漢漢漢漢漢", Some(9), 0, 4, (0, 2))]
+    fn la_place_de_la_composition(
+        #[case] text: &str,
+        #[case] caret: Option<usize>,
+        #[case] cursor_col: u16,
+        #[case] cols: u16,
+        #[case] expected: (u16, u16),
+    ) {
+        assert_eq!(preedit_span(text, caret, cursor_col, cols), expected);
+    }
+
+    /// Le curseur hors de la vue (historique remonté) : pas de composition
+    /// dessinée à une case périmée.
+    #[test]
+    fn pas_de_composition_hors_de_la_vue() {
+        let mut g = with_cursor(grid(6, 1, "abcdef"), 1, CursorShape::Block);
+        g.cursor.visible = false;
+        g.cursor.in_view = false;
+        let (quads, _) = build_full(&g, true, 1.0, Some("にa"));
+        let (hidden, _) = build_full(&g, true, 1.0, None);
+        assert_eq!(quads.as_slice(), hidden.as_slice());
+    }
+
+    /// Le curseur caché (DECTCEM) mais dans la vue : la composition s'y
+    /// dessine.
+    #[test]
+    fn la_composition_au_curseur_cache() {
+        let mut g = with_cursor(grid(6, 1, "abcdef"), 1, CursorShape::Block);
+        g.cursor.visible = false;
+        let (quads, _) = build_full(&g, true, 1.0, Some("にa"));
+        let (hidden, _) = build_full(&g, true, 1.0, None);
+        assert_ne!(quads.as_slice(), hidden.as_slice());
+    }
+
+    /// Plus large que la grille : le côté du curseur de l'IME.
+    #[test]
+    fn la_composition_plus_large_montre_le_curseur_de_l_ime() {
+        let g = with_cursor(grid(4, 1, ""), 2, CursorShape::Block);
+        let preedit = Preedit {
+            text: "abcdefgh",
+            caret: None,
+        };
+        let (quads, _) = build_preedit(&g, true, 1.0, Some(preedit));
+        // « efgh » en colonnes 0 à 3.
+        let glyphs = kinds(quads.as_slice(), KIND_GLYPH);
+        assert_eq!(glyphs.len(), 4);
+        assert_eq!(glyphs[0].pos[0], 6.0);
     }
 }

@@ -11,6 +11,8 @@
 
 use winit::event::Ime;
 
+use crate::instances::Preedit;
+
 /// Ce que la fenêtre doit faire après un événement de l'IME.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImeOutcome {
@@ -26,17 +28,21 @@ pub enum ImeOutcome {
 #[derive(Debug, Default)]
 pub struct ImeState {
     preedit: String,
+    /// Le curseur de l'IME dans la composition (octets), s'il est donné.
+    caret: Option<usize>,
 }
 
 impl ImeState {
     pub fn on_event(&mut self, event: &Ime) -> ImeOutcome {
         match event {
             Ime::Enabled => ImeOutcome::Nothing,
-            Ime::Preedit(text, _) => {
-                if *text == self.preedit {
+            Ime::Preedit(text, range) => {
+                let caret = range.map(|(_, end)| end);
+                if *text == self.preedit && caret == self.caret {
                     ImeOutcome::Nothing
                 } else {
                     self.preedit.clone_from(text);
+                    self.caret = caret;
                     ImeOutcome::Redraw
                 }
             }
@@ -68,6 +74,14 @@ impl ImeState {
     /// Le texte en composition, s'il y en a un.
     pub fn preedit(&self) -> Option<&str> {
         (!self.preedit.is_empty()).then_some(self.preedit.as_str())
+    }
+
+    /// La composition à dessiner, avec le curseur de l'IME.
+    pub fn view(&self) -> Option<Preedit<'_>> {
+        self.preedit().map(|text| Preedit {
+            text,
+            caret: self.caret,
+        })
     }
 
     /// Une touche (`KeyboardInput`) va-t-elle au shell ? Pas pendant une
@@ -161,5 +175,22 @@ mod tests {
         assert!(ime.focus_lost());
         assert_eq!(ime.preedit(), None);
         assert!(ime.passes_keys());
+    }
+
+    #[test]
+    fn le_curseur_de_l_ime_suit_la_composition() {
+        let mut ime = ImeState::default();
+        assert_eq!(ime.on_event(&preedit("にほ")), ImeOutcome::Redraw);
+        assert_eq!(
+            ime.view(),
+            Some(Preedit {
+                text: "にほ",
+                caret: Some(6)
+            })
+        );
+        // Le curseur seul bouge : à redessiner.
+        let moved = Ime::Preedit("にほ".into(), Some((3, 3)));
+        assert_eq!(ime.on_event(&moved), ImeOutcome::Redraw);
+        assert_eq!(ime.view().and_then(|p| p.caret), Some(3));
     }
 }

@@ -1484,7 +1484,7 @@ impl Running {
                 palette: &self.palette,
                 focused: self.focused,
                 scale: pixels_per_point,
-                preedit: self.ime.preedit(),
+                preedit: self.ime.view(),
             };
             let rasterizer = &mut self.rasterizer;
             let mut raster = |ch, style, span| rasterizer.rasterize(ch, style, span);
