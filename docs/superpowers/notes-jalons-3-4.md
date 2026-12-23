@@ -513,13 +513,14 @@ temps du lancement à la sortie du processus (démarrage compris, ≈ 0,4 s).
   pendant le flot est de 20 à 56 ms (objectif : < 100 ms) ; ≈ 155 images
   par seconde (écran à 165 Hz).
 - **Le débit est celui de ConPTY** : une sonde sans terminal (lecture
-  brute du PTY de portable-pty, sans analyse ni rendu, `cmd /c type`)
+  brute du PTY de portable-pty, sans analyse ni rendu, `cmd /c type` ;
+  `docs/superpowers/essais-api/conpty_debit.rs`)
   met 78 s pour le même fichier, et la session seule (analyse
   alacritty, sans fenêtre) 79 s. L'app n'ajoute rien de mesurable : le
   goulot est le ConPTY de Windows (conhost de `kernel32`), qui réécrit
   tout l'écran en VT (104,2 Mo reçus pour 100 Mo de fichier).
 - Windows Terminal livre sa propre ConPTY (`OpenConsole.exe`, plus
-  récente et bien plus rapide) : l'objectif « au moins aussi vite que
+  récente, et sans doute plus rapide : non mesuré ici) : l'objectif « au moins aussi vite que
   Windows Terminal » ne tiendra sans doute pas avec la ConPTY du
   système. Piste : portable-pty charge un `conpty.dll` posé à côté de
   l'exécutable (avec `OpenConsole.exe`), comme WezTerm ; les livrer
@@ -527,8 +528,10 @@ temps du lancement à la sortie du processus (démarrage compris, ≈ 0,4 s).
   jalon 5, puis remesurer. Pas essayé ici (binaires à télécharger et à
   livrer : décision de l'utilisateur).
 - La comparaison avec Windows Terminal est à faire à la main : la
-  commande est affichée par le script (`wt cmd /c "echo %time% & type …
-  & echo %time% & pause"`, lire les deux heures).
+  commande est affichée par le script (`wt cmd /v:on /c "echo !time! &
+  type … & echo !time! & pause"`, lire les deux heures ; avec `%time%`,
+  comme dans le plan, cmd développe les deux à l'analyse de la ligne et
+  affiche deux fois l'heure du début).
 
 ### Banc `criterion` de la grille
 

@@ -77,7 +77,7 @@ Sous macOS et Linux : `RUST_LOG=info ./target/release/shelling-unicorns 2> journ
   Molette vers le haut, Maj+PageUp / Maj+PageDown. Attendu : l'étiquette
   « ↑ n / total » ; une frappe ramène en bas.
 - [ ] **Sélection** : tirer, double-clic (mot), triple-clic (ligne),
-  Alt+tirer (bloc). Copier (Ctrl+Maj+C, Ctrl+Inser ; Cmd+C sous macOS),
+  Alt+tirer (bloc). Copier (Ctrl+Maj+C ; Cmd+C sous macOS),
   coller dans un autre programme. Attendu : texte exact, sans blancs de
   fin de ligne.
 - [ ] **Collage** : Ctrl+Maj+V, Maj+Inser, clic droit (si

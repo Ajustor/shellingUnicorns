@@ -13,7 +13,7 @@ use domain::config::{Config, ConfigIssue, FONT_SIZE_RANGE};
 use domain::grid::{CellSize, GridSize};
 use domain::keys::{Action, Key, KeyBindings, Mods, NamedKey, Platform};
 use domain::view::{Scroll, SelectOp};
-use domain::vt::{KeyInput, MouseButton};
+use domain::vt::{encode_key, KeyInput, MouseButton};
 use egui::{ViewportEvent, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -216,6 +216,9 @@ struct Running {
     flow: FlowStats,
     /// La latence touche → image, journalisée à la fermeture.
     latency: Latency,
+    /// Les octets reçus de la session à la dernière copie de sa grille :
+    /// ceux que l'image montre (flot et latence).
+    shown_bytes: u64,
     /// Le compteur du tas Rust (feature `memstats` de l'app).
     heap: Option<fn() -> usize>,
     /// Une image avec du texte du shell a été dessinée (fin de la mesure
@@ -745,6 +748,7 @@ impl Running {
             steps,
             flow: FlowStats::default(),
             latency: Latency::default(),
+            shown_bytes: 0,
             heap,
             text_shown: false,
             text_pending: false,
@@ -1136,7 +1140,11 @@ impl Running {
         if let Some(accent) = keymap::pending_accent(&parts) {
             self.pane.text(accent);
         }
-        if self.pane.state() == &PaneState::Running {
+        // Seulement une touche qui envoie des octets (pas Maj, Ctrl ou
+        // une touche morte seule) : l'écho attendu est le sien.
+        let sends = self.pane.state() == &PaneState::Running
+            && encode_key(&input, self.pane.modes()).is_some_and(|bytes| !bytes.is_empty());
+        if sends {
             self.latency.key(Instant::now(), self.pane.bytes_received());
         }
         self.pane.key(&input);
@@ -1452,7 +1460,7 @@ impl Running {
         }
         let retry = self.paint(output.textures_delta, &primitives, pixels_per_point);
         if !retry {
-            let (now, bytes) = (Instant::now(), self.pane.bytes_received());
+            let (now, bytes) = (Instant::now(), self.shown_bytes);
             self.flow.frame(now, bytes);
             if let Some(latency) = self.latency.frame(now, bytes) {
                 log::debug!(
@@ -1574,6 +1582,10 @@ impl Running {
         // Avant la lecture : une sortie arrivée pendant la copie redemandera
         // un réveil.
         self.wake.consumed();
+        // Avant la copie : une sortie arrivée pendant la copie sera
+        // comptée à l'image suivante, jamais à une image qui ne la montre
+        // pas.
+        self.shown_bytes = self.pane.bytes_received();
         let event = self.pane.refresh(&mut self.grid);
         self.quads_stale = true;
         // Une sortie rallume le curseur.

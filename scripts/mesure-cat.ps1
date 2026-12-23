@@ -126,4 +126,6 @@ try {
 Write-Host ("Fichier : {0} ({1:N1} Mo). Temps total : du lancement à la sortie du processus." -f $file, ($size / 1MB))
 $rows | Format-Table -Property * -AutoSize | Out-String -Width 250
 Write-Host 'Windows Terminal, à lancer à la main (lire les deux heures à l''écran) :'
-Write-Host ("  wt cmd /c `"echo %time% & type $file & echo %time% & pause`"")
+# `/v:on` et `!time!` : `%time%` serait développé une fois pour toute la
+# ligne (les deux heures seraient celles du début).
+Write-Host ("  wt cmd /v:on /c `"echo !time! & type $file & echo !time! & pause`"")
