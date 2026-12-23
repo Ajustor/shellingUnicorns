@@ -323,6 +323,10 @@ impl Pane {
         if let Some((width, height)) = self.cell_pixels {
             session.set_cell_pixels(width, height);
         }
+        // Réglé pendant l'ouverture : la fabrique avait lu l'ancien.
+        if let Some((style, blink)) = self.cursor {
+            session.set_default_cursor(style, blink);
+        }
         if let Some(size) = self.size.filter(|&size| size != opened_size) {
             if let Err(error) = session.resize(size) {
                 log::debug!("redimensionnement de la session : {error}");
@@ -1339,6 +1343,22 @@ mod tests {
         s.pane.key(&enter());
         s.settle();
         assert_eq!(s.opened().len(), 2);
+        assert_eq!(
+            s.handle().default_cursor(),
+            Some((CursorStyle::Underline, false))
+        );
+    }
+
+    /// Réglé pendant l'ouverture (rechargement) : la session ouverte le
+    /// reçoit quand même (la fabrique l'a lu avant).
+    #[test]
+    fn le_curseur_regle_pendant_l_ouverture_vaut_pour_la_session() {
+        let mut s = setup(CloseOnExit::Never);
+        s.pane.set_default_cursor(CursorStyle::Bar, true);
+        s.pane.set_size(SIZE);
+        assert_eq!(*s.pane.state(), PaneState::Opening);
+        s.pane.set_default_cursor(CursorStyle::Underline, false);
+        s.settle();
         assert_eq!(
             s.handle().default_cursor(),
             Some((CursorStyle::Underline, false))
