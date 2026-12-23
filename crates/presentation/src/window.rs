@@ -35,6 +35,7 @@ use crate::grid_renderer::{AtlasFrame, GridRenderer};
 use crate::ime::{ImeOutcome, ImeState};
 use crate::instances::{Frame, Quads};
 use crate::keymap::{self, KeyParts, Route};
+use crate::latency::Latency;
 use crate::mouse::{
     on_resize_edge, route_wheel, Command, GridGeometry, NotchAccumulator, Pointer, PointerSettings,
     WheelAccumulator, WheelDelta, WheelOutcome,
@@ -213,6 +214,8 @@ struct Running {
     /// Le flot de sortie (octets, écart entre images), journalisé à la
     /// fermeture.
     flow: FlowStats,
+    /// La latence touche → image, journalisée à la fermeture.
+    latency: Latency,
     /// Le compteur du tas Rust (feature `memstats` de l'app).
     heap: Option<fn() -> usize>,
     /// Une image avec du texte du shell a été dessinée (fin de la mesure
@@ -473,6 +476,10 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(running) = self.running.as_ref() {
             let summary = running.flow.summary(running.pane.bytes_received());
             log::info!("{}", summary.line());
+            match running.latency.summary() {
+                Some(summary) => log::info!("{}", summary.line()),
+                None => log::info!("latence : touche → image, aucune frappe mesurée"),
+            }
         }
     }
 
@@ -737,6 +744,7 @@ impl Running {
             title: String::new(),
             steps,
             flow: FlowStats::default(),
+            latency: Latency::default(),
             heap,
             text_shown: false,
             text_pending: false,
@@ -1128,6 +1136,9 @@ impl Running {
         if let Some(accent) = keymap::pending_accent(&parts) {
             self.pane.text(accent);
         }
+        if self.pane.state() == &PaneState::Running {
+            self.latency.key(Instant::now(), self.pane.bytes_received());
+        }
         self.pane.key(&input);
         if live {
             false
@@ -1441,7 +1452,14 @@ impl Running {
         }
         let retry = self.paint(output.textures_delta, &primitives, pixels_per_point);
         if !retry {
-            self.flow.frame(Instant::now(), self.pane.bytes_received());
+            let (now, bytes) = (Instant::now(), self.pane.bytes_received());
+            self.flow.frame(now, bytes);
+            if let Some(latency) = self.latency.frame(now, bytes) {
+                log::debug!(
+                    "latence : touche → image {:.1} ms",
+                    latency.as_secs_f64() * 1000.0
+                );
+            }
         }
         if self.frames == 1 {
             self.steps.milestone(Milestone::FirstFrame);

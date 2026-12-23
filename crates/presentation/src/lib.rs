@@ -13,6 +13,7 @@ mod grid_renderer;
 mod ime;
 mod instances;
 mod keymap;
+mod latency;
 #[cfg(target_os = "macos")]
 mod macos;
 mod mouse;
