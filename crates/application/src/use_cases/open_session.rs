@@ -60,7 +60,20 @@ impl OpenSession<'_> {
     ) -> Result<OpenedSession, OpenError> {
         let profiles = self.detector.profiles();
         let pick = pick_profile(&profiles, preferred).ok_or(OpenError::NoShell)?;
-        let profile = pick.profile.clone();
+        let missing_preferred = pick.missing_preferred;
+        let mut opened = self.launch(pick.profile.clone(), size, notify)?;
+        opened.missing_preferred = missing_preferred;
+        Ok(opened)
+    }
+
+    /// Ouvre `profile` tel quel (`-e programme args…`), sans détecter les
+    /// shells ni regarder le shell préféré.
+    pub fn launch(
+        &mut self,
+        profile: Profile,
+        size: GridSize,
+        notify: Arc<dyn Notify>,
+    ) -> Result<OpenedSession, OpenError> {
         let session =
             self.factory
                 .open(&profile, size, notify)
@@ -71,7 +84,7 @@ impl OpenSession<'_> {
         Ok(OpenedSession {
             profile,
             session,
-            missing_preferred: pick.missing_preferred,
+            missing_preferred: None,
         })
     }
 }
@@ -140,6 +153,24 @@ mod tests {
         );
         assert!(text.contains(r#"missing_preferred: Some("zsh")"#), "{text}");
         assert!(!text.contains("session:"), "{text}");
+    }
+
+    #[test]
+    fn une_commande_s_ouvre_sans_detection_ni_shell_prefere() {
+        let mut factory = FakeSessionFactory::default();
+        // Aucun shell détecté : la commande s'ouvre quand même.
+        let detector = FakeShellDetector::default();
+        let mut command = Profile::new("htop", "/usr/bin/htop");
+        command.args = vec!["-d".into(), "10".into()];
+        let opened = OpenSession {
+            factory: &mut factory,
+            detector: &detector,
+        }
+        .launch(command.clone(), SIZE, Arc::new(CountingNotify::default()))
+        .expect("une session ouverte");
+        assert_eq!(opened.profile, command);
+        assert_eq!(opened.missing_preferred, None);
+        assert_eq!(factory.opened(), &[("htop".to_string(), SIZE)]);
     }
 
     #[test]

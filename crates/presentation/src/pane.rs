@@ -13,6 +13,7 @@ use application::use_cases::open_session::{OpenError, OpenSession, OpenedSession
 use domain::cursor::CursorStyle;
 use domain::grid::GridSize;
 use domain::keys::{Key, NamedKey};
+use domain::profile::Profile;
 use domain::session::{should_close, CloseOnExit, ExitStatus};
 use domain::theme::Theme;
 use domain::view::{Scroll, SelectOp};
@@ -79,6 +80,9 @@ pub struct Pane {
     sessions: SharedFactory,
     shells: Arc<dyn ShellDetector>,
     preferred: Option<String>,
+    /// Le programme de `-e` : lancé à la place du shell (ni détection, ni
+    /// shell préféré).
+    command: Option<Profile>,
     close_on_exit: CloseOnExit,
     notify: Arc<dyn Notify>,
     /// Gardée après la fin du processus : sa dernière sortie peut arriver
@@ -115,6 +119,7 @@ impl Pane {
             sessions: Arc::new(Mutex::new(sessions)),
             shells: Arc::from(shells),
             preferred,
+            command: None,
             close_on_exit,
             notify,
             session: None,
@@ -158,6 +163,12 @@ impl Pane {
     /// Le shell préféré, pour les sessions ouvertes ensuite.
     pub fn set_preferred(&mut self, preferred: Option<String>) {
         self.preferred = preferred;
+    }
+
+    /// Le programme à lancer à la place du shell (`-e`), pour les
+    /// sessions ouvertes ensuite (relances comprises).
+    pub fn set_command(&mut self, command: Option<Profile>) {
+        self.command = command;
     }
 
     /// L'historique des sessions ouvertes ensuite.
@@ -217,6 +228,7 @@ impl Pane {
         let sessions = Arc::clone(&self.sessions);
         let shells = Arc::clone(&self.shells);
         let preferred = self.preferred.clone();
+        let command = self.command.clone();
         let scrollback = self.scrollback;
         let cursor = self.cursor;
         // Les réponses de la session neuve partent du thème et de la
@@ -242,12 +254,15 @@ impl Pane {
                 // l'ouverture en cours, et rien ne la réveillerait plus.
                 let sender = sender;
                 let start = Instant::now();
-                // Gardée en cache par l'adaptateur : seule la première coûte.
-                let count = shells.profiles().len();
-                log::debug!(
-                    "détection des shells : {count} profil(s) en {:?}",
-                    start.elapsed()
-                );
+                if command.is_none() {
+                    // Gardée en cache par l'adaptateur : seule la première
+                    // coûte. Rien à détecter pour une commande (`-e`).
+                    let count = shells.profiles().len();
+                    log::debug!(
+                        "détection des shells : {count} profil(s) en {:?}",
+                        start.elapsed()
+                    );
+                }
                 let opened = {
                     let mut factory = sessions.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Some(lines) = scrollback {
@@ -259,11 +274,14 @@ impl Pane {
                     if let Some((theme, cell_pixels)) = &replies {
                         factory.set_replies(theme, *cell_pixels);
                     }
-                    OpenSession {
+                    let mut open = OpenSession {
                         factory: factory.as_mut(),
                         detector: shells.as_ref(),
+                    };
+                    match command {
+                        Some(command) => open.launch(command, size, Arc::clone(&notify)),
+                        None => open.execute(preferred.as_deref(), size, Arc::clone(&notify)),
                     }
-                    .execute(preferred.as_deref(), size, Arc::clone(&notify))
                 };
                 if let Ok(opened) = &opened {
                     log::debug!(
@@ -717,6 +735,34 @@ mod tests {
         assert_eq!(s.pane.state(), &PaneState::Running);
         assert_eq!(s.pane.missing_preferred, None);
         assert_eq!(s.pane.profile(), Some("pwsh"));
+    }
+
+    #[test]
+    fn la_commande_l_emporte_sur_le_shell_prefere_et_sert_aux_relances() {
+        let mut s = setup_with(
+            Some("cmd"),
+            CloseOnExit::OnSuccess,
+            FakeSessionFactory::default(),
+        );
+        s.pane
+            .set_command(Some(Profile::new("htop", "/usr/bin/htop")));
+        s.pane.set_size(SIZE);
+        s.settle();
+        assert_eq!(s.opened(), vec![("htop".to_string(), SIZE)]);
+        assert_eq!(s.pane.profile(), Some("htop"));
+        assert_eq!(s.pane.missing_preferred, None);
+
+        // Fin en erreur, Entrée : la même commande est relancée.
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        s.handle().exit(1);
+        assert_eq!(s.pane.refresh(&mut grid), PaneEvent::None);
+        assert_eq!(s.pane.state(), &exited(1));
+        s.pane.key(&enter());
+        s.settle();
+        assert_eq!(
+            s.opened(),
+            vec![("htop".to_string(), SIZE), ("htop".to_string(), SIZE)]
+        );
     }
 
     #[test]

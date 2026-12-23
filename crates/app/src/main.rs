@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use application::use_cases::load_config::LoadConfig;
 use domain::keys::Platform;
+use domain::launch::{parse_args, Launch, USAGE};
 use infrastructure::clipboard::SystemClipboard;
 use infrastructure::config::TomlConfigStore;
 use infrastructure::local_session::LocalSessionFactory;
@@ -43,7 +44,29 @@ fn main() -> anyhow::Result<()> {
         .init();
     // Au niveau info : visible avec le filtre par défaut (la cible du
     // binaire est `shelling_unicorns`, pas `app`).
+    // La ligne de commande, la journalisation prête (une erreur y est
+    // aussi écrite : en release sous Windows, pas de console).
+    let command = match parse_args(std::env::args().skip(1)) {
+        Ok(Launch::Shell) => None,
+        Ok(Launch::Command(profile)) => Some(profile),
+        Ok(Launch::Help) => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Ok(Launch::Version) => {
+            println!("shellingUnicorns {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Err(error) => {
+            log::error!("ligne de commande : {error}");
+            eprintln!("shelling-unicorns : {error}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
     log::info!("shellingUnicorns {} : démarrage", env!("CARGO_PKG_VERSION"));
+    if let Some(profile) = &command {
+        log::info!("commande : {} {}", profile.program, profile.args.join(" "));
+    }
     // config.toml (dossier de l'OS, ou SHELLING_UNICORNS_CONFIG_DIR pour
     // les essais) : petits fichiers, lus avant la fenêtre.
     let platform = platform();
@@ -74,6 +97,7 @@ fn main() -> anyhow::Result<()> {
         // Appelé sur un fil à part, la fenêtre ouverte.
         fonts: Box::new(|| std::sync::Arc::new(FontdbFonts::load())),
         config,
+        command,
         config_issues: loaded.issues,
         config_store,
         opener: Box::new(SystemOpener { platform }),

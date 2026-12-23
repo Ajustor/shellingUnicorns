@@ -555,6 +555,7 @@ impl Running {
             clipboard,
             fonts: load_fonts,
             config,
+            command,
             config_issues,
             config_store,
             opener,
@@ -609,6 +610,7 @@ impl Running {
             config.close_on_exit,
             Arc::clone(&wake) as Arc<dyn Notify>,
         );
+        pane.set_command(command);
         let metrics = rasterizer.metrics();
         pane.set_colors(&config.theme);
         pane.set_default_cursor(config.cursor_style, config.cursor_blink);

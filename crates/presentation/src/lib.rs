@@ -54,6 +54,9 @@ pub struct Services {
     /// une fois la fenêtre ouverte ; d'ici là, pas de repli.
     pub fonts: FontsLoader,
     pub config: domain::config::Config,
+    /// Le programme de `-e`, lancé à la place du shell de la
+    /// configuration (sans détection des shells).
+    pub command: Option<domain::profile::Profile>,
     /// Les problèmes de la configuration lue au démarrage (bandeau).
     pub config_issues: Vec<domain::config::ConfigIssue>,
     /// config.toml et les thèmes : relus quand ils changent.
