@@ -561,8 +561,14 @@ fenêtre à la première image présentée après que le programme a écrit
 taper (aucune frappe simulée). Ce que la mesure ne voit pas : le délai du
 système avant la fenêtre, et le balayage de l'écran après la
 présentation ; une sortie sans rapport arrivée juste après la touche
-(flot en cours) compte comme l'écho. L'IME (texte validé) n'est pas
-mesurée, seulement les touches.
+(flot en cours) comptait comme l'écho : corrigé à la revue, une touche
+frappée moins de 50 ms après les derniers octets n'est plus mesurée, et
+aucune mesure ne dépasse 1 s. La mesure part de la **dernière** touche
+en attente (un mot de passe puis Entrée mesure Entrée, pas la première
+lettre ; le plan disait la première). Un programme en mise à jour
+synchronisée (DECSET 2026) retient ses images : la mesure va jusqu'à
+l'image qui montre la réponse, donc inclut cette retenue. L'IME (texte
+validé) n'est pas mesurée, seulement les touches.
 
 ### Bilan des objectifs de la v0.1 (Windows 11, Radeon 780M)
 
