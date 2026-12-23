@@ -392,6 +392,23 @@ mod tests {
         assert_eq!(padded_area([0.0, 0.0], [10.0, 10.0], 8, 1.0).1, [0.0, 0.0]);
     }
 
+    /// La souris suit l'origine décalée par la marge : la marge n'est pas
+    /// dans la grille, et la première cellule commence après elle.
+    #[test]
+    fn les_pixels_de_la_souris_tombent_apres_la_marge() {
+        use crate::mouse::GridGeometry;
+        let (origin, _) = padded_area([0.0, 36.0], [960.0, 600.0], 12, 1.0);
+        let geometry = GridGeometry {
+            origin,
+            cell: [10.0, 20.0],
+            size: GridSize { cols: 80, rows: 24 },
+        };
+        assert!(!geometry.contains([5.0, 50.0]));
+        assert!(geometry.contains([12.0, 48.0]));
+        let at = geometry.cell_at([12.0 + 25.0, 48.0 + 45.0]);
+        assert_eq!((at.col, at.row), (2, 2));
+    }
+
     #[test]
     fn la_grille_estimee_tient_compte_de_la_marge() {
         let cell = CellSize {
