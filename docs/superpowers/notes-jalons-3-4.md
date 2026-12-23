@@ -336,8 +336,13 @@ Relevé à la revue du 4a (pour plus tard) :
   boucle ne se réveille pour clignoter que si la fenêtre a le focus, n'est
   pas réduite, que le curseur est visible et sans composition IME. Mesuré
   (release, `cursor.blink = true`) : 0 image en 10 s sans focus, 0 image
-  en 10 s réduite. Le rythme avec focus (≈ 19 images en 10 s attendues)
-  reste à vérifier à la main : les mesures ne prennent jamais le focus.
+  en 10 s réduite (la fenêtre réduite n'avait déjà plus le focus : ce cas
+  ne l'isole pas). Avec focus, un seul basculement observé (la fenêtre
+  avait le focus moins de 2 s) : 0 reconstruction des quads, mais 3 images
+  en 13 ms (le basculement, puis deux images qu'egui redemande). Si cela
+  se confirme, ≈ 19 basculements en 10 s donneraient ≈ 57 images : à
+  mesurer à la main, et sans doute à réduire en sautant egui quand seul le
+  curseur change. Les mesures ne prennent jamais le focus.
 - Le curseur est creux jusqu'au premier `Focused(true)` : la première image
   le montre creux même si la fenêtre a le focus (une image plus tard il est
   plein).
@@ -351,4 +356,7 @@ Relevé à la revue du 4a (pour plus tard) :
 - macOS : Option du côté non réglé (`option_as_alt`) n'ajoute pas Alt.
   Vérifié par `cargo check --target aarch64-apple-darwin` seulement.
 - Marge `[window] padding` en points, arrondie en pixels ; l'estimation de
-  la grille avant la première image la retire aussi.
+  la grille avant la première image la retire aussi. Rechargement mesuré :
+  4 → 40 redimensionne la grille (102 × 27 → 94 × 25) ; une valeur hors
+  bornes (99) revient au défaut 4, pas à la valeur précédente (comme les
+  autres réglages relus).
