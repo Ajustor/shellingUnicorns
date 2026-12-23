@@ -338,7 +338,8 @@ Relevé à la revue du 4a (pour plus tard) :
   en release avec `cursor.blink = true`, la fenêtre ayant le focus (lancée
   au premier plan par le système, sans saisie simulée) : 19 images pour 19
   basculements en 10 s, une image par basculement, aucune reconstruction
-  des quads. Réduite : 0 image en 10 s. Sans focus : 0 image.
+  des quads pour clignoter (une seule en 10 s, sur une sortie de ConPTY,
+  qui remet le curseur allumé). Réduite : 0 image en 10 s. Sans focus : 0 image.
 - Bogue trouvé par cette mesure et corrigé : `about_to_wait` recalculait
   l'échéance du clignotement après son passage et ne demandait jamais
   l'image (réveil toutes les 530 ms pour rien). La décision compare
