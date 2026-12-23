@@ -335,14 +335,14 @@ Relevé à la revue du 4a (pour plus tard) :
   (`GridRenderer::patch`, ≤ 4 instances), sans reconstruire la grille. La
   boucle ne se réveille pour clignoter que si la fenêtre a le focus, n'est
   pas réduite, que le curseur est visible et sans composition IME. Mesuré
-  (release, `cursor.blink = true`) : 0 image en 10 s sans focus, 0 image
-  en 10 s réduite (la fenêtre réduite n'avait déjà plus le focus : ce cas
-  ne l'isole pas). Avec focus, un seul basculement observé (la fenêtre
-  avait le focus moins de 2 s) : 0 reconstruction des quads, mais 3 images
-  en 13 ms (le basculement, puis deux images qu'egui redemande). Si cela
-  se confirme, ≈ 19 basculements en 10 s donneraient ≈ 57 images : à
-  mesurer à la main, et sans doute à réduire en sautant egui quand seul le
-  curseur change. Les mesures ne prennent jamais le focus.
+  en release avec `cursor.blink = true`, la fenêtre ayant le focus (lancée
+  au premier plan par le système, sans saisie simulée) : 19 images pour 19
+  basculements en 10 s, une image par basculement, aucune reconstruction
+  des quads. Réduite : 0 image en 10 s. Sans focus : 0 image.
+- Bogue trouvé par cette mesure et corrigé : `about_to_wait` recalculait
+  l'échéance du clignotement après son passage et ne demandait jamais
+  l'image (réveil toutes les 530 ms pour rien). La décision compare
+  maintenant la phase dessinée à la phase due (`blink::wake`).
 - Le curseur est creux jusqu'au premier `Focused(true)` : la première image
   le montre creux même si la fenêtre a le focus (une image plus tard il est
   plein).
