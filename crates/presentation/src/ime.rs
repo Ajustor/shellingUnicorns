@@ -90,6 +90,13 @@ impl ImeState {
         self.preedit.is_empty()
     }
 
+    /// Faut-il ramener la vue en bas (comme une frappe) ? Pendant une
+    /// composition, si l'historique est remonté (`scroll_offset` lignes) :
+    /// la composition et la fenêtre de l'IME vont au curseur vivant.
+    pub fn reveals_cursor(&self, scroll_offset: u32) -> bool {
+        scroll_offset > 0 && self.preedit().is_some()
+    }
+
     /// La fenêtre perd le focus : la composition est abandonnée. Rend
     /// `true` s'il y en avait une (à redessiner).
     pub fn focus_lost(&mut self) -> bool {
@@ -192,5 +199,14 @@ mod tests {
         let moved = Ime::Preedit("にほ".into(), Some((3, 3)));
         assert_eq!(ime.on_event(&moved), ImeOutcome::Redraw);
         assert_eq!(ime.view().and_then(|p| p.caret), Some(3));
+    }
+
+    #[test]
+    fn composer_dans_l_historique_ramene_la_vue_en_bas() {
+        let mut ime = ImeState::default();
+        assert!(!ime.reveals_cursor(5), "sans composition");
+        ime.on_event(&preedit("か"));
+        assert!(ime.reveals_cursor(5));
+        assert!(!ime.reveals_cursor(0), "déjà en bas");
     }
 }

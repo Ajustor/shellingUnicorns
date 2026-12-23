@@ -368,6 +368,10 @@ impl ApplicationHandler<UserEvent> for App {
                 match running.ime.on_event(ime) {
                     ImeOutcome::Nothing => {}
                     ImeOutcome::Redraw => {
+                        if running.ime.reveals_cursor(running.grid.scroll.offset) {
+                            running.pane.scroll(Scroll::Bottom);
+                            running.session_stale = true;
+                        }
                         running.quads_stale = true;
                         running.request_repaint(&mut self.next_repaint);
                     }
@@ -1544,6 +1548,11 @@ impl Running {
     /// donc une image).
     fn place_ime(&mut self, origin: [f32; 2], cell_width: f32, cell_height: f32) {
         let cursor = self.grid.cursor;
+        // Hors de la vue : pas de case où placer l'IME (la composition
+        // ramène la vue en bas).
+        if !cursor.in_view {
+            return;
+        }
         let x = origin[0] + f32::from(cursor.col) * cell_width;
         let y = origin[1] + f32::from(cursor.row) * cell_height;
         let area = (
