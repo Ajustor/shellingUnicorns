@@ -31,11 +31,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$real = Join-Path $env:APPDATA 'shellingUnicorns'
-$Dir = [IO.Path]::GetFullPath($Dir)
-if ($Dir.TrimEnd('\') -ieq $real.TrimEnd('\')) {
-    throw "Refusé : $Dir est le vrai dossier de configuration."
-}
+. (Join-Path $PSScriptRoot 'mesure-commun.ps1')
+$Dir = Resolve-TestDir $Dir
 if (-not (Test-Path $Binary)) {
     throw "Binaire introuvable : $Binary (cargo build --release -p app)"
 }
@@ -85,7 +82,16 @@ if (-not (Test-Path $file) -or (Get-Item $file).Length -ne $target) {
 $size = (Get-Item $file).Length
 
 # Fermer dès la fin de `type` : le temps du processus est celui du flot.
-Set-Content -Encoding utf8 (Join-Path $Dir 'config.toml') 'close_on_exit = "always"'
+$config = Join-Path $Dir 'config.toml'
+$wanted = 'close_on_exit = "always"'
+if (Test-Path $config) {
+    # Un config.toml d'un autre usage n'est jamais écrasé.
+    if ((Get-Content -Raw -Encoding utf8 $config).Trim() -ne $wanted) {
+        throw "Refusé : $config existe déjà avec un autre contenu (choisir un autre -Dir)."
+    }
+} else {
+    Set-Content -Encoding utf8 $config $wanted
+}
 
 $saved = @{ RUST_LOG = $env:RUST_LOG; DIR = $env:SHELLING_UNICORNS_CONFIG_DIR }
 $env:RUST_LOG = 'info'
@@ -93,26 +99,42 @@ $env:SHELLING_UNICORNS_CONFIG_DIR = $Dir
 $rows = @()
 try {
     for ($run = 1; $run -le $Runs; $run++) {
-        $log = Join-Path $logs ("cat-{0}.log" -f $run)
+        $journal = Join-Path $logs ("cat-{0}.log" -f $run)
+        $process = $null
+        $exited = $false
         $watch = [Diagnostics.Stopwatch]::StartNew()
-        $process = Start-Process -FilePath $Binary -PassThru -RedirectStandardError $log `
-            -ArgumentList '-e', 'cmd', '/c', 'type', "`"$file`""
-        $exited = $process.WaitForExit($TimeoutSeconds * 1000)
-        $watch.Stop()
-        if (-not $exited) {
-            Write-Warning "run $run : pas fini en $TimeoutSeconds s, arrêté (journal : $log)"
-            Stop-Process -Id $process.Id -Confirm:$false
+        try {
+            $process = Start-Process -FilePath $Binary -PassThru -RedirectStandardError $journal `
+                -ArgumentList '-e', 'cmd', '/c', 'type', (Format-Argument $file)
+            $exited = $process.WaitForExit($TimeoutSeconds * 1000)
+            $watch.Stop()
+            if (-not $exited) {
+                Write-Warning "run $run : pas fini en $TimeoutSeconds s, arrêté (journal : $journal)"
+            }
+        } finally {
+            # Le processus lancé et ses descendants (cmd, conhost), s'ils
+            # sont encore là (dépassement, interruption).
+            if ($process) { Stop-ProcessTree $process }
         }
-        $text = Get-Content -Raw -Encoding utf8 $log -ErrorAction SilentlyContinue
+        $text = Get-Content -Raw -Encoding utf8 $journal -ErrorAction SilentlyContinue
         $flow = [regex]::Match([string]$text,
-            'flot : (?<mo>[\d.]+) Mo reçus en (?<ms>\d+) ms, (?<frames>\d+) images, écart max (?<gap>[\d.]+) ms')
+            'flot : [\d.]+ Mo \((?<bytes>\d+) octets\) reçus en (?<ms>\d+) ms, (?<frames>\d+) images, écart max (?<gap>[\d.]+) ms')
         $inv = [Globalization.CultureInfo]::InvariantCulture
         $seconds = $watch.Elapsed.TotalSeconds
+        $received = if ($flow.Success) { [int64]$flow.Groups['bytes'].Value } else { $null }
+        # ConPTY réécrit l'écran : il envoie d'ordinaire un peu plus que le
+        # fichier (≈ +4 %). Moins que le fichier : la fin a pu être perdue,
+        # le lancement est marqué et son débit n'est pas calculé.
+        $complete = $exited -and $null -ne $received -and $received -ge $size
+        if ($exited -and -not $complete) {
+            Write-Warning "run $run : $received octets reçus pour $size (journal : $journal)"
+        }
         $rows += [pscustomobject][ordered]@{
             run          = $run
-            total_s      = [math]::Round($seconds, 2)
-            'Mo/s'       = [math]::Round($size / 1MB / $seconds, 1)
-            recus_mo     = if ($flow.Success) { [double]::Parse($flow.Groups['mo'].Value, $inv) } else { $null }
+            complet      = $complete
+            total_s      = if ($exited) { [math]::Round($seconds, 2) } else { $null }
+            'Mo/s'       = if ($complete) { [math]::Round($size / 1MB / $seconds, 1) } else { $null }
+            recus_mo     = if ($null -ne $received) { [math]::Round($received / 1MB, 2) } else { $null }
             flot_ms      = if ($flow.Success) { [int]$flow.Groups['ms'].Value } else { $null }
             images       = if ($flow.Success) { [int]$flow.Groups['frames'].Value } else { $null }
             ecart_max_ms = if ($flow.Success) { [double]::Parse($flow.Groups['gap'].Value, $inv) } else { $null }

@@ -509,9 +509,26 @@ temps du lancement à la sortie du processus (démarrage compris, ≈ 0,4 s).
 | 2 | 60,7 s | 1,6 Mo/s | 104,2 Mo | 9329 | 55,6 ms |
 | 3 | 76,2 s | 1,3 Mo/s | 104,2 Mo | 11587 | 19,7 ms |
 
+Remesuré après la revue (la fin du processus n'est plus annoncée
+qu'une fois sa sortie lue et analysée, voir plus bas ; le script marque
+un lancement incomplet, reçu < taille du fichier) :
+
+| run | complet | total | débit | reçus (ConPTY) | images | écart max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | oui | 62,6 s | 1,6 Mo/s | 109 210 138 o | 9684 | 18,9 ms |
+| 2 | oui | 62,1 s | 1,6 Mo/s | 109 209 530 o | 9555 | 25,4 ms |
+| 3 | oui | 59,9 s | 1,7 Mo/s | 109 209 276 o | 9275 | 17,9 ms |
+
+- **Validité de la première série** : avec `close_on_exit = "always"`,
+  l'app annonçait la fin dès le code de sortie, avant la fin de fichier
+  du PTY ; un test (3000 lignes) a montré jusqu'à 17 octets analysés après
+  l'annonce, et la sonde ≈ 540 octets entre le code de sortie et la fin
+  de fichier. La première série avait reçu 104,2 Mio comme la seconde
+  (≈ +4 % sur le fichier) : au plus la toute fin manquait, temps et débit
+  restent valables (les deux séries concordent).
 - **L'interface ne fige pas** : l'écart le plus long entre deux images
-  pendant le flot est de 20 à 56 ms (objectif : < 100 ms) ; ≈ 155 images
-  par seconde (écran à 165 Hz).
+  pendant le flot est de 18 à 56 ms sur les deux séries (objectif :
+  < 100 ms) ; ≈ 155 images par seconde (écran à 165 Hz).
 - **Le débit est celui de ConPTY** : une sonde sans terminal (lecture
   brute du PTY de portable-pty, sans analyse ni rendu, `cmd /c type` ;
   `docs/superpowers/essais-api/conpty_debit.rs`)
@@ -550,7 +567,8 @@ le `Term` d'alacritty et son analyseur, sans PTY ni fil) :
   couleurs est plus haut en octets parce que les séquences SGR
   s'analysent plus vite que le texte qu'il faut écrire dans la grille.
 - La copie d'un écran 120 × 40 coûte ≈ 40 µs par image (0,6 % d'une
-  image à 60 Hz), verrou du `Term` compris.
+  image à 60 Hz). Le banc n'a pas de verrou : l'attente du verrou du
+  `Term` pendant un flot n'y est pas.
 
 ### Latence de frappe
 
@@ -576,7 +594,7 @@ validé) n'est pas mesurée, seulement les touches.
 | --- | --- | --- |
 | < 50 Mo de RAM, un onglet | working set 126–132 Mo, privée 104–106 Mo (Vulkan) ; tas Rust ≈ 5,7 Mo (relevé du 4b) | **pas tenu** : le reste est au pilote et au runtime GPU |
 | Fenêtre et shell prêts < 300 ms | fenêtre montrée à 355 ms (cmd), 384 ms (pwsh), 467 ms (pwsh sans profil) ; texte de cmd dans la première image (318 ms) ; invite de pwsh sans profil à 843 ms | **pas tenu** pour l'app (+55 à +170 ms selon le lancement) ; le shell en plus dépend du shell |
-| `cat` de 100 Mo sans figer, ≥ Windows Terminal | écart max 20–56 ms (pas de gel) ; 1,3–1,6 Mo/s, la limite de la ConPTY du système | **sans figer : tenu** ; vitesse : **à mesurer par l'utilisateur** contre Windows Terminal, probablement pas tenu sans ConPTY livrée |
+| `cat` de 100 Mo sans figer, ≥ Windows Terminal | écart max 18–56 ms (pas de gel) ; 1,3–1,7 Mo/s, la limite de la ConPTY du système | **sans figer : tenu** ; vitesse : **à mesurer par l'utilisateur** contre Windows Terminal, probablement pas tenu sans ConPTY livrée |
 | Latence touche → écran < 16,7 ms | instrumentée (`latence :`) | **à mesurer par l'utilisateur** |
 | vim, htop, less, tmux corrects | liste `docs/verifications-v0.1.md` | **à vérifier à la main** sur les trois OS |
 

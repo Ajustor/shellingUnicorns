@@ -47,11 +47,8 @@ if ($Command.Count -eq 1 -and $Command[0].Contains(',')) {
     $Command = $Command[0].Split(',')
 }
 
-$real = Join-Path $env:APPDATA 'shellingUnicorns'
-$ConfigDir = [IO.Path]::GetFullPath($ConfigDir)
-if ($ConfigDir.TrimEnd('\') -ieq $real.TrimEnd('\')) {
-    throw "Refusé : $ConfigDir est le vrai dossier de configuration."
-}
+. (Join-Path $PSScriptRoot 'mesure-commun.ps1')
+$ConfigDir = Resolve-TestDir $ConfigDir
 if (-not (Test-Path $Binary)) {
     throw "Binaire introuvable : $Binary (cargo build --release -p app)"
 }
@@ -72,10 +69,6 @@ $milestones = [ordered]@{
 }
 $pattern = 'INFO\s+\S+\]\s+démarrage : (?<label>.+?)(?: \((?<detail>.*)\))? à (?<ms>[\d.]+) ms'
 
-function Format-Argument([string] $arg) {
-    if ($arg -match '[\s"]') { '"' + ($arg -replace '"', '\"') + '"' } else { $arg }
-}
-
 $arguments = @()
 if ($Command.Count -gt 0) {
     $arguments = @('-e') + ($Command | ForEach-Object { Format-Argument $_ })
@@ -88,48 +81,42 @@ $rows = @()
 $gpu = $null
 try {
     for ($run = 1; $run -le $Runs; $run++) {
-        $log = Join-Path $logs ("demarrage-{0}.log" -f $run)
+        $journal = Join-Path $logs ("demarrage-{0}.log" -f $run)
         $start = @{
             FilePath              = $Binary
-            RedirectStandardError = $log
+            RedirectStandardError = $journal
             PassThru              = $true
         }
         if ($arguments.Count -gt 0) { $start.ArgumentList = $arguments }
-        $process = Start-Process @start
-        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-        $shown = $false
-        while ((Get-Date) -lt $deadline -and -not $process.HasExited) {
-            Start-Sleep -Milliseconds 100
-            $text = Get-Content -Raw -Encoding utf8 $log -ErrorAction SilentlyContinue
-            if ($text -and $text.Contains('démarrage : première image avec le texte du programme')) {
-                $shown = $true
-                break
-            }
-            # Le programme n'a pas pu être lancé : inutile d'attendre.
-            if ($text -and $text.Contains('ouverture de la session :')) { break }
-        }
         $row = [ordered]@{ run = $run }
         $memory = $null
-        if ($shown) {
-            Start-Sleep -Seconds $MemoryDelaySeconds
-            $memory = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
-            Write-Verbose ("run {0} : WS {1} privée {2}" -f $run, $memory.WorkingSet64, $memory.PrivateMemorySize64)
-        }
-        # Les enfants (shell, conhost), pour ne rien laisser derrière. Créés
-        # après l'app seulement : un PID réutilisé garde son ancien parent.
-        $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($process.Id)" |
-                Where-Object { $_.CreationDate -ge $process.StartTime } |
-                Select-Object -ExpandProperty ProcessId)
-        if (-not $process.HasExited) {
-            Stop-Process -Id $process.Id -Confirm:$false
-            $process.WaitForExit(5000) | Out-Null
-        }
-        Start-Sleep -Milliseconds 500
-        foreach ($child in $children) {
-            Stop-Process -Id $child -Confirm:$false -ErrorAction SilentlyContinue
+        $shown = $false
+        $process = $null
+        try {
+            $process = Start-Process @start
+            $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+            while ((Get-Date) -lt $deadline -and -not $process.HasExited) {
+                Start-Sleep -Milliseconds 100
+                $text = Get-Content -Raw -Encoding utf8 $journal -ErrorAction SilentlyContinue
+                if ($text -and $text.Contains('démarrage : première image avec le texte du programme')) {
+                    $shown = $true
+                    break
+                }
+                # Le programme n'a pas pu être lancé : inutile d'attendre.
+                if ($text -and $text.Contains('ouverture de la session :')) { break }
+            }
+            if ($shown) {
+                Start-Sleep -Seconds $MemoryDelaySeconds
+                $memory = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
+                Write-Verbose ("run {0} : WS {1} privée {2}" -f $run, $memory.WorkingSet64, $memory.PrivateMemorySize64)
+            }
+        } finally {
+            # Toujours, même interrompu (Ctrl+C) : le processus lancé et ses
+            # descendants.
+            if ($process) { Stop-ProcessTree $process }
         }
 
-        $text = Get-Content -Raw -Encoding utf8 $log -ErrorAction SilentlyContinue
+        $text = Get-Content -Raw -Encoding utf8 $journal -ErrorAction SilentlyContinue
         foreach ($column in $milestones.Values) { $row[$column] = $null }
         foreach ($match in [regex]::Matches([string]$text, $pattern)) {
             $label = $match.Groups['label'].Value
@@ -141,7 +128,7 @@ try {
         }
         $row['ws_mo'] = if ($memory) { [math]::Round($memory.WorkingSet64 / 1MB, 1) } else { $null }
         $row['prive_mo'] = if ($memory) { [math]::Round($memory.PrivateMemorySize64 / 1MB, 1) } else { $null }
-        if (-not $shown) { Write-Warning "run $run : pas de texte en $TimeoutSeconds s (journal : $log)" }
+        if (-not $shown) { Write-Warning "run $run : pas de texte en $TimeoutSeconds s (journal : $journal)" }
         $rows += [pscustomobject]$row
     }
 } finally {

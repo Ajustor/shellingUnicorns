@@ -91,8 +91,9 @@ impl FlowSummary {
     /// La ligne du journal (lue par `scripts/mesure-cat.ps1`).
     pub fn line(&self) -> String {
         format!(
-            "flot : {:.1} Mo reçus en {:.0} ms, {} images, écart max {:.1} ms",
+            "flot : {:.1} Mo ({} octets) reçus en {:.0} ms, {} images, écart max {:.1} ms",
             self.bytes as f64 / (1024.0 * 1024.0),
+            self.bytes,
             self.duration.as_secs_f64() * 1000.0,
             self.frames,
             self.max_gap.as_secs_f64() * 1000.0
@@ -212,7 +213,7 @@ mod tests {
         };
         assert_eq!(
             summary.line(),
-            "flot : 100.0 Mo reçus en 2500 ms, 300 images, écart max 12.3 ms"
+            "flot : 100.0 Mo (104857600 octets) reçus en 2500 ms, 300 images, écart max 12.3 ms"
         );
     }
 }
