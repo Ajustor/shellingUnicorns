@@ -83,6 +83,9 @@ pub trait TerminalSession: Send {
     /// Le titre demandé par le programme (OSC 0/2), s'il y en a un. Lu
     /// après un [`Notify`].
     fn title(&self) -> Option<String>;
+    /// Les octets reçus du programme et analysés depuis l'ouverture
+    /// (mesure du flot ; sans verrou).
+    fn bytes_received(&self) -> u64;
     /// Les couleurs du thème, pour répondre aux demandes du programme
     /// (OSC 4, 10, 11, 12). Ne change pas l'affichage.
     fn set_colors(&mut self, theme: &Theme);

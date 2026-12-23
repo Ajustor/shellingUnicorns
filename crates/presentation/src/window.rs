@@ -26,6 +26,7 @@ use winit::window::{Window, WindowId};
 use crate::atlas::{Atlases, GlyphAtlas};
 use crate::blink::{self, BlinkClock, LoopWake};
 use crate::chrome::ChromeState;
+use crate::flow::FlowStats;
 use crate::font::{
     choose_primary, missing_font_text, PrimaryChoice, Rasterizer, Variants, EMBEDDED,
 };
@@ -209,6 +210,9 @@ struct Running {
     title: String,
     /// Les étapes du démarrage (journal `debug`).
     steps: Steps,
+    /// Le flot de sortie (octets, écart entre images), journalisé à la
+    /// fermeture.
+    flow: FlowStats,
     /// Le compteur du tas Rust (feature `memstats` de l'app).
     heap: Option<fn() -> usize>,
     /// Une image avec du texte du shell a été dessinée (fin de la mesure
@@ -325,6 +329,7 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         running.session_stale = true;
+        running.flow.woken(Instant::now());
         let minimized = running.window.is_minimized() == Some(true);
         if rearm_on_event(
             minimized,
@@ -459,6 +464,15 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if response.repaint {
             running.request_repaint(&mut self.next_repaint);
+        }
+    }
+
+    /// Tous les chemins de sortie passent ici (fin du processus, fermeture
+    /// de la fenêtre) : les résumés des mesures.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(running) = self.running.as_ref() {
+            let summary = running.flow.summary(running.pane.bytes_received());
+            log::info!("{}", summary.line());
         }
     }
 
@@ -722,6 +736,7 @@ impl Running {
             ime_area: None,
             title: String::new(),
             steps,
+            flow: FlowStats::default(),
             heap,
             text_shown: false,
             text_pending: false,
@@ -1425,6 +1440,9 @@ impl Running {
             self.steps.mark("image 1 : grille");
         }
         let retry = self.paint(output.textures_delta, &primitives, pixels_per_point);
+        if !retry {
+            self.flow.frame(Instant::now(), self.pane.bytes_received());
+        }
         if self.frames == 1 {
             self.steps.milestone(Milestone::FirstFrame);
             self.log_heap("première image");

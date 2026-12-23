@@ -88,6 +88,8 @@ struct Screen {
     colors: Option<Theme>,
     cell_pixels: Option<(u16, u16)>,
     default_cursor: Option<(CursorStyle, bool)>,
+    /// Les octets écrits à l'écran (écho et `print`).
+    received: u64,
 }
 
 /// Une sélection du faux, en lignes absolues (indices de `lines`) : les
@@ -140,6 +142,7 @@ impl Screen {
     }
 
     fn push_text(&mut self, text: &str) -> usize {
+        self.received += text.len() as u64;
         let before = self.lines.len();
         for ch in text.chars() {
             match ch {
@@ -466,6 +469,10 @@ impl TerminalSession for FakeSession {
         lock(&self.screen).title.clone()
     }
 
+    fn bytes_received(&self) -> u64 {
+        lock(&self.screen).received
+    }
+
     fn set_colors(&mut self, theme: &Theme) {
         lock(&self.screen).colors = Some(theme.clone());
     }
@@ -559,6 +566,7 @@ impl SessionFactory for FakeSessionFactory {
             cell_pixels: None,
             // La session neuve part du curseur réglé de la fabrique.
             default_cursor: self.default_cursor,
+            received: 0,
         }));
         self.opened.push((profile.name.clone(), size));
         self.replies_at_open.push(self.replies.clone());

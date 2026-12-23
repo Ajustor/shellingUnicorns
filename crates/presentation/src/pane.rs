@@ -207,6 +207,14 @@ impl Pane {
         &self.state
     }
 
+    /// Les octets reçus du programme de la session en cours (0 sans
+    /// session).
+    pub fn bytes_received(&self) -> u64 {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.bytes_received())
+    }
+
     /// Le nom du profil ouvert (le dernier, après une relance).
     pub fn profile(&self) -> Option<&str> {
         self.profile.as_deref()

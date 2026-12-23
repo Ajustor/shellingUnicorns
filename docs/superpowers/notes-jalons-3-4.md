@@ -495,3 +495,37 @@ processus) et la mémoire 3 s après le texte. Médianes de 5 lancements :
   le système (au prix de l'éclair évité au jalon 4) ; mesurer si
   `PresentMode::Immediate` ou une autre latence de chaîne d'échange
   raccourcit `configure` sur ce pilote.
+
+### `cat` de 100 Mo
+
+`scripts/mesure-cat.ps1 -Dir <dossier>` : `gros.txt` de 100 Mo (lignes
+ASCII de 80 à 120 colonnes, une sur dix avec des couleurs SGR 256),
+`-e cmd /c type gros.txt`, `close_on_exit = "always"`, 3 lancements ;
+temps du lancement à la sortie du processus (démarrage compris, ≈ 0,4 s).
+
+| run | total | débit | reçus (ConPTY) | images | écart max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 62,9 s | 1,6 Mo/s | 104,2 Mo | 9662 | 24,0 ms |
+| 2 | 60,7 s | 1,6 Mo/s | 104,2 Mo | 9329 | 55,6 ms |
+| 3 | 76,2 s | 1,3 Mo/s | 104,2 Mo | 11587 | 19,7 ms |
+
+- **L'interface ne fige pas** : l'écart le plus long entre deux images
+  pendant le flot est de 20 à 56 ms (objectif : < 100 ms) ; ≈ 155 images
+  par seconde (écran à 165 Hz).
+- **Le débit est celui de ConPTY** : une sonde sans terminal (lecture
+  brute du PTY de portable-pty, sans analyse ni rendu, `cmd /c type`)
+  met 78 s pour le même fichier, et la session seule (analyse
+  alacritty, sans fenêtre) 79 s. L'app n'ajoute rien de mesurable : le
+  goulot est le ConPTY de Windows (conhost de `kernel32`), qui réécrit
+  tout l'écran en VT (104,2 Mo reçus pour 100 Mo de fichier).
+- Windows Terminal livre sa propre ConPTY (`OpenConsole.exe`, plus
+  récente et bien plus rapide) : l'objectif « au moins aussi vite que
+  Windows Terminal » ne tiendra sans doute pas avec la ConPTY du
+  système. Piste : portable-pty charge un `conpty.dll` posé à côté de
+  l'exécutable (avec `OpenConsole.exe`), comme WezTerm ; les livrer
+  (paquet NuGet `Microsoft.Windows.Console.ConPTY`, licence MIT) au
+  jalon 5, puis remesurer. Pas essayé ici (binaires à télécharger et à
+  livrer : décision de l'utilisateur).
+- La comparaison avec Windows Terminal est à faire à la main : la
+  commande est affichée par le script (`wt cmd /c "echo %time% & type …
+  & echo %time% & pause"`, lire les deux heures).

@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 <#
 .SYNOPSIS
     Mesure le démarrage de shellingUnicorns (jalons « démarrage : » du

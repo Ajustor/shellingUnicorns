@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
@@ -64,6 +64,9 @@ struct ParserShared {
     /// Les modes du terminal publiés après chaque paquet ([`pack_modes`]),
     /// lus sans le verrou du `Term` (touches, souris, collage, focus).
     modes: AtomicU32,
+    /// Les octets analysés depuis l'ouverture : un `fetch_add` par passage
+    /// sous le verrou, pas par octet.
+    bytes: AtomicU64,
 }
 
 impl ParserShared {
@@ -463,13 +466,14 @@ fn spawn_parser(
                     None => chunks.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 };
                 let mut stop = false;
+                let mut parsed = 0;
                 {
                     let mut term = term.lock();
                     match received {
                         Ok(Chunk::Bytes(chunk)) => {
                             parser.advance(&mut *term, &chunk);
                             // Ce qui attend déjà, sous le même verrou, dans la limite.
-                            let mut parsed = chunk.len();
+                            parsed = chunk.len();
                             while parsed < MAX_BYTES_PER_LOCK {
                                 match chunks.try_recv() {
                                     Ok(Chunk::Bytes(more)) => {
@@ -494,6 +498,7 @@ fn spawn_parser(
                     }
                     shared.publish(modes(&term));
                 }
+                shared.bytes.fetch_add(parsed as u64, Ordering::Relaxed);
                 notify.notify();
                 if stop {
                     break;
@@ -623,6 +628,10 @@ impl TerminalSession for LocalSession {
 
     fn title(&self) -> Option<String> {
         lock(&self.title).clone()
+    }
+
+    fn bytes_received(&self) -> u64 {
+        self.shared.bytes.load(Ordering::Relaxed)
     }
 
     fn set_colors(&mut self, theme: &Theme) {

@@ -76,6 +76,12 @@ fn la_sortie_d_une_commande_rapide_et_son_code_sont_gardes() {
     });
     assert_eq!(session.exit_status().and_then(|s| s.code), Some(7));
     assert!(notify.count() > 0);
+    // Au moins « licorne » et sa fin de ligne ont été lus et analysés.
+    assert!(
+        session.bytes_received() >= "licorne\r\n".len() as u64,
+        "{}",
+        session.bytes_received()
+    );
 }
 
 #[test]

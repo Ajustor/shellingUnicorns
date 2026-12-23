@@ -5,6 +5,7 @@
 mod atlas;
 mod blink;
 mod chrome;
+mod flow;
 mod font;
 mod fonts_loader;
 mod gpu;
