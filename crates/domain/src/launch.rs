@@ -20,6 +20,10 @@ pub enum LaunchError {
     MissingProgram,
     #[error("argument inconnu : {0}")]
     Unknown(String),
+    /// Un argument qui n'est pas de l'Unicode valide (montré avec des
+    /// caractères de remplacement) : refusé plutôt que déformé.
+    #[error("argument illisible (pas en Unicode) : {0}")]
+    NotUnicode(String),
 }
 
 /// L'usage, pour `--help` et les erreurs.
@@ -48,7 +52,10 @@ where
         "-h" | "--help" => Ok(Launch::Help),
         "-V" | "--version" => Ok(Launch::Version),
         "-e" | "--command" => {
-            let program = args.next().ok_or(LaunchError::MissingProgram)?;
+            let program = args
+                .next()
+                .filter(|program| !program.trim().is_empty())
+                .ok_or(LaunchError::MissingProgram)?;
             let mut profile = Profile::new(file_name(&program), program);
             profile.args = args.collect();
             Ok(Launch::Command(profile))
@@ -121,6 +128,21 @@ mod tests {
     fn e_seul_est_une_erreur() {
         assert_eq!(parse(&["-e"]), Err(LaunchError::MissingProgram));
         assert_eq!(parse(&["--command"]), Err(LaunchError::MissingProgram));
+    }
+
+    #[rstest]
+    #[case::vide(&["-e", ""])]
+    #[case::blanc(&["-e", "  ", "x"])]
+    fn un_programme_vide_est_une_erreur(#[case] args: &[&str]) {
+        assert_eq!(parse(args), Err(LaunchError::MissingProgram));
+    }
+
+    #[test]
+    fn un_argument_illisible_est_nomme() {
+        assert_eq!(
+            LaunchError::NotUnicode("ab\u{fffd}".into()).to_string(),
+            "argument illisible (pas en Unicode) : ab\u{fffd}"
+        );
     }
 
     #[rstest]
