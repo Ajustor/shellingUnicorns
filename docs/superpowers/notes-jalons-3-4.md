@@ -548,3 +548,61 @@ le `Term` d'alacritty et son analyseur, sans PTY ni fil) :
   s'analysent plus vite que le texte qu'il faut écrire dans la grille.
 - La copie d'un écran 120 × 40 coûte ≈ 40 µs par image (0,6 % d'une
   image à 60 Hz), verrou du `Term` compris.
+
+### Latence de frappe
+
+Mesurée par l'app (`latence : …` à la fermeture, voir
+`docs/verifications-v0.1.md`) : de la réception de la touche par la
+fenêtre à la première image présentée après que le programme a écrit
+(le compteur d'octets de la session a bougé). Pas mesurée ici : il faut
+taper (aucune frappe simulée). Ce que la mesure ne voit pas : le délai du
+système avant la fenêtre, et le balayage de l'écran après la
+présentation ; une sortie sans rapport arrivée juste après la touche
+(flot en cours) compte comme l'écho. L'IME (texte validé) n'est pas
+mesurée, seulement les touches.
+
+### Bilan des objectifs de la v0.1 (Windows 11, Radeon 780M)
+
+| Objectif (`docs/BRIEF.md`) | Mesure | État |
+| --- | --- | --- |
+| < 50 Mo de RAM, un onglet | working set 126–132 Mo, privée 104–106 Mo (Vulkan) ; tas Rust ≈ 5,7 Mo (relevé du 4b) | **pas tenu** : le reste est au pilote et au runtime GPU |
+| Fenêtre et shell prêts < 300 ms | fenêtre montrée à 355 ms (cmd), 384 ms (pwsh), 467 ms (pwsh sans profil) ; texte de cmd dans la première image (318 ms) ; invite de pwsh sans profil à 843 ms | **pas tenu** pour l'app (+55 à +170 ms selon le lancement) ; le shell en plus dépend du shell |
+| `cat` de 100 Mo sans figer, ≥ Windows Terminal | écart max 20–56 ms (pas de gel) ; 1,3–1,6 Mo/s, la limite de la ConPTY du système | **sans figer : tenu** ; vitesse : **à mesurer par l'utilisateur** contre Windows Terminal, probablement pas tenu sans ConPTY livrée |
+| Latence touche → écran < 16,7 ms | instrumentée (`latence :`) | **à mesurer par l'utilisateur** |
+| vim, htop, less, tmux corrects | liste `docs/verifications-v0.1.md` | **à vérifier à la main** sur les trois OS |
+
+Décomposition et pistes chiffrées :
+
+- **Mémoire** (privée ≈ 105 Mo sous Vulkan) : tas Rust ≈ 6 Mo, le reste
+  au pilote AMD, au runtime Vulkan et à la chaîne d'échange (voir
+  « Mémoire », 4b). GL : 125 Mo de working set, 140 Mo privés ici (pas
+  mieux). Pistes : mesurer sur un GPU dédié et sous Linux/macOS (Metal),
+  où le pilote pèse autrement ; une chaîne d'échange à 2 images ; viser
+  < 50 Mo de mémoire **privée hors pilote GPU** serait déjà tenu. À
+  trancher avec le brief.
+- **Démarrage** : l'app est à ≈ 355 ms, dont ≈ 270 ms dans le GPU
+  (instance Vulkan ≈ 100 ms, chaîne d'échange ≈ 180 ms) et ≈ 45 ms pour
+  montrer la fenêtre ; tout le reste (configuration, fenêtre, police,
+  egui, première image) tient en ≈ 70 ms. Gains possibles : l'instance
+  sur un fil dès `main` (≈ −100 ms) ; montrer la fenêtre avant la
+  surface (≈ −180 ms perçus, éclair à gérer). Le shell : pwsh avec
+  profil (≈ 7 s chez l'utilisateur) et sans (≈ 0,7 s) domine ; cmd est
+  prêt avant la fenêtre.
+- **`cat`** : l'analyse (57–99 Mio/s au banc) et le rendu (≈ 155 images/s,
+  copie d'écran ≈ 40 µs) ont de la marge ; la ConPTY du système plafonne
+  à ≈ 1,5 Mo/s. Piste : livrer `conpty.dll` + `OpenConsole.exe`
+  (portable-pty les charge s'ils sont à côté de l'exécutable).
+
+### Relu au 4e
+
+- « Démarrage et branchement (jalon 4) » : rien de cette liste n'est fait
+  au 4e (fin de processus, Dozen, DXC, fil d'ouverture, keymap, fenêtre
+  invisible restent ouverts) ; le démarrage est maintenant mesuré par
+  jalons (`scripts/mesure-demarrage.ps1`). La fenêtre invisible puis
+  montrée est dans la liste de vérification macOS et Linux.
+- « Pour plus tard » (4d) : inchangé ; l'IME coréenne et Google Japanese
+  Input sont dans la liste de vérification.
+- Nouveau, pour plus tard : `--help` et `--version` n'écrivent rien de
+  visible en release sous Windows (pas de console : `AttachConsole`
+  demanderait de l'`unsafe` ou une dépendance) ; la ligne `latence :` ne
+  compte pas l'IME.
