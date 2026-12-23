@@ -331,33 +331,109 @@ Relevé à la revue du 4a (pour plus tard) :
 
 ## Jalon 4d (saisie et curseur)
 
+### Comportements retenus
+
 - Clignotement : seuls les quads du curseur sont réécrits
-  (`GridRenderer::patch`, ≤ 4 instances), sans reconstruire la grille. La
-  boucle ne se réveille pour clignoter que si la fenêtre a le focus, n'est
-  pas réduite, que le curseur est visible et sans composition IME. Mesuré
-  en release avec `cursor.blink = true`, la fenêtre ayant le focus (lancée
-  au premier plan par le système, sans saisie simulée) : 19 images pour 19
-  basculements en 10 s, une image par basculement, aucune reconstruction
-  des quads pour clignoter (une seule en 10 s, sur une sortie de ConPTY,
-  qui remet le curseur allumé). Réduite : 0 image en 10 s. Sans focus : 0 image.
-- Bogue trouvé par cette mesure et corrigé : `about_to_wait` recalculait
+  (`GridRenderer::patch`, ≤ 4 instances), sans reconstruire la grille. Un
+  seul prédicat (`blink::BlinkClock::state`) : clignotant, visible, sans
+  composition IME, au focus, session en cours (pas derrière une session
+  finie ou en échec), fenêtre non réduite (demandé en dernier : appel au
+  système). La phase repart allumée à chaque frappe, sortie du shell,
+  texte validé et reprise du focus. La boucle compare la phase dessinée à
+  la phase due (`blink::wake`).
+- Bogue trouvé en mesure et corrigé : `about_to_wait` recalculait
   l'échéance du clignotement après son passage et ne demandait jamais
-  l'image (réveil toutes les 530 ms pour rien). La décision compare
-  maintenant la phase dessinée à la phase due (`blink::wake`).
+  l'image (réveil toutes les 530 ms pour rien).
 - Le curseur est creux jusqu'au premier `Focused(true)` : la première image
-  le montre creux même si la fenêtre a le focus (une image plus tard il est
-  plein).
-- IME vérifiée seulement par les événements de winit sous Windows ; Wayland
-  et macOS non essayés. Une composition plus longue que la ligne est coupée
-  au bord droit (pas de retour à la ligne).
-- Le clignotement n'a pas de délai d'arrêt (xterm et d'autres s'arrêtent
-  après un temps d'inactivité) : il dure tant que la fenêtre a le focus.
+  le montre creux même si la fenêtre a le focus.
+- IME : la composition se dessine au curseur, même caché (DECTCEM : il
+  garde sa case, `Cursor.in_view`), jamais à une case hors de la vue ;
+  composer dans l'historique remonté ramène la vue en bas. Trop longue
+  pour finir au bord droit, elle recule ; plus large que la grille, elle
+  montre le côté du curseur de l'IME (`cursor_range` de `Preedit`).
+- Pavé numérique en mode application (DECKPAM) : sous Windows et Linux,
+  Verr Num donne des chiffres et la touche décimale envoie son texte
+  (comme xterm, ressource `numLock`) ; Entrée et les opérateurs prennent
+  la séquence SS3. macOS (sans Verr Num) : tout le pavé en SS3, la touche
+  décimale d'après la touche physique (`n`).
+- Touche morte puis Entrée, Retour arrière, Échap ou Tab : Windows donne à
+  la touche nommée le texte `^\r` (déduit de `keyboard.rs` de winit et de
+  `ToUnicode`, pas observé au clavier) ; l'accent part avant la touche.
+- U+00A0 produit par Espace avec un modificateur part comme une espace.
 - F13–F24 suivent xterm (F1–F12 avec Maj). Alt + lettre non latine envoie
-  ESC et la lettre physique ; AltGr (Ctrl+Alt) garde le texte.
-- macOS : Option du côté non réglé (`option_as_alt`) n'ajoute pas Alt.
-  Vérifié par `cargo check --target aarch64-apple-darwin` seulement.
+  ESC et la lettre physique (Maj+Alt : la majuscule) ; AltGr (Ctrl+Alt)
+  garde le texte.
+- macOS : Option du côté non réglé (`option_as_alt`) n'est pas Alt ; le
+  côté se décide avant `to_input`. Vérifié par `cargo clippy --target
+  aarch64-apple-darwin` seulement.
 - Marge `[window] padding` en points, arrondie en pixels ; l'estimation de
-  la grille avant la première image la retire aussi. Rechargement mesuré :
-  4 → 40 redimensionne la grille (102 × 27 → 94 × 25) ; une valeur hors
-  bornes (99) revient au défaut 4, pas à la valeur précédente (comme les
-  autres réglages relus).
+  la grille avant la première image la retire aussi. Une valeur hors
+  bornes au rechargement revient au défaut 4, pas à la valeur précédente
+  (comme les autres réglages relus).
+- Le curseur réglé (`[cursor]`) est renvoyé à la session à son ouverture
+  (rechargement pendant l'ouverture).
+
+### Mesures (release, Windows 11, 22–23/12/2026)
+
+Lancements sans saisie simulée, configuration dans un dossier de mesure
+(`SHELLING_UNICORNS_CONFIG_DIR`), `RUST_LOG=info,presentation=debug`,
+arrêt par PID.
+
+- Démarrage jusqu'au « shell affiché », runs alternés master / 4d :
+  6500 / 5211, 4915 / 3349, 3365 / 2792 ms (le premier de chaque binaire
+  à froid ; une série précédente : master 2072 et 2165, 4d 2009 et 1994).
+  Pas de régression visible, bruit important.
+- Mémoire (working set / privée) : master 113,5–122 / 101,7–103,3 Mo ;
+  4d 113,1–123 / 102,7–105 Mo (≈ +1 à 2 Mo privés).
+- Au repos, réglages par défaut : 0 image en 5 s (master et 4d).
+- `cursor.blink = true`, au focus (donné par le système au lancement) :
+  19 images pour 19 basculements en 10 s, une image par basculement,
+  aucune reconstruction des quads pour clignoter (une en 10 s, sur une
+  sortie de ConPTY). Réduite : 0 image en 10 s. Sans focus : 0 image.
+- Après les corrections de la revue (f062930) : démarrage 2859, 2877,
+  2874 ms ; working set 121–122 Mo, privée 101,9–104,5 Mo ; repos 0 image
+  en 5 s ; clignotement au focus 19 images pour 19 basculements en 10 s,
+  réduite 0 image en 10 s ; 4 reconstructions des quads dans tout le run
+  (démarrage, texte du shell, réduction), aucune pour clignoter.
+- Marge rechargée à chaud : 4 → 40 donne une grille de 102 × 27 →
+  94 × 25 ; 99 est signalé et 4 est gardé.
+
+### Vérifications à la main
+
+1. IME japonaise (et Google Japanese Input, IME coréenne) : かな puis
+   conversion ; composition soulignée au curseur, curseur masqué ; Entrée
+   valide sans Entrée au shell, Échap annule ; une composition longue en
+   fin de ligne recule et reste visible ; composer après avoir remonté
+   l'historique ramène la vue en bas.
+2. Touches mortes AZERTY : ^e → ê, ¨i → ï, ^ Espace → ^, ^z → ^z,
+   ^^ → ^^, ^ puis Entrée → « ^ » puis Entrée, ^ puis Retour arrière.
+3. Pavé : Verr Num allumé, dans vim et dans zsh avec oh-my-zsh (DECKPAM)
+   les chiffres tapent des chiffres ; + - * / et Entrée du pavé dans une
+   application qui lit les SS3.
+4. Disposition russe : Ctrl+C interrompt, Alt+ф → ESC a, Maj+Alt+Ф →
+   ESC A ; AZERTY : AltGr+à → @. bépo : AltGr+Espace donne une espace.
+5. Curseur : `[cursor] style = "bar"`, `"underline"` à chaud ; `blink =
+   true` : ≈ 19 basculements en 10 s au focus, arrêt sans focus, réduite,
+   ou quand le shell est fini ; rallumé en revenant sur la fenêtre ;
+   contour sans focus ; `printf '\e[?25l'` le cache ; sur 漢, deux
+   cellules ; `printf '\e[6 q'` puis `'\e[0 q'` revient au réglage.
+6. Marge : `[window] padding = 12` à chaud ; sélection et IME suivent ;
+   99 : avertissement, 4 gardé.
+7. F13–F24 si le clavier les a ; Maj+Tab et Alt+Maj+Tab.
+8. macOS (non essayé) : Option de chaque côté selon `option_as_alt`, pavé
+   en SS3 sous DECKPAM.
+
+### Pour plus tard
+
+- `cell_width` ne connaît pas toutes les plages d'emoji : la largeur d'une
+  composition avec emoji peut être fausse.
+- Pavé avec Ctrl ou Alt : pas de SS3 modifié (`ESC O 5 p`…), le texte part.
+- Maj+F13 (F13 est déjà F1 avec Maj : Maj n'ajoute rien).
+- Les segments de la composition (soulignés différents, conversion en
+  cours) ne sont pas dessinés : un seul souligné.
+- IME coréenne et Google Japanese Input à essayer à la main.
+- Le test GPU de `GridRenderer::patch` se saute sans adaptateur (CI) :
+  le vérifier sur une machine avec GPU.
+- `Ime::Enabled` n'est pas suivi (seule la composition non vide compte).
+- IME sous Wayland et macOS non essayée ; le clignotement n'a pas de
+  délai d'arrêt après inactivité.
