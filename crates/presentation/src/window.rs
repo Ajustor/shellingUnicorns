@@ -1084,7 +1084,7 @@ impl Running {
         );
         #[cfg(not(target_os = "macos"))]
         let state = self.modifiers.state();
-        let Some(input) = keymap::to_input(&parts, state, cfg!(windows)) else {
+        let Some(input) = keymap::to_input(&parts, state, self.platform) else {
             return false;
         };
         let pane = &self.pane;

@@ -8,6 +8,7 @@
 
 use domain::keys::{
     Action, Key as DomainKey, KeyBindings, KeyChord, Mods, NamedKey as DomainNamed, OptionAsAlt,
+    Platform,
 };
 use domain::vt::KeyInput;
 use winit::keyboard::{
@@ -86,10 +87,15 @@ pub fn mods(state: ModifiersState) -> Mods {
 /// La saisie d'une touche pressée (ou répétée), ou `None` si elle n'en
 /// produit pas : touche relâchée, touche morte seule, modificateur seul, touche
 /// en cours de composition par l'IME (`Process`), touche sans nom ni texte.
-/// `state` : les modificateurs du dernier `ModifiersChanged`. `altgr` :
-/// Ctrl+Alt peut être AltGr (vrai sous Windows seulement, voir
-/// [`KeyInput::altgr`]).
-pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState, altgr: bool) -> Option<KeyInput> {
+/// `state` : les modificateurs du dernier `ModifiersChanged`. `platform` :
+/// Ctrl+Alt peut être AltGr sous Windows seulement (voir
+/// [`KeyInput::altgr`]) ; le pavé numérique suit Verr Num hors macOS.
+pub fn to_input(
+    parts: &KeyParts<'_>,
+    state: ModifiersState,
+    platform: Platform,
+) -> Option<KeyInput> {
+    let altgr = platform == Platform::Windows;
     if !parts.pressed {
         return None;
     }
@@ -134,13 +140,44 @@ pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState, altgr: bool) -> Opt
         }
         DomainKey::Char(_) => parts.text.map(str::to_string),
     };
+    let keypad = parts.location == KeyLocation::Numpad
+        && (platform == Platform::MacOs || !numlock_key(parts.physical));
+    // La touche décimale du pavé : `n` comme xterm, quel que soit son
+    // caractère (virgule sur un pavé français).
+    let key = if keypad && parts.physical == PhysicalKey::Code(KeyCode::NumpadDecimal) {
+        DomainKey::Char('.')
+    } else {
+        key
+    };
     Some(KeyInput {
         key,
         mods,
         text,
         altgr,
-        keypad: parts.location == KeyLocation::Numpad,
+        keypad,
     })
+}
+
+/// Les touches du pavé que Verr Num change en chiffres (Windows, Linux) :
+/// xterm les envoie telles quelles même en mode application.
+fn numlock_key(physical: PhysicalKey) -> bool {
+    matches!(
+        physical,
+        PhysicalKey::Code(
+            KeyCode::Numpad0
+                | KeyCode::Numpad1
+                | KeyCode::Numpad2
+                | KeyCode::Numpad3
+                | KeyCode::Numpad4
+                | KeyCode::Numpad5
+                | KeyCode::Numpad6
+                | KeyCode::Numpad7
+                | KeyCode::Numpad8
+                | KeyCode::Numpad9
+                | KeyCode::NumpadDecimal
+                | KeyCode::NumpadComma
+        )
+    )
 }
 
 /// macOS : Option pressée d'un côté que `option_as_alt` ne règle pas
@@ -340,7 +377,7 @@ mod tests {
             pressed,
             location: KeyLocation::Standard,
         };
-        to_input(&parts, state, true)
+        to_input(&parts, state, Platform::Windows)
     }
 
     #[rstest]
@@ -688,7 +725,7 @@ mod tests {
             pressed: true,
             location: KeyLocation::Standard,
         };
-        let input = to_input(&parts, CTRL_ALT, false).expect("une saisie");
+        let input = to_input(&parts, CTRL_ALT, Platform::Linux).expect("une saisie");
         assert!(!input.altgr);
         assert_eq!(
             encode_key(&input, TermModes::default()),
@@ -730,7 +767,12 @@ mod tests {
         );
     }
 
-    fn on_keypad(logical: &Key, physical: KeyCode, text: Option<&str>) -> KeyInput {
+    fn on_keypad(
+        logical: &Key,
+        physical: KeyCode,
+        text: Option<&str>,
+        platform: Platform,
+    ) -> KeyInput {
         let parts = KeyParts {
             logical,
             without_modifiers: logical,
@@ -739,23 +781,98 @@ mod tests {
             pressed: true,
             location: KeyLocation::Numpad,
         };
-        to_input(&parts, NONE, true).expect("une saisie")
+        to_input(&parts, NONE, platform).expect("une saisie")
+    }
+
+    const APP_KEYPAD: TermModes = TermModes {
+        app_keypad: true,
+        ..TermModes::OFF
+    };
+
+    /// Le pavé en mode application (DECKPAM). Windows et Linux : Verr Num
+    /// donne des chiffres, que xterm envoie tels quels (ressource
+    /// `numLock`) ; seuls Entrée et les opérateurs prennent la séquence.
+    /// macOS n'a pas Verr Num : tout le pavé la prend (Terminal.app).
+    #[rstest]
+    #[case::chiffre_windows(Platform::Windows, ch("1"), KeyCode::Numpad1, Some("1"), "1")]
+    #[case::chiffre_linux(Platform::Linux, ch("5"), KeyCode::Numpad5, Some("5"), "5")]
+    #[case::virgule_windows(Platform::Windows, ch(","), KeyCode::NumpadDecimal, Some(","), ",")]
+    #[case::plus_windows(Platform::Windows, ch("+"), KeyCode::NumpadAdd, Some("+"), "\x1bOk")]
+    #[case::moins_linux(Platform::Linux, ch("-"), KeyCode::NumpadSubtract, Some("-"), "\x1bOm")]
+    #[case::fois_windows(
+        Platform::Windows,
+        ch("*"),
+        KeyCode::NumpadMultiply,
+        Some("*"),
+        "\x1bOj"
+    )]
+    #[case::divise_windows(Platform::Windows, ch("/"), KeyCode::NumpadDivide, Some("/"), "\x1bOo")]
+    #[case::entree_windows(
+        Platform::Windows,
+        named(NamedKey::Enter),
+        KeyCode::NumpadEnter,
+        Some("\r"),
+        "\x1bOM"
+    )]
+    #[case::chiffre_macos(Platform::MacOs, ch("1"), KeyCode::Numpad1, Some("1"), "\x1bOq")]
+    #[case::entree_macos(
+        Platform::MacOs,
+        named(NamedKey::Enter),
+        KeyCode::NumpadEnter,
+        Some("\r"),
+        "\x1bOM"
+    )]
+    // La touche décimale d'après la touche physique, pas le caractère
+    // (virgule sur un pavé français) : `n` comme xterm.
+    #[case::decimale_virgule_macos(
+        Platform::MacOs,
+        ch(","),
+        KeyCode::NumpadDecimal,
+        Some(","),
+        "\x1bOn"
+    )]
+    #[case::decimale_point_macos(
+        Platform::MacOs,
+        ch("."),
+        KeyCode::NumpadDecimal,
+        Some("."),
+        "\x1bOn"
+    )]
+    fn le_pave_en_mode_application(
+        #[case] platform: Platform,
+        #[case] logical: Key,
+        #[case] physical: KeyCode,
+        #[case] text: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let input = on_keypad(&logical, physical, text, platform);
+        assert_eq!(
+            encode_key(&input, APP_KEYPAD),
+            Some(expected.as_bytes().to_vec())
+        );
+    }
+
+    /// oh-my-zsh active DECKPAM (`smkx`) : Verr Num et 1 du pavé doivent
+    /// toujours taper « 1 ».
+    #[test]
+    fn oh_my_zsh_le_1_du_pave_tape_1() {
+        let one = ch("1");
+        for platform in [Platform::Windows, Platform::Linux] {
+            let input = on_keypad(&one, KeyCode::Numpad1, Some("1"), platform);
+            assert_eq!(encode_key(&input, APP_KEYPAD), Some(b"1".to_vec()));
+        }
     }
 
     #[test]
     fn les_touches_du_pave_numerique_sont_marquees() {
         let five = ch("5");
-        let input = on_keypad(&five, KeyCode::Numpad5, Some("5"));
+        let input = on_keypad(&five, KeyCode::Numpad5, Some("5"), Platform::MacOs);
         assert!(input.keypad);
-        let app = TermModes {
-            app_keypad: true,
-            ..TermModes::OFF
-        };
-        assert_eq!(encode_key(&input, app), Some(b"\x1bOu".to_vec()));
+        assert_eq!(encode_key(&input, APP_KEYPAD), Some(b"\x1bOu".to_vec()));
         let enter = named(NamedKey::Enter);
-        let input = on_keypad(&enter, KeyCode::NumpadEnter, Some("\r"));
+        let input = on_keypad(&enter, KeyCode::NumpadEnter, Some("\r"), Platform::Windows);
         assert!(input.keypad);
-        assert_eq!(encode_key(&input, app), Some(b"\x1bOM".to_vec()));
+        assert_eq!(encode_key(&input, APP_KEYPAD), Some(b"\x1bOM".to_vec()));
         // La rangée du haut : pas le pavé.
         let input =
             convert(&five, &five, KeyCode::Digit5, Some("5"), true, NONE).expect("une saisie");
