@@ -124,6 +124,9 @@ pub struct Pane {
     scrollback: Option<u32>,
     /// Le curseur réglé, pour les sessions ouvertes ensuite.
     cursor: Option<(CursorStyle, bool)>,
+    /// Les octets reçus des sessions remplacées (relances) : le total du
+    /// panneau ne recule jamais.
+    past_bytes: u64,
 }
 
 impl Pane {
@@ -152,6 +155,7 @@ impl Pane {
             cell_pixels: None,
             scrollback: None,
             cursor: None,
+            past_bytes: 0,
         }
     }
 
@@ -207,12 +211,21 @@ impl Pane {
         &self.state
     }
 
-    /// Les octets reçus du programme de la session en cours (0 sans
-    /// session).
+    /// Les octets reçus des programmes du panneau depuis sa création,
+    /// relances comprises : ne recule jamais.
     pub fn bytes_received(&self) -> u64 {
-        self.session
-            .as_ref()
-            .map_or(0, |session| session.bytes_received())
+        self.past_bytes
+            + self
+                .session
+                .as_ref()
+                .map_or(0, |session| session.bytes_received())
+    }
+
+    /// Retire la session en cours en gardant ses octets dans le total.
+    fn take_session(&mut self) -> Option<Box<dyn TerminalSession>> {
+        let old = self.session.take()?;
+        self.past_bytes += old.bytes_received();
+        Some(old)
     }
 
     /// Le nom du profil ouvert (le dernier, après une relance).
@@ -381,6 +394,10 @@ impl Pane {
             if let Err(error) = session.resize(size) {
                 log::debug!("redimensionnement de la session : {error}");
             }
+        }
+        // Une session encore là (ne devrait pas) : ses octets restent comptés.
+        if let Some(mut old) = self.take_session() {
+            old.close();
         }
         self.session = Some(session);
         self.profile = Some(opened.profile.name);
@@ -561,7 +578,7 @@ impl Pane {
 
     /// Ferme l'ancienne session et en lance une nouvelle.
     fn restart(&mut self) {
-        if let Some(mut old) = self.session.take() {
+        if let Some(mut old) = self.take_session() {
             old.close();
         }
         self.open();
@@ -776,8 +793,9 @@ mod tests {
             CloseOnExit::OnSuccess,
             FakeSessionFactory::default(),
         );
-        s.pane
-            .set_command(Some(Profile::new("htop", "/usr/bin/htop")));
+        let mut htop = Profile::new("htop", "/usr/bin/htop");
+        htop.args = vec!["-d".into(), "10".into()];
+        s.pane.set_command(Some(htop.clone()));
         s.pane.set_size(SIZE);
         s.settle();
         assert_eq!(s.opened(), vec![("htop".to_string(), SIZE)]);
@@ -795,6 +813,35 @@ mod tests {
             s.opened(),
             vec![("htop".to_string(), SIZE), ("htop".to_string(), SIZE)]
         );
+        // Le programme et ses arguments, tels quels, aux deux ouvertures.
+        let profiles = s
+            .factory
+            .lock()
+            .expect("fabrique")
+            .opened_profiles()
+            .to_vec();
+        assert_eq!(profiles, vec![htop.clone(), htop]);
+    }
+
+    #[test]
+    fn les_octets_recus_ne_reculent_pas_a_la_relance() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        assert_eq!(s.pane.bytes_received(), 0);
+        s.pane.set_size(SIZE);
+        s.settle();
+        s.handle().print("licorne");
+        assert_eq!(s.pane.bytes_received(), 7);
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        s.handle().exit(1);
+        s.pane.refresh(&mut grid);
+        // Entrée relance : la nouvelle session repart de zéro, pas le total.
+        s.pane.key(&enter());
+        s.settle();
+        assert_eq!(s.opened().len(), 2);
+        assert_eq!(s.handle().exit_status(), None);
+        assert_eq!(s.pane.bytes_received(), 7);
+        s.handle().print("ab");
+        assert_eq!(s.pane.bytes_received(), 9);
     }
 
     #[test]
