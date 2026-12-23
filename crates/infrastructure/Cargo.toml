@@ -27,6 +27,12 @@ nix.workspace = true
 application = { workspace = true, features = ["fakes"] }
 rstest.workspace = true
 tempfile.workspace = true
+# Bancs d'essai de la grille (`cargo bench -p infrastructure --bench grille`).
+criterion = { version = "0.5", default-features = false }
+
+[[bench]]
+name = "grille"
+harness = false
 
 [lints]
 workspace = true

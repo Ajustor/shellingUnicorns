@@ -529,3 +529,22 @@ temps du lancement à la sortie du processus (démarrage compris, ≈ 0,4 s).
 - La comparaison avec Windows Terminal est à faire à la main : la
   commande est affichée par le script (`wt cmd /c "echo %time% & type …
   & echo %time% & pause"`, lire les deux heures).
+
+### Banc `criterion` de la grille
+
+`RUSTC_WRAPPER= cargo bench -p infrastructure --bench grille` (release,
+Ryzen de la machine de mesure ; `infrastructure::headless::HeadlessTerm` :
+le `Term` d'alacritty et son analyseur, sans PTY ni fil) :
+
+| banc | temps (médiane) | débit |
+| --- | ---: | ---: |
+| `analyse/texte` (4 Mo ASCII, lignes de 80 à 120 colonnes) | 70,2 ms | 57 Mio/s |
+| `analyse/couleurs` (4 Mo, SGR 24 bits à chaque mot) | 40,4 ms | 99 Mio/s |
+| `instantane/120x40` (copie de l'écran dans le `GridBuffer`) | 37,5 µs | — |
+
+- L'analyse va 35 à 60 fois plus vite que ce que la ConPTY du système
+  débite (≈ 1,5 Mo/s) : elle n'est pas le goulot du `cat`. Le débit en
+  couleurs est plus haut en octets parce que les séquences SGR
+  s'analysent plus vite que le texte qu'il faut écrire dans la grille.
+- La copie d'un écran 120 × 40 coûte ≈ 40 µs par image (0,6 % d'une
+  image à 60 Hz), verrou du `Term` compris.
