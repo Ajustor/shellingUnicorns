@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::sync::FairMutex;
@@ -53,7 +53,15 @@ enum Chunk {
     /// La session se ferme : le fil d'analyse s'arrête sans attendre la fin
     /// de fichier (qu'un orphelin gardant le PTY retarderait sans fin).
     Stop,
+    /// Fin de fichier du PTY : tout ce qui précède a été analysé quand le
+    /// fil d'analyse la voit.
+    End,
 }
+
+/// Après la fin du processus, le délai laissé à la sortie pour être lue
+/// et analysée avant d'annoncer la fin quand même (un petit-enfant qui
+/// garde le PTY ouvert retarderait la fin de fichier sans fin).
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Ce que le fil d'analyse partage avec la session, sans le verrou du `Term`.
 #[derive(Debug, Default)]
@@ -67,6 +75,9 @@ struct ParserShared {
     /// Les octets analysés depuis l'ouverture : un `fetch_add` par passage
     /// sous le verrou, pas par octet.
     bytes: AtomicU64,
+    /// La sortie est entièrement analysée (fin de fichier vue) ou le fil
+    /// d'analyse s'est arrêté.
+    drained: AtomicBool,
 }
 
 impl ParserShared {
@@ -342,10 +353,13 @@ impl SessionFactory for LocalSessionFactory {
         let master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>> =
             Arc::new(Mutex::new(Some(pair.master)));
         let exit = Arc::new(Mutex::new(None));
+        let reported = Arc::new(AtomicBool::new(false));
         let closing = Arc::new(AtomicBool::new(false));
         {
             let master = Arc::clone(&master);
             let exit = Arc::clone(&exit);
+            let reported = Arc::clone(&reported);
+            let shared = Arc::clone(&shared);
             let closing = Arc::clone(&closing);
             let notify = Arc::clone(&notify);
             thread::Builder::new()
@@ -363,13 +377,28 @@ impl SessionFactory for LocalSessionFactory {
                         },
                         Err(_) => ExitStatus { code: None },
                     };
+                    // Récolté : la fermeture (Unix) ne signale plus le groupe.
                     *lock(&exit) = Some(status);
-                    // Prévenir d'abord : la libération du master peut être lente.
-                    notify.notify();
-                    // Libérer le master donne la fin de fichier au lecteur (ConPTY).
-                    // Hors du verrou : ClosePseudoConsole peut être lent.
+                    let ended = Instant::now();
+                    // Libérer le master donne la fin de fichier au lecteur
+                    // (ConPTY). Sur un fil à part, hors du verrou :
+                    // ClosePseudoConsole peut être lent, l'annonce de la fin
+                    // ne l'attend pas.
                     let released = lock(&master).take();
-                    drop(released);
+                    let release = thread::Builder::new()
+                        .name("session-liberation".into())
+                        .spawn(move || drop(released));
+                    if let Err(error) = release {
+                        log::warn!("fil de libération du PTY non lancé : {error}");
+                    }
+                    // La fin n'est annoncée qu'une fois la sortie lue et
+                    // analysée (sinon `close_on_exit` fermerait avant la
+                    // fin de l'affichage), au plus après DRAIN_GRACE.
+                    while !shared.drained.load(Ordering::SeqCst) && ended.elapsed() < DRAIN_GRACE {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    reported.store(true, Ordering::SeqCst);
+                    notify.notify();
                 })
                 .map_err(|e| spawn_error(e.to_string()))?;
         }
@@ -384,6 +413,7 @@ impl SessionFactory for LocalSessionFactory {
             #[cfg(unix)]
             pid,
             exit,
+            reported,
             closing,
             title,
             size,
@@ -428,7 +458,11 @@ fn spawn_reader(mut reader: Box<dyn Read + Send>, chunks: SyncSender<Chunk>) {
             let mut parser_alive = true;
             loop {
                 match reader.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        // Analyse arrêtée : personne pour la recevoir.
+                        let _ = chunks.send(Chunk::End);
+                        break;
+                    }
                     Ok(n) if parser_alive => {
                         parser_alive = chunks.send(Chunk::Bytes(buffer[..n].to_vec())).is_ok();
                         if !parser_alive && cfg!(unix) {
@@ -466,9 +500,10 @@ fn spawn_parser(
                     None => chunks.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 };
                 let mut stop = false;
-                let mut parsed = 0;
+                let mut end = false;
                 {
                     let mut term = term.lock();
+                    let mut parsed = 0;
                     match received {
                         Ok(Chunk::Bytes(chunk)) => {
                             parser.advance(&mut *term, &chunk);
@@ -484,26 +519,38 @@ fn spawn_parser(
                                         stop = true;
                                         break;
                                     }
+                                    Ok(Chunk::End) => {
+                                        end = true;
+                                        break;
+                                    }
                                     Err(_) => break,
                                 }
                             }
                         }
+                        Ok(Chunk::End) => end = true,
                         Ok(Chunk::Stop) | Err(RecvTimeoutError::Disconnected) => stop = true,
                         Err(RecvTimeoutError::Timeout) => parser.stop_sync(&mut *term),
                     }
                     stop |= shared.stop.load(Ordering::SeqCst);
-                    if stop && parser.sync_timeout().sync_timeout().is_some() {
-                        // Une mise à jour synchronisée en cours : l'appliquer.
+                    if (stop || end) && parser.sync_timeout().sync_timeout().is_some() {
+                        // Une mise à jour synchronisée en cours : l'appliquer
+                        // (plus rien ne viendra la terminer).
                         parser.stop_sync(&mut *term);
                     }
                     shared.publish(modes(&term));
+                    // Sous le verrou : une copie de la grille ne voit jamais
+                    // des octets comptés mais pas encore analysés.
+                    shared.bytes.fetch_add(parsed as u64, Ordering::Relaxed);
                 }
-                shared.bytes.fetch_add(parsed as u64, Ordering::Relaxed);
+                if end {
+                    shared.drained.store(true, Ordering::SeqCst);
+                }
                 notify.notify();
                 if stop {
                     break;
                 }
             }
+            shared.drained.store(true, Ordering::SeqCst);
         })
 }
 
@@ -518,7 +565,12 @@ pub struct LocalSession {
     killer: Box<dyn ChildKiller + Send + Sync>,
     #[cfg(unix)]
     pid: Option<u32>,
+    /// Le code de sortie dès que l'enfant est récolté (fermeture sous
+    /// Unix) ; [`TerminalSession::exit_status`] ne le rend qu'une fois
+    /// `reported`.
     exit: Arc<Mutex<Option<ExitStatus>>>,
+    /// La fin est annoncée : sortie analysée, ou délai dépassé.
+    reported: Arc<AtomicBool>,
     /// Mis par `close` avant de tuer : la fin est alors rapportée « tuée ».
     closing: Arc<AtomicBool>,
     title: Arc<Mutex<Option<String>>>,
@@ -623,7 +675,11 @@ impl TerminalSession for LocalSession {
     }
 
     fn exit_status(&self) -> Option<ExitStatus> {
-        *lock(&self.exit)
+        if self.reported.load(Ordering::SeqCst) {
+            *lock(&self.exit)
+        } else {
+            None
+        }
     }
 
     fn title(&self) -> Option<String> {

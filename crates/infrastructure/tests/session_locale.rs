@@ -84,6 +84,50 @@ fn la_sortie_d_une_commande_rapide_et_son_code_sont_gardes() {
     );
 }
 
+/// Écrit 3000 lignes numérotées, puis « fin du flot », et se termine.
+fn long_output() -> Profile {
+    let mut p = if cfg!(windows) {
+        Profile::new("cmd", "cmd.exe")
+    } else {
+        Profile::new("sh", "/bin/sh")
+    };
+    p.args = if cfg!(windows) {
+        vec![
+            "/c".into(),
+            "for /l %i in (1,1,3000) do @echo ligne %i& echo fin du flot".into(),
+        ]
+    } else {
+        vec![
+            "-c".into(),
+            "i=1; while [ $i -le 3000 ]; do echo ligne $i; i=$((i+1)); done; echo fin du flot"
+                .into(),
+        ]
+    };
+    p
+}
+
+#[test]
+fn la_fin_n_est_annoncee_qu_une_fois_la_sortie_lue() {
+    let notify = Arc::new(CountingNotify::default());
+    let session = open(&long_output(), notify);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while session.exit_status().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "délai dépassé : fin du processus"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    // Dès que la fin est annoncée, la dernière ligne est dans la grille
+    // (sinon `close_on_exit` fermerait avant la fin de la sortie).
+    let at_exit = session.bytes_received();
+    let text = screen(session.as_ref());
+    assert!(text.contains("fin du flot"), "{text}");
+    // Et plus rien n'arrive ensuite : tout était lu et analysé.
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(session.bytes_received(), at_exit);
+}
+
 #[test]
 fn on_tape_une_commande_on_redimensionne_puis_on_quitte() {
     let notify = Arc::new(CountingNotify::default());

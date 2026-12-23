@@ -158,6 +158,34 @@ mod tests {
     }
 
     #[test]
+    fn des_octets_sans_reveil_ne_font_pas_d_ecart() {
+        let t0 = Instant::now();
+        let mut flow = FlowStats::default();
+        flow.frame(t0, 10);
+        // Une image demandée par autre chose (clignotement, retour de la
+        // fenêtre) trouve des octets, sans réveil vu : pas d'écart.
+        flow.frame(t0 + ms(800), 20);
+        assert_eq!(flow.summary(20).max_gap, Duration::ZERO);
+        assert_eq!(flow.summary(20).frames, 2);
+    }
+
+    #[test]
+    fn reduite_pendant_le_flot_n_est_pas_un_gel() {
+        let t0 = Instant::now();
+        let mut flow = FlowStats::default();
+        flow.frame(t0, 10);
+        flow.woken(t0 + ms(1));
+        flow.frame(t0 + ms(7), 20);
+        flow.woken(t0 + ms(8));
+        // Réduite : plus d'images, la sortie continue.
+        flow.suspend();
+        flow.frame(t0 + ms(5000), 9000);
+        flow.woken(t0 + ms(5001));
+        flow.frame(t0 + ms(5007), 9100);
+        assert_eq!(flow.summary(9100).max_gap, ms(6));
+    }
+
+    #[test]
     fn le_total_garde_les_octets_arrives_apres_la_derniere_image() {
         let t0 = Instant::now();
         let mut flow = FlowStats::default();
