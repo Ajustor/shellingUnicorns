@@ -356,22 +356,24 @@ pub(crate) fn snapshot<L: EventListener>(term: &Term<L>, grid: &mut GridBuffer) 
     if let Some(shape) = shape {
         grid.cursor.shape = shape;
     }
-    // Caché (DECTCEM) ou hors de la vue (historique remonté) : le curseur
-    // n'est pas dessiné.
-    let on_screen = point_to_viewport(offset, cursor.point)
-        .filter(|_| shape.is_some())
-        .and_then(|point| {
-            let row = u16::try_from(point.line).ok()?;
-            let col = u16::try_from(point.column.0).ok()?;
-            (row < size.rows && col < size.cols).then_some((row, col))
-        });
-    match on_screen {
+    // Hors de la vue (historique remonté) : ni dessiné ni placé. Caché
+    // (DECTCEM) : pas dessiné, mais sa case reste (l'IME s'y place).
+    let in_view = point_to_viewport(offset, cursor.point).and_then(|point| {
+        let row = u16::try_from(point.line).ok()?;
+        let col = u16::try_from(point.column.0).ok()?;
+        (row < size.rows && col < size.cols).then_some((row, col))
+    });
+    match in_view {
         Some((row, col)) => {
             grid.cursor.row = row;
             grid.cursor.col = col;
-            grid.cursor.visible = true;
+            grid.cursor.in_view = true;
+            grid.cursor.visible = shape.is_some();
         }
-        None => grid.cursor.visible = false,
+        None => {
+            grid.cursor.in_view = false;
+            grid.cursor.visible = false;
+        }
     }
 }
 
@@ -524,10 +526,22 @@ mod tests {
     fn le_curseur_hors_de_la_vue_est_cache() {
         let mut t = term(10, 3, b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7");
         assert!(grid_of(&t).cursor.visible);
+        assert!(grid_of(&t).cursor.in_view);
         t.scroll_display(Scroll::Delta(3));
         let grid = grid_of(&t);
         assert_eq!(grid.row_text(0), "2");
         assert!(!grid.cursor.visible);
+        // Sa case n'est pas dans la vue : rien ne s'y place (IME).
+        assert!(!grid.cursor.in_view);
+    }
+
+    /// Caché (DECTCEM), le curseur garde sa vraie case : l'IME s'y place.
+    #[test]
+    fn le_curseur_cache_garde_sa_case() {
+        let grid = grid_of(&term(10, 3, b"ab\r\ncde\x1b[?25l"));
+        assert!(!grid.cursor.visible);
+        assert!(grid.cursor.in_view);
+        assert_eq!((grid.cursor.row, grid.cursor.col), (1, 3));
     }
 
     #[test]

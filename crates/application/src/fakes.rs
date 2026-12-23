@@ -455,6 +455,7 @@ impl TerminalSession for FakeSession {
             .min(screen.size.cols.saturating_sub(1));
         // Remontée, la vue ne montre plus le curseur.
         grid.cursor.visible = offset == 0;
+        grid.cursor.in_view = offset == 0;
     }
 
     fn exit_status(&self) -> Option<ExitStatus> {
