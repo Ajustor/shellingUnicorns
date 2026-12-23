@@ -6,11 +6,14 @@ use alacritty_terminal::grid::{Dimensions, Scroll as AlacScroll};
 use alacritty_terminal::index::{Column, Point, Side as AlacSide};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{point_to_viewport, viewport_to_point, TermMode};
-use alacritty_terminal::vte::ansi::{Color, CursorShape as AlacShape, NamedColor};
+use alacritty_terminal::term::{point_to_viewport, viewport_to_point, Config, TermMode};
+use alacritty_terminal::vte::ansi::{
+    Color, CursorShape as AlacShape, CursorStyle as AlacStyle, NamedColor,
+};
 use alacritty_terminal::Term;
 use application::grid::{Cell, CellColor, CellFlags, CursorShape, GridBuffer, ScrollState};
 use domain::color::Rgb;
+use domain::cursor::CursorStyle;
 use domain::grid::GridSize;
 use domain::view::{Scroll, SelectKind, SelectOp, Side, ViewPoint};
 use domain::vt::{MouseTracking, TermModes};
@@ -130,6 +133,7 @@ pub(crate) fn modes<L>(term: &Term<L>) -> TermModes {
         focus_events: mode.contains(TermMode::FOCUS_IN_OUT),
         alt_screen: mode.contains(TermMode::ALT_SCREEN),
         alternate_scroll: mode.contains(TermMode::ALTERNATE_SCROLL),
+        line_feed: mode.contains(TermMode::LINE_FEED_NEW_LINE),
     }
 }
 
@@ -143,6 +147,8 @@ const ALT_SCREEN: u32 = 1 << 6;
 const ALTERNATE_SCROLL: u32 = 1 << 7;
 /// Deux bits pour le suivi de la souris.
 const MOUSE_SHIFT: u32 = 8;
+/// Après les deux bits de la souris.
+const LINE_FEED: u32 = 1 << 10;
 
 /// Les modes dans un mot, pour les publier dans un atomique.
 pub(crate) fn pack_modes(modes: TermModes) -> u32 {
@@ -155,6 +161,7 @@ pub(crate) fn pack_modes(modes: TermModes) -> u32 {
         (modes.focus_events, FOCUS_EVENTS),
         (modes.alt_screen, ALT_SCREEN),
         (modes.alternate_scroll, ALTERNATE_SCROLL),
+        (modes.line_feed, LINE_FEED),
     ];
     let mouse = match modes.mouse {
         MouseTracking::Off => 0,
@@ -186,6 +193,7 @@ pub(crate) fn unpack_modes(bits: u32) -> TermModes {
         focus_events: on(FOCUS_EVENTS),
         alt_screen: on(ALT_SCREEN),
         alternate_scroll: on(ALTERNATE_SCROLL),
+        line_feed: on(LINE_FEED),
     }
 }
 
@@ -259,6 +267,36 @@ pub(crate) fn selection_text<L>(term: &Term<L>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// La configuration d'un `Term` : son historique, et le curseur réglé
+/// (celui que donne alacritty tant que le programme n'en demande pas, et
+/// après DECSCUSR 0).
+pub(crate) fn term_config(scrollback: usize, cursor: CursorStyle, blink: bool) -> Config {
+    let shape = match cursor {
+        CursorStyle::Block => AlacShape::Block,
+        CursorStyle::Bar => AlacShape::Beam,
+        CursorStyle::Underline => AlacShape::Underline,
+    };
+    Config {
+        scrolling_history: scrollback,
+        default_cursor_style: AlacStyle {
+            shape,
+            blinking: blink,
+        },
+        ..Config::default()
+    }
+}
+
+/// La forme du curseur d'alacritty ; `None` : caché.
+fn cursor_shape(shape: AlacShape) -> Option<CursorShape> {
+    match shape {
+        AlacShape::Block => Some(CursorShape::Block),
+        AlacShape::Underline => Some(CursorShape::Underline),
+        AlacShape::Beam => Some(CursorShape::Bar),
+        AlacShape::HollowBlock => Some(CursorShape::HollowBlock),
+        AlacShape::Hidden => None,
+    }
+}
+
 /// Copie les lignes visibles et le curseur de `term` dans `grid`.
 /// À appeler sous le verrou du `Term` : ne fait que copier.
 pub(crate) fn snapshot<L: EventListener>(term: &Term<L>, grid: &mut GridBuffer) {
@@ -314,26 +352,28 @@ pub(crate) fn snapshot<L: EventListener>(term: &Term<L>, grid: &mut GridBuffer) 
     }
     let cursor = content.cursor;
     grid.cursor.blinking = blinking;
-    grid.cursor.shape = match cursor.shape {
-        AlacShape::Underline => CursorShape::Underline,
-        AlacShape::Beam => CursorShape::Bar,
-        AlacShape::Block | AlacShape::HollowBlock | AlacShape::Hidden => CursorShape::Block,
-    };
-    // Hors de la vue (historique remonté), le curseur n'est pas dessiné.
-    let on_screen = point_to_viewport(offset, cursor.point)
-        .filter(|_| cursor.shape != AlacShape::Hidden)
-        .and_then(|point| {
-            let row = u16::try_from(point.line).ok()?;
-            let col = u16::try_from(point.column.0).ok()?;
-            (row < size.rows && col < size.cols).then_some((row, col))
-        });
-    match on_screen {
+    let shape = cursor_shape(cursor.shape);
+    if let Some(shape) = shape {
+        grid.cursor.shape = shape;
+    }
+    // Hors de la vue (historique remonté) : ni dessiné ni placé. Caché
+    // (DECTCEM) : pas dessiné, mais sa case reste (l'IME s'y place).
+    let in_view = point_to_viewport(offset, cursor.point).and_then(|point| {
+        let row = u16::try_from(point.line).ok()?;
+        let col = u16::try_from(point.column.0).ok()?;
+        (row < size.rows && col < size.cols).then_some((row, col))
+    });
+    match in_view {
         Some((row, col)) => {
             grid.cursor.row = row;
             grid.cursor.col = col;
-            grid.cursor.visible = true;
+            grid.cursor.in_view = true;
+            grid.cursor.visible = shape.is_some();
         }
-        None => grid.cursor.visible = false,
+        None => {
+            grid.cursor.in_view = false;
+            grid.cursor.visible = false;
+        }
     }
 }
 
@@ -346,6 +386,7 @@ mod tests {
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
     use application::grid::{CellColor, CellFlags, CursorShape, ScrollState};
     use domain::color::Rgb;
+    use domain::cursor::CursorStyle;
 
     fn term(cols: usize, rows: usize, bytes: &[u8]) -> Term<VoidListener> {
         let mut term = Term::new(Config::default(), &TermDims { cols, rows }, VoidListener);
@@ -431,14 +472,76 @@ mod tests {
         assert!(!grid.cursor.visible);
     }
 
+    #[rstest::rstest]
+    #[case(AlacShape::Block, Some(CursorShape::Block))]
+    #[case(AlacShape::Underline, Some(CursorShape::Underline))]
+    #[case(AlacShape::Beam, Some(CursorShape::Bar))]
+    #[case(AlacShape::HollowBlock, Some(CursorShape::HollowBlock))]
+    #[case(AlacShape::Hidden, None)]
+    fn les_formes_du_curseur(#[case] shape: AlacShape, #[case] expected: Option<CursorShape>) {
+        assert_eq!(cursor_shape(shape), expected);
+    }
+
+    fn feed_term(t: &mut Term<VoidListener>, bytes: &[u8]) {
+        let mut parser: Processor<StdSyncHandler> = Processor::new();
+        parser.advance(t, bytes);
+    }
+
+    fn cursor_of(t: &Term<VoidListener>) -> (CursorShape, bool) {
+        let grid = grid_of(t);
+        (grid.cursor.shape, grid.cursor.blinking)
+    }
+
+    /// Le réglage `[cursor]` vaut tant que le programme ne demande rien,
+    /// et de nouveau après DECSCUSR 0.
+    #[test]
+    fn le_curseur_regle_vaut_sans_demande_du_programme() {
+        let config = term_config(100, CursorStyle::Bar, true);
+        assert_eq!(config.scrolling_history, 100);
+        let mut t = Term::new(config, &TermDims { cols: 10, rows: 2 }, VoidListener);
+        assert_eq!(cursor_of(&t), (CursorShape::Bar, true));
+        feed_term(&mut t, b"\x1b[2 q");
+        assert_eq!(cursor_of(&t), (CursorShape::Block, false));
+        feed_term(&mut t, b"\x1b[0 q");
+        assert_eq!(cursor_of(&t), (CursorShape::Bar, true));
+    }
+
+    /// Changé à chaud, le réglage vaut tout de suite sans toucher à ce que
+    /// le programme a demandé ni à l'historique.
+    #[test]
+    fn le_curseur_regle_change_a_chaud() {
+        let mut t = Term::new(
+            term_config(100, CursorStyle::Block, false),
+            &TermDims { cols: 10, rows: 2 },
+            VoidListener,
+        );
+        t.set_options(term_config(100, CursorStyle::Underline, true));
+        assert_eq!(cursor_of(&t), (CursorShape::Underline, true));
+        feed_term(&mut t, b"\x1b[6 q");
+        t.set_options(term_config(100, CursorStyle::Block, false));
+        assert_eq!(cursor_of(&t), (CursorShape::Bar, false));
+    }
+
     #[test]
     fn le_curseur_hors_de_la_vue_est_cache() {
         let mut t = term(10, 3, b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7");
         assert!(grid_of(&t).cursor.visible);
+        assert!(grid_of(&t).cursor.in_view);
         t.scroll_display(Scroll::Delta(3));
         let grid = grid_of(&t);
         assert_eq!(grid.row_text(0), "2");
         assert!(!grid.cursor.visible);
+        // Sa case n'est pas dans la vue : rien ne s'y place (IME).
+        assert!(!grid.cursor.in_view);
+    }
+
+    /// Caché (DECTCEM), le curseur garde sa vraie case : l'IME s'y place.
+    #[test]
+    fn le_curseur_cache_garde_sa_case() {
+        let grid = grid_of(&term(10, 3, b"ab\r\ncde\x1b[?25l"));
+        assert!(!grid.cursor.visible);
+        assert!(grid.cursor.in_view);
+        assert_eq!((grid.cursor.row, grid.cursor.col), (1, 3));
     }
 
     #[test]
@@ -530,6 +633,13 @@ mod tests {
     }
 
     #[test]
+    fn le_mode_lnm_se_lit() {
+        assert!(!modes(&term(10, 1, b"")).line_feed);
+        assert!(modes(&term(10, 1, b"\x1b[20h")).line_feed);
+        assert!(!modes(&term(10, 1, b"\x1b[20h\x1b[20l")).line_feed);
+    }
+
+    #[test]
     fn les_modes_tiennent_dans_un_mot() {
         let all = [
             TermModes::OFF,
@@ -551,6 +661,11 @@ mod tests {
             },
             TermModes {
                 mouse: MouseTracking::Click,
+                ..TermModes::OFF
+            },
+            TermModes {
+                line_feed: true,
+                mouse: MouseTracking::Motion,
                 ..TermModes::OFF
             },
         ];

@@ -10,6 +10,7 @@ use std::time::Instant;
 use application::grid::GridBuffer;
 use application::ports::{Notify, SessionFactory, ShellDetector, TerminalSession};
 use application::use_cases::open_session::{OpenError, OpenSession, OpenedSession};
+use domain::cursor::CursorStyle;
 use domain::grid::GridSize;
 use domain::keys::{Key, NamedKey};
 use domain::session::{should_close, CloseOnExit, ExitStatus};
@@ -98,6 +99,8 @@ pub struct Pane {
     cell_pixels: Option<(u16, u16)>,
     /// L'historique à donner à la fabrique avant la prochaine ouverture.
     scrollback: Option<u32>,
+    /// Le curseur réglé, pour les sessions ouvertes ensuite.
+    cursor: Option<(CursorStyle, bool)>,
 }
 
 impl Pane {
@@ -124,6 +127,7 @@ impl Pane {
             colors: None,
             cell_pixels: None,
             scrollback: None,
+            cursor: None,
         }
     }
 
@@ -159,6 +163,14 @@ impl Pane {
     /// L'historique des sessions ouvertes ensuite.
     pub fn set_scrollback(&mut self, lines: u32) {
         self.scrollback = Some(lines);
+    }
+
+    /// Le curseur réglé, pour la session en cours et les suivantes.
+    pub fn set_default_cursor(&mut self, style: CursorStyle, blink: bool) {
+        self.cursor = Some((style, blink));
+        if let Some(session) = self.session.as_mut() {
+            session.set_default_cursor(style, blink);
+        }
     }
 
     pub fn state(&self) -> &PaneState {
@@ -206,6 +218,7 @@ impl Pane {
         let shells = Arc::clone(&self.shells);
         let preferred = self.preferred.clone();
         let scrollback = self.scrollback;
+        let cursor = self.cursor;
         // Les réponses de la session neuve partent du thème et de la
         // taille de cellule réglés (Unicorns et 0 à défaut).
         let replies = (self.colors.is_some() || self.cell_pixels.is_some()).then(|| {
@@ -239,6 +252,9 @@ impl Pane {
                     let mut factory = sessions.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Some(lines) = scrollback {
                         factory.set_scrollback(lines);
+                    }
+                    if let Some((style, blink)) = cursor {
+                        factory.set_default_cursor(style, blink);
                     }
                     if let Some((theme, cell_pixels)) = &replies {
                         factory.set_replies(theme, *cell_pixels);
@@ -306,6 +322,10 @@ impl Pane {
         }
         if let Some((width, height)) = self.cell_pixels {
             session.set_cell_pixels(width, height);
+        }
+        // Réglé pendant l'ouverture : la fabrique avait lu l'ancien.
+        if let Some((style, blink)) = self.cursor {
+            session.set_default_cursor(style, blink);
         }
         if let Some(size) = self.size.filter(|&size| size != opened_size) {
             if let Err(error) = session.resize(size) {
@@ -508,6 +528,7 @@ mod tests {
 
     use application::errors::SessionError;
     use application::fakes::{CountingNotify, FakeSessionFactory, FakeShellDetector};
+    use domain::cursor::CursorStyle;
     use domain::keys::Mods;
     use domain::profile::Profile;
 
@@ -570,6 +591,13 @@ mod tests {
                 .lock()
                 .expect("fabrique")
                 .set_replies(theme, cell_pixels);
+        }
+
+        fn set_default_cursor(&mut self, style: CursorStyle, blink: bool) {
+            self.factory
+                .lock()
+                .expect("fabrique")
+                .set_default_cursor(style, blink);
         }
     }
 
@@ -650,6 +678,7 @@ mod tests {
             mods: Mods::NONE,
             text: Some(c.to_string()),
             altgr: false,
+            keypad: false,
         }
     }
 
@@ -659,6 +688,7 @@ mod tests {
             mods: Mods::NONE,
             text: None,
             altgr: false,
+            keypad: false,
         }
     }
 
@@ -1289,6 +1319,49 @@ mod tests {
         assert_eq!(
             s.factory.lock().expect("fabrique").replies_at_open(),
             &[Some((theme, (10, 21)))]
+        );
+    }
+
+    /// Le curseur réglé va à la fabrique avant l'ouverture, puis à la
+    /// session en cours quand il change.
+    #[test]
+    fn le_curseur_regle_va_a_la_session_et_aux_suivantes() {
+        let mut s = setup(CloseOnExit::Never);
+        s.pane.set_default_cursor(CursorStyle::Bar, true);
+        s.pane.set_size(SIZE);
+        s.settle();
+        assert_eq!(s.handle().default_cursor(), Some((CursorStyle::Bar, true)));
+        s.pane.set_default_cursor(CursorStyle::Underline, false);
+        assert_eq!(
+            s.handle().default_cursor(),
+            Some((CursorStyle::Underline, false))
+        );
+        // La suivante aussi.
+        s.handle().exit(0);
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        s.pane.refresh(&mut grid);
+        s.pane.key(&enter());
+        s.settle();
+        assert_eq!(s.opened().len(), 2);
+        assert_eq!(
+            s.handle().default_cursor(),
+            Some((CursorStyle::Underline, false))
+        );
+    }
+
+    /// Réglé pendant l'ouverture (rechargement) : la session ouverte le
+    /// reçoit quand même (la fabrique l'a lu avant).
+    #[test]
+    fn le_curseur_regle_pendant_l_ouverture_vaut_pour_la_session() {
+        let mut s = setup(CloseOnExit::Never);
+        s.pane.set_default_cursor(CursorStyle::Bar, true);
+        s.pane.set_size(SIZE);
+        assert_eq!(*s.pane.state(), PaneState::Opening);
+        s.pane.set_default_cursor(CursorStyle::Underline, false);
+        s.settle();
+        assert_eq!(
+            s.handle().default_cursor(),
+            Some((CursorStyle::Underline, false))
         );
     }
 }

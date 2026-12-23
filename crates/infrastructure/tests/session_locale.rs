@@ -89,6 +89,7 @@ fn on_tape_une_commande_on_redimensionne_puis_on_quitte() {
                 mods: Mods::NONE,
                 text: Some(c.to_string()),
                 altgr: false,
+                keypad: false,
             };
             session.send_key(&input).expect("touche");
         }
@@ -97,6 +98,7 @@ fn on_tape_une_commande_on_redimensionne_puis_on_quitte() {
             mods: Mods::NONE,
             text: None,
             altgr: false,
+            keypad: false,
         };
         session.send_key(&enter).expect("entrée");
     };
@@ -398,6 +400,7 @@ fn une_saisie_ramene_en_bas_et_efface_la_selection() {
         mods: Mods::NONE,
         text: Some("x".into()),
         altgr: false,
+        keypad: false,
     };
     session.send_key(&x).expect("touche");
     assert_eq!(grid(session.as_ref()).scroll.offset, 0);
@@ -464,5 +467,30 @@ fn les_modes_demandes_par_le_programme_sont_publies_et_le_collage_arrive() {
     wait_for("le texte collé revient", || {
         screen(session.as_ref()).contains("colle42")
     });
+    session.close();
+}
+
+/// Le curseur réglé : celui des sessions ouvertes ensuite, et changé à
+/// chaud dans la session en cours, l'historique gardé.
+#[test]
+fn le_curseur_regle_vaut_a_l_ouverture_et_a_chaud() {
+    use application::grid::CursorShape;
+    use domain::cursor::CursorStyle;
+
+    let mut factory = LocalSessionFactory::new(1000);
+    factory.set_default_cursor(CursorStyle::Bar, true);
+    let mut session = factory
+        .open(&interactive(), SIZE, Arc::new(CountingNotify::default()))
+        .expect("le shell démarre");
+    let cursor = |session: &dyn TerminalSession| grid(session).cursor;
+    // ConPTY peut demander lui-même une forme au démarrage : on attend
+    // celle du réglage.
+    wait_for("curseur barre clignotant", || {
+        let c = cursor(session.as_ref());
+        c.shape == CursorShape::Bar && c.blinking
+    });
+    session.set_default_cursor(CursorStyle::Underline, false);
+    let c = cursor(session.as_ref());
+    assert_eq!((c.shape, c.blinking), (CursorShape::Underline, false));
     session.close();
 }

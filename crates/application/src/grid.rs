@@ -88,6 +88,8 @@ pub enum CursorShape {
     Block,
     Underline,
     Bar,
+    /// Un contour de cellule, le glyphe visible dedans (fenêtre sans focus).
+    HollowBlock,
 }
 
 /// Le curseur, en ligne et colonne de la grille visible.
@@ -96,9 +98,13 @@ pub struct Cursor {
     pub row: u16,
     pub col: u16,
     pub shape: CursorShape,
+    /// Dessiné : ni caché (DECTCEM) ni hors de la vue.
     pub visible: bool,
     /// Le programme demande un curseur clignotant (DECSCUSR, mode 12).
     pub blinking: bool,
+    /// `row` et `col` sont sa case dans la vue (même caché) : faux quand
+    /// l'historique remonté le met hors de la vue. L'IME s'y place.
+    pub in_view: bool,
 }
 
 impl Default for Cursor {
@@ -109,6 +115,7 @@ impl Default for Cursor {
             shape: CursorShape::Block,
             visible: true,
             blinking: false,
+            in_view: true,
         }
     }
 }

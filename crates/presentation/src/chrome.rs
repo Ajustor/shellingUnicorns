@@ -150,18 +150,48 @@ pub fn scroll_label(scroll: ScrollState) -> Option<String> {
 }
 
 /// La taille de la grille avant toute image, pour lancer le shell tôt :
-/// la fenêtre (`inner`, pixels physiques) moins la barre de titre, à
-/// l'échelle `pixels_per_point`, sans bande. Calculée comme la zone de la
-/// première image (arrondis compris), pour que le shell n'ait pas à être
-/// redimensionné juste après. `None` si moins d'une cellule.
+/// la fenêtre (`inner`, pixels physiques) moins la barre de titre et la
+/// marge (`padding`, points), à l'échelle `pixels_per_point`, sans bande.
+/// Calculée comme la zone de la première image (arrondis compris), pour
+/// que le shell n'ait pas à être redimensionné juste après. `None` si
+/// moins d'une cellule.
 pub fn grid_size_estimate(
     inner: [u32; 2],
     pixels_per_point: f32,
     cell: CellSize,
+    padding: u16,
 ) -> Option<GridSize> {
-    let width = inner[0] as f32;
-    let height = inner[1] as f32 - (TITLE_BAR_HEIGHT * pixels_per_point).round();
+    let (_, [width, height]) = padded_area(
+        [0.0, TITLE_BAR_HEIGHT],
+        [
+            inner[0] as f32 / pixels_per_point,
+            inner[1] as f32 / pixels_per_point,
+        ],
+        padding,
+        pixels_per_point,
+    );
     (width >= cell.width && height >= cell.height).then(|| GridSize::fit(width, height, cell))
+}
+
+/// La grille dans la zone du terminal (`min`, `max` en points) : en
+/// pixels physiques entiers (l'échantillonnage au plus proche et les
+/// décalages entiers des glyphes en dépendent), la marge (`padding`
+/// points, arrondie en pixels) retirée des quatre côtés. Rend l'origine et
+/// la taille (jamais négative).
+pub fn padded_area(
+    min: [f32; 2],
+    max: [f32; 2],
+    padding: u16,
+    pixels_per_point: f32,
+) -> ([f32; 2], [f32; 2]) {
+    let pad = (f32::from(padding) * pixels_per_point).round();
+    let px = |v: f32| (v * pixels_per_point).round();
+    let origin = [px(min[0]) + pad, px(min[1]) + pad];
+    let size = [
+        (px(max[0]) - pad - origin[0]).max(0.0),
+        (px(max[1]) - pad - origin[1]).max(0.0),
+    ];
+    (origin, size)
 }
 
 /// Une bande en bas de la fenêtre, le texte dans `color`.
@@ -333,17 +363,79 @@ mod tests {
         };
         // 1440 × 900 px à 150 % : barre de titre de 54 px, reste 846 px.
         assert_eq!(
-            grid_size_estimate([1440, 900], 1.5, cell),
+            grid_size_estimate([1440, 900], 1.5, cell, 0),
             Some(GridSize { cols: 96, rows: 28 })
         );
         assert_eq!(
-            grid_size_estimate([960, 600], 1.0, cell),
+            grid_size_estimate([960, 600], 1.0, cell, 0),
             Some(GridSize { cols: 64, rows: 18 })
         );
         // Fenêtre sans taille (réduite) ou plus petite qu'une cellule.
-        assert_eq!(grid_size_estimate([0, 0], 1.0, cell), None);
-        assert_eq!(grid_size_estimate([10, 600], 1.0, cell), None);
-        assert_eq!(grid_size_estimate([960, 50], 1.0, cell), None);
+        assert_eq!(grid_size_estimate([0, 0], 1.0, cell, 0), None);
+        assert_eq!(grid_size_estimate([10, 600], 1.0, cell, 0), None);
+        assert_eq!(grid_size_estimate([960, 50], 1.0, cell, 0), None);
+    }
+
+    /// La marge (points) est retirée des quatre côtés, arrondie en pixels.
+    #[test]
+    fn la_zone_de_la_grille_moins_la_marge() {
+        let (origin, size) = padded_area([0.0, 36.0], [960.0, 600.0], 4, 1.5);
+        // Zone : (0, 54) à (1440, 900) px ; marge 6 px.
+        assert_eq!(origin, [6.0, 60.0]);
+        assert_eq!(size, [1428.0, 834.0]);
+        // Sans marge : la zone arrondie.
+        assert_eq!(
+            padded_area([0.0, 36.0], [960.0, 600.0], 0, 1.5),
+            ([0.0, 54.0], [1440.0, 846.0])
+        );
+        // Plus de marge que de zone : rien.
+        assert_eq!(padded_area([0.0, 0.0], [10.0, 10.0], 8, 1.0).1, [0.0, 0.0]);
+    }
+
+    /// La souris suit l'origine décalée par la marge : la marge n'est pas
+    /// dans la grille, et la première cellule commence après elle.
+    #[test]
+    fn les_pixels_de_la_souris_tombent_apres_la_marge() {
+        use crate::mouse::GridGeometry;
+        let (origin, _) = padded_area([0.0, 36.0], [960.0, 600.0], 12, 1.0);
+        let geometry = GridGeometry {
+            origin,
+            cell: [10.0, 20.0],
+            size: GridSize { cols: 80, rows: 24 },
+        };
+        assert!(!geometry.contains([5.0, 50.0]));
+        assert!(geometry.contains([12.0, 48.0]));
+        let at = geometry.cell_at([12.0 + 25.0, 48.0 + 45.0]);
+        assert_eq!((at.col, at.row), (2, 2));
+    }
+
+    #[test]
+    fn la_grille_estimee_tient_compte_de_la_marge() {
+        let cell = CellSize {
+            width: 15.0,
+            height: 30.0,
+        };
+        // 960 − 2 × 4 = 952 px : 63 colonnes au lieu de 64.
+        assert_eq!(
+            grid_size_estimate([960, 600], 1.0, cell, 4),
+            Some(GridSize { cols: 63, rows: 18 })
+        );
+        // Comme la première image : la zone sous la barre de titre, moins
+        // la marge (pas de redimensionnement du PTY juste après).
+        for (inner, ppp, padding) in [([1440, 900], 1.5, 4), ([961, 601], 1.25, 13)] {
+            let (_, [w, h]) = padded_area(
+                [0.0, TITLE_BAR_HEIGHT],
+                [inner[0] as f32 / ppp, inner[1] as f32 / ppp],
+                padding,
+                ppp,
+            );
+            assert_eq!(
+                grid_size_estimate(inner, ppp, cell, padding),
+                Some(GridSize::fit(w, h, cell))
+            );
+        }
+        // Une marge qui ne laisse pas une cellule.
+        assert_eq!(grid_size_estimate([60, 300], 1.0, cell, 25), None);
     }
 
     #[test]

@@ -7,10 +7,13 @@
 //! touche physique : Ctrl+C en cyrillique envoie bien `^C`.
 
 use domain::keys::{
-    Action, Key as DomainKey, KeyBindings, KeyChord, Mods, NamedKey as DomainNamed,
+    Action, Key as DomainKey, KeyBindings, KeyChord, Mods, NamedKey as DomainNamed, OptionAsAlt,
+    Platform,
 };
 use domain::vt::KeyInput;
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{
+    Key, KeyCode, KeyLocation, ModifiersKeyState, ModifiersState, NamedKey, PhysicalKey,
+};
 
 /// Les morceaux d'un `KeyEvent` de winit dont la traduction a besoin (un
 /// `KeyEvent` ne se construit pas hors de winit, ces morceaux si).
@@ -22,6 +25,8 @@ pub struct KeyParts<'a> {
     /// `KeyEvent::text`.
     pub text: Option<&'a str>,
     pub pressed: bool,
+    /// `KeyEvent::location` (le pavé numérique a ses séquences).
+    pub location: KeyLocation,
 }
 
 /// Où va une touche : au shell, ou à une action de l'app.
@@ -80,17 +85,46 @@ pub fn mods(state: ModifiersState) -> Mods {
 }
 
 /// La saisie d'une touche pressée (ou répétée), ou `None` si elle n'en
-/// produit pas : touche relâchée, touche morte, modificateur seul, touche
+/// produit pas : touche relâchée, touche morte seule, modificateur seul, touche
 /// en cours de composition par l'IME (`Process`), touche sans nom ni texte.
-/// `state` : les modificateurs du dernier `ModifiersChanged`. `altgr` :
-/// Ctrl+Alt peut être AltGr (vrai sous Windows seulement, voir
-/// [`KeyInput::altgr`]).
-pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState, altgr: bool) -> Option<KeyInput> {
+/// `state` : les modificateurs du dernier `ModifiersChanged`. `platform` :
+/// Ctrl+Alt peut être AltGr sous Windows seulement (voir
+/// [`KeyInput::altgr`]) ; le pavé numérique suit Verr Num hors macOS.
+pub fn to_input(
+    parts: &KeyParts<'_>,
+    state: ModifiersState,
+    platform: Platform,
+) -> Option<KeyInput> {
+    let altgr = platform == Platform::Windows;
     if !parts.pressed {
         return None;
     }
     let mods = mods(state);
+    // L'espace insécable d'Espace avec un modificateur (Option+Espace,
+    // AltGr ou Maj+Espace en bépo) : une espace ordinaire, sans les
+    // modificateurs qui l'ont produite (AltGr n'est pas Ctrl+Alt+Espace).
+    if parts.physical == PhysicalKey::Code(KeyCode::Space) && parts.text == Some("\u{a0}") {
+        return Some(KeyInput {
+            key: DomainKey::Char(' '),
+            mods: Mods::NONE,
+            text: Some(" ".to_string()),
+            altgr,
+            keypad: false,
+        });
+    }
+    // Le texte composé par une touche morte, quand la touche ne le dit pas
+    // elle-même : `^` puis Espace (touche nommée, texte `^`), `^` deux
+    // fois (touche morte, texte `^^`).
+    let composed = parts
+        .text
+        .filter(|text| !text.is_empty() && !text.chars().any(char::is_control));
     let key = match parts.logical {
+        Key::Named(NamedKey::Space) if composed.is_some_and(|text| text != " ") => {
+            DomainKey::Char(char_key(composed?, parts.physical, mods)?)
+        }
+        Key::Dead(_) if composed.is_some() => {
+            DomainKey::Char(char_key(composed?, parts.physical, mods)?)
+        }
         Key::Named(named) => DomainKey::Named(named_key(*named)?),
         Key::Character(logical) => {
             let base = match parts.without_modifiers {
@@ -109,14 +143,90 @@ pub fn to_input(parts: &KeyParts<'_>, state: ModifiersState, altgr: bool) -> Opt
     // texte (Entrée, Tab et les blancs comme touches).
     let text = match key {
         DomainKey::Named(_) => None,
+        // Alt (ou Ctrl) seul + lettre non latine : la lettre de la touche
+        // physique, sans le texte de la disposition (Alt+ф → ESC a,
+        // Maj+Alt+Ф → ESC A). Avec Ctrl+Alt (AltGr sous Windows), le texte
+        // reste.
+        DomainKey::Char(c) if (mods.ctrl != mods.alt) && latin_fallback(parts) => {
+            (mods.alt && mods.shift).then(|| c.to_ascii_uppercase().to_string())
+        }
         DomainKey::Char(_) => parts.text.map(str::to_string),
+    };
+    let keypad = parts.location == KeyLocation::Numpad
+        && (platform == Platform::MacOs || !numlock_key(parts.physical));
+    // La touche décimale du pavé : `n` comme xterm, quel que soit son
+    // caractère (virgule sur un pavé français).
+    let key = if keypad && parts.physical == PhysicalKey::Code(KeyCode::NumpadDecimal) {
+        DomainKey::Char('.')
+    } else {
+        key
     };
     Some(KeyInput {
         key,
         mods,
         text,
         altgr,
+        keypad,
     })
+}
+
+/// L'accent d'une touche morte resté en attente devant une touche
+/// nommée qui ne le compose pas (Entrée, Retour arrière, Échap, Tab) :
+/// Windows donne alors le texte `^\r`. À envoyer avant la touche (comme
+/// Windows Terminal), sinon il est perdu.
+pub fn pending_accent<'a>(parts: &KeyParts<'a>) -> Option<&'a str> {
+    let Key::Named(NamedKey::Enter | NamedKey::Backspace | NamedKey::Escape | NamedKey::Tab) =
+        parts.logical
+    else {
+        return None;
+    };
+    let accent = parts.text?.trim_end_matches(char::is_control);
+    (!accent.is_empty() && !accent.chars().any(char::is_control)).then_some(accent)
+}
+
+/// Les touches du pavé que Verr Num change en chiffres (Windows, Linux) :
+/// xterm les envoie telles quelles même en mode application.
+fn numlock_key(physical: PhysicalKey) -> bool {
+    matches!(
+        physical,
+        PhysicalKey::Code(
+            KeyCode::Numpad0
+                | KeyCode::Numpad1
+                | KeyCode::Numpad2
+                | KeyCode::Numpad3
+                | KeyCode::Numpad4
+                | KeyCode::Numpad5
+                | KeyCode::Numpad6
+                | KeyCode::Numpad7
+                | KeyCode::Numpad8
+                | KeyCode::Numpad9
+                | KeyCode::NumpadDecimal
+                | KeyCode::NumpadComma
+        )
+    )
+}
+
+/// macOS : Option pressée d'un côté que `option_as_alt` ne règle pas
+/// compose un caractère ; elle n'est alors pas Alt, et la touche garde le
+/// texte composé. À appliquer avant [`to_input`] (qui, avec Alt, prend la
+/// lettre physique). Côtés inconnus du système : rien ne change.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn option_modifiers(
+    state: ModifiersState,
+    option: OptionAsAlt,
+    left: ModifiersKeyState,
+    right: ModifiersKeyState,
+) -> ModifiersState {
+    let known = |side| side != ModifiersKeyState::Unknown;
+    let pressed = |side| side == ModifiersKeyState::Pressed;
+    if state.alt_key()
+        && (known(left) || known(right))
+        && !option.alt_applies(pressed(left), pressed(right))
+    {
+        state - ModifiersState::ALT
+    } else {
+        state
+    }
 }
 
 /// Le caractère de la touche : le premier de `base`, en minuscule ; avec
@@ -130,6 +240,20 @@ fn char_key(base: &str, physical: PhysicalKey, mods: Mods) -> Option<char> {
         }
     }
     Some(c)
+}
+
+/// La touche produit une lettre non latine sur une touche de lettre (une
+/// disposition non latine) : Ctrl et Alt visent alors la lettre physique.
+fn latin_fallback(parts: &KeyParts<'_>) -> bool {
+    let base = match parts.without_modifiers {
+        Key::Character(without) => without.as_str(),
+        _ => match parts.logical {
+            Key::Character(logical) => logical.as_str(),
+            _ => return false,
+        },
+    };
+    base.chars().next().is_some_and(|c| !c.is_ascii())
+        && physical_char(parts.physical).is_some_and(|c| c.is_ascii_alphabetic())
 }
 
 /// La lettre ou le chiffre d'une touche physique (disposition US).
@@ -234,7 +358,8 @@ mod tests {
     use domain::vt::{encode_key, TermModes};
     use rstest::rstest;
     use winit::keyboard::{
-        Key, KeyCode, ModifiersState, NamedKey, NativeKey, PhysicalKey, SmolStr,
+        Key, KeyCode, KeyLocation, ModifiersKeyState, ModifiersState, NamedKey, NativeKey,
+        PhysicalKey, SmolStr,
     };
 
     fn ch(s: &str) -> Key {
@@ -258,6 +383,7 @@ mod tests {
             mods,
             text: text.map(str::to_string),
             altgr: true,
+            keypad: false,
         })
     }
 
@@ -275,8 +401,9 @@ mod tests {
             physical: PhysicalKey::Code(physical),
             text,
             pressed,
+            location: KeyLocation::Standard,
         };
-        to_input(&parts, state, true)
+        to_input(&parts, state, Platform::Windows)
     }
 
     #[rstest]
@@ -388,8 +515,9 @@ mod tests {
         CTRL,
         input(DKey::Char('c'), Mods::CTRL, None)
     )]
+    // Jalon 4d : sans le texte cyrillique, pour envoyer ESC c (Meta-c).
     #[case::cyrillique_alt_c(ch("с"), ch("с"), KeyCode::KeyC, Some("с"), ALT,
-        input(DKey::Char('c'), Mods { alt: true, ..Mods::NONE }, Some("с")))]
+        input(DKey::Char('c'), Mods { alt: true, ..Mods::NONE }, None))]
     #[case::azerty_ctrl_a_grave(
         ch("à"),
         ch("à"),
@@ -495,6 +623,7 @@ mod tests {
             mods,
             text: None,
             altgr: true,
+            keypad: false,
         }
     }
 
@@ -620,12 +749,328 @@ mod tests {
             physical: PhysicalKey::Code(KeyCode::KeyE),
             text: Some("€"),
             pressed: true,
+            location: KeyLocation::Standard,
         };
-        let input = to_input(&parts, CTRL_ALT, false).expect("une saisie");
+        let input = to_input(&parts, CTRL_ALT, Platform::Linux).expect("une saisie");
         assert!(!input.altgr);
         assert_eq!(
             encode_key(&input, TermModes::default()),
             Some(vec![0x1b, 0x05])
+        );
+    }
+
+    /// Les touches mortes en AZERTY, telles que winit 0.30 les donne sous
+    /// Windows (`platform_impl/windows/keyboard.rs`) : la touche morte seule
+    /// (`Key::Dead`, sans texte) ne donne rien ; la suivante porte le texte
+    /// composé (`ê`), ou les deux caractères si la composition n'existe
+    /// pas (`^z`, touche logique alors celle sans la morte). Espace après la
+    /// morte : touche nommée, texte `^`. La morte deux fois : `Key::Dead`
+    /// avec le texte `^^`.
+    #[rstest]
+    #[case::circonflexe_e(ch("ê"), ch("e"), KeyCode::KeyE, "ê")]
+    #[case::trema_i(ch("ï"), ch("i"), KeyCode::KeyI, "ï")]
+    #[case::circonflexe_z(ch("z"), ch("z"), KeyCode::KeyW, "^z")]
+    #[case::circonflexe_espace(named(NamedKey::Space), named(NamedKey::Space), KeyCode::Space, "^")]
+    #[case::circonflexe_deux_fois(Key::Dead(Some('^')), ch("^"), KeyCode::BracketLeft, "^^")]
+    fn une_touche_apres_une_touche_morte_envoie_le_texte_compose(
+        #[case] logical: Key,
+        #[case] without: Key,
+        #[case] physical: KeyCode,
+        #[case] text: &str,
+    ) {
+        let dead = Key::Dead(Some('^'));
+        let caret = ch("^");
+        assert_eq!(
+            convert(&dead, &caret, KeyCode::BracketLeft, None, true, NONE),
+            None,
+            "la touche morte seule"
+        );
+        let input =
+            convert(&logical, &without, physical, Some(text), true, NONE).expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some(text.as_bytes().to_vec())
+        );
+    }
+
+    fn on_keypad(
+        logical: &Key,
+        physical: KeyCode,
+        text: Option<&str>,
+        platform: Platform,
+    ) -> KeyInput {
+        let parts = KeyParts {
+            logical,
+            without_modifiers: logical,
+            physical: PhysicalKey::Code(physical),
+            text,
+            pressed: true,
+            location: KeyLocation::Numpad,
+        };
+        to_input(&parts, NONE, platform).expect("une saisie")
+    }
+
+    const APP_KEYPAD: TermModes = TermModes {
+        app_keypad: true,
+        ..TermModes::OFF
+    };
+
+    /// Le pavé en mode application (DECKPAM). Windows et Linux : Verr Num
+    /// donne des chiffres, que xterm envoie tels quels (ressource
+    /// `numLock`) ; seuls Entrée et les opérateurs prennent la séquence.
+    /// macOS n'a pas Verr Num : tout le pavé la prend (Terminal.app).
+    #[rstest]
+    #[case::chiffre_windows(Platform::Windows, ch("1"), KeyCode::Numpad1, Some("1"), "1")]
+    #[case::chiffre_linux(Platform::Linux, ch("5"), KeyCode::Numpad5, Some("5"), "5")]
+    #[case::virgule_windows(Platform::Windows, ch(","), KeyCode::NumpadDecimal, Some(","), ",")]
+    #[case::plus_windows(Platform::Windows, ch("+"), KeyCode::NumpadAdd, Some("+"), "\x1bOk")]
+    #[case::moins_linux(Platform::Linux, ch("-"), KeyCode::NumpadSubtract, Some("-"), "\x1bOm")]
+    #[case::fois_windows(
+        Platform::Windows,
+        ch("*"),
+        KeyCode::NumpadMultiply,
+        Some("*"),
+        "\x1bOj"
+    )]
+    #[case::divise_windows(Platform::Windows, ch("/"), KeyCode::NumpadDivide, Some("/"), "\x1bOo")]
+    #[case::entree_windows(
+        Platform::Windows,
+        named(NamedKey::Enter),
+        KeyCode::NumpadEnter,
+        Some("\r"),
+        "\x1bOM"
+    )]
+    #[case::chiffre_macos(Platform::MacOs, ch("1"), KeyCode::Numpad1, Some("1"), "\x1bOq")]
+    #[case::entree_macos(
+        Platform::MacOs,
+        named(NamedKey::Enter),
+        KeyCode::NumpadEnter,
+        Some("\r"),
+        "\x1bOM"
+    )]
+    // La touche décimale d'après la touche physique, pas le caractère
+    // (virgule sur un pavé français) : `n` comme xterm.
+    #[case::decimale_virgule_macos(
+        Platform::MacOs,
+        ch(","),
+        KeyCode::NumpadDecimal,
+        Some(","),
+        "\x1bOn"
+    )]
+    #[case::decimale_point_macos(
+        Platform::MacOs,
+        ch("."),
+        KeyCode::NumpadDecimal,
+        Some("."),
+        "\x1bOn"
+    )]
+    fn le_pave_en_mode_application(
+        #[case] platform: Platform,
+        #[case] logical: Key,
+        #[case] physical: KeyCode,
+        #[case] text: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let input = on_keypad(&logical, physical, text, platform);
+        assert_eq!(
+            encode_key(&input, APP_KEYPAD),
+            Some(expected.as_bytes().to_vec())
+        );
+    }
+
+    /// oh-my-zsh active DECKPAM (`smkx`) : Verr Num et 1 du pavé doivent
+    /// toujours taper « 1 ».
+    #[test]
+    fn oh_my_zsh_le_1_du_pave_tape_1() {
+        let one = ch("1");
+        for platform in [Platform::Windows, Platform::Linux] {
+            let input = on_keypad(&one, KeyCode::Numpad1, Some("1"), platform);
+            assert_eq!(encode_key(&input, APP_KEYPAD), Some(b"1".to_vec()));
+        }
+    }
+
+    #[test]
+    fn les_touches_du_pave_numerique_sont_marquees() {
+        let five = ch("5");
+        let input = on_keypad(&five, KeyCode::Numpad5, Some("5"), Platform::MacOs);
+        assert!(input.keypad);
+        assert_eq!(encode_key(&input, APP_KEYPAD), Some(b"\x1bOu".to_vec()));
+        let enter = named(NamedKey::Enter);
+        let input = on_keypad(&enter, KeyCode::NumpadEnter, Some("\r"), Platform::Windows);
+        assert!(input.keypad);
+        assert_eq!(encode_key(&input, APP_KEYPAD), Some(b"\x1bOM".to_vec()));
+        // La rangée du haut : pas le pavé.
+        let input =
+            convert(&five, &five, KeyCode::Digit5, Some("5"), true, NONE).expect("une saisie");
+        assert!(!input.keypad);
+    }
+
+    /// Disposition non latine : Alt + lettre envoie ESC et la lettre de la
+    /// touche physique (Meta-a pour readline), pas la lettre cyrillique.
+    #[test]
+    fn alt_lettre_cyrillique_envoie_echap_et_la_lettre_latine() {
+        let ef = ch("ф");
+        let input = convert(&ef, &ef, KeyCode::KeyA, Some("ф"), true, ALT).expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some(b"\x1ba".to_vec())
+        );
+    }
+
+    /// AltGr en AZERTY (Ctrl+Alt sous Windows) sur la touche « à » donne
+    /// « @ » : le texte reste celui de la disposition.
+    #[test]
+    fn altgr_a_grave_envoie_l_arobase() {
+        let (logical, without) = (ch("@"), ch("à"));
+        let input = convert(
+            &logical,
+            &without,
+            KeyCode::Digit0,
+            Some("@"),
+            true,
+            CTRL_ALT,
+        )
+        .expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some(b"@".to_vec())
+        );
+    }
+
+    /// Alt + lettre accentuée de la rangée des chiffres (AZERTY) : ESC et
+    /// le caractère de la disposition.
+    #[test]
+    fn alt_e_aigu_garde_le_caractere_de_la_disposition() {
+        let e = ch("é");
+        let input = convert(&e, &e, KeyCode::Digit2, Some("é"), true, ALT).expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some("\x1bé".as_bytes().to_vec())
+        );
+    }
+
+    #[rstest]
+    #[case::gauche_reglee(
+        OptionAsAlt::Left,
+        ModifiersKeyState::Pressed,
+        ModifiersKeyState::Unknown,
+        true
+    )]
+    #[case::droite_non_reglee(
+        OptionAsAlt::Left,
+        ModifiersKeyState::Unknown,
+        ModifiersKeyState::Pressed,
+        false
+    )]
+    #[case::aucune(
+        OptionAsAlt::None,
+        ModifiersKeyState::Pressed,
+        ModifiersKeyState::Unknown,
+        false
+    )]
+    #[case::les_deux(
+        OptionAsAlt::Both,
+        ModifiersKeyState::Unknown,
+        ModifiersKeyState::Pressed,
+        true
+    )]
+    #[case::cotes_inconnus(
+        OptionAsAlt::None,
+        ModifiersKeyState::Unknown,
+        ModifiersKeyState::Unknown,
+        true
+    )]
+    fn option_n_ajoute_alt_que_du_cote_regle(
+        #[case] option: OptionAsAlt,
+        #[case] left: ModifiersKeyState,
+        #[case] right: ModifiersKeyState,
+        #[case] alt: bool,
+    ) {
+        let state = option_modifiers(ALT, option, left, right);
+        assert_eq!(state.alt_key(), alt);
+        let e = ch("é");
+        let input =
+            convert(&e, &ch("e"), KeyCode::KeyE, Some("é"), true, state).expect("une saisie");
+        assert_eq!(input.mods.alt, alt);
+    }
+
+    /// Disposition russe, Option du côté non réglé : le caractère composé
+    /// part tel quel (pas la lettre physique sans Alt).
+    #[test]
+    fn option_non_reglee_garde_le_texte_d_une_disposition_non_latine() {
+        let state = option_modifiers(
+            ALT,
+            OptionAsAlt::None,
+            ModifiersKeyState::Pressed,
+            ModifiersKeyState::Unknown,
+        );
+        let ef = ch("ф");
+        let input = convert(&ef, &ef, KeyCode::KeyA, Some("ф"), true, state).expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some("ф".as_bytes().to_vec())
+        );
+    }
+
+    /// Maj+Alt sur une lettre cyrillique : ESC et la majuscule physique.
+    #[test]
+    fn maj_alt_lettre_cyrillique_envoie_echap_et_la_majuscule() {
+        let (big, small) = (ch("Ф"), ch("ф"));
+        let input =
+            convert(&big, &small, KeyCode::KeyA, Some("Ф"), true, ALT | SHIFT).expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some(b"\x1bA".to_vec())
+        );
+    }
+
+    fn parts_of<'a>(logical: &'a Key, physical: KeyCode, text: Option<&'a str>) -> KeyParts<'a> {
+        KeyParts {
+            logical,
+            without_modifiers: logical,
+            physical: PhysicalKey::Code(physical),
+            text,
+            pressed: true,
+            location: KeyLocation::Standard,
+        }
+    }
+
+    /// Windows : `^` puis Entrée donne la touche Entrée avec le texte
+    /// `^\r` ; l'accent part avant la touche.
+    #[rstest]
+    #[case::entree(NamedKey::Enter, KeyCode::Enter, "^\r", Some("^"))]
+    #[case::retour_arriere(NamedKey::Backspace, KeyCode::Backspace, "^\u{8}", Some("^"))]
+    #[case::echap(NamedKey::Escape, KeyCode::Escape, "¨\u{1b}", Some("¨"))]
+    #[case::tab(NamedKey::Tab, KeyCode::Tab, "^\t", Some("^"))]
+    #[case::entree_seule(NamedKey::Enter, KeyCode::Enter, "\r", None)]
+    #[case::retour_arriere_seul(NamedKey::Backspace, KeyCode::Backspace, "\u{8}", None)]
+    fn l_accent_en_attente_part_avant_la_touche(
+        #[case] key: NamedKey,
+        #[case] physical: KeyCode,
+        #[case] text: &str,
+        #[case] accent: Option<&str>,
+    ) {
+        let logical = named(key);
+        let parts = parts_of(&logical, physical, Some(text));
+        assert_eq!(pending_accent(&parts), accent);
+        // La touche elle-même reste la touche nommée.
+        let input = to_input(&parts, NONE, Platform::Windows).expect("une saisie");
+        assert!(matches!(input.key, DKey::Named(_)));
+    }
+
+    /// Espace insécable d'Espace avec un modificateur (Option+Espace sous
+    /// macOS, AltGr ou Maj+Espace en bépo) : une espace ordinaire (sinon
+    /// `| head` casse dans le shell).
+    #[rstest]
+    #[case::maj_espace_nommee(named(NamedKey::Space), SHIFT)]
+    #[case::altgr_espace_caractere(ch("\u{a0}"), CTRL_ALT)]
+    #[case::option_espace(ch("\u{a0}"), NONE)]
+    fn l_espace_insecable_devient_une_espace(#[case] logical: Key, #[case] state: ModifiersState) {
+        let parts = parts_of(&logical, KeyCode::Space, Some("\u{a0}"));
+        let input = to_input(&parts, state, Platform::Windows).expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some(b" ".to_vec())
         );
     }
 }

@@ -14,6 +14,9 @@ pub struct KeyInput {
     /// Ctrl+Alt est alors envoyé seul. Faux ailleurs : Ctrl+Alt reste
     /// Ctrl+Alt (macOS, où Ctrl+Option compose aussi un texte).
     pub altgr: bool,
+    /// La touche est sur le pavé numérique (chiffres, opérateurs, Entrée) :
+    /// en mode application (DECKPAM), elle a ses propres séquences.
+    pub keypad: bool,
 }
 
 /// Ce que le programme veut savoir de la souris (xterm 1000, 1002, 1003).
@@ -50,6 +53,8 @@ pub struct TermModes {
     pub alt_screen: bool,
     /// 1007 : sur l'écran alternatif, la molette devient des flèches.
     pub alternate_scroll: bool,
+    /// LNM (`ESC [ 20 h`) : Entrée envoie CR LF.
+    pub line_feed: bool,
 }
 
 impl TermModes {
@@ -64,6 +69,7 @@ impl TermModes {
         focus_events: false,
         alt_screen: false,
         alternate_scroll: false,
+        line_feed: false,
     };
 }
 
@@ -112,15 +118,38 @@ pub enum WheelRoute {
 const ESC: u8 = 0x1b;
 
 /// Les octets à envoyer au shell pour `input`, ou `None` si la touche n'en
-/// produit pas (touche logo, F13 et au-delà, texte vide).
+/// produit pas (touche logo, F25 et au-delà, texte vide).
 pub fn encode_key(input: &KeyInput, modes: TermModes) -> Option<Vec<u8>> {
     if input.mods.logo {
         return None;
+    }
+    if input.keypad && modes.app_keypad && !input.mods.ctrl && !input.mods.alt {
+        if let Some(final_byte) = keypad_final(input.key) {
+            return Some(vec![ESC, b'O', final_byte]);
+        }
     }
     match input.key {
         Key::Named(key) => encode_named(key, input.mods, modes),
         Key::Char(c) => encode_char(c, input.mods, input.text.as_deref(), input.altgr),
     }
+}
+
+/// La lettre finale d'une touche du pavé numérique en mode application
+/// (`ESC O <lettre>`, xterm).
+fn keypad_final(key: Key) -> Option<u8> {
+    let final_byte = match key {
+        Key::Char(c @ '0'..='9') => b'p' + (c as u8 - b'0'),
+        Key::Char('.') => b'n',
+        Key::Char(',') => b'l',
+        Key::Char('+') => b'k',
+        Key::Char('-') => b'm',
+        Key::Char('*') => b'j',
+        Key::Char('/') => b'o',
+        Key::Char('=') => b'X',
+        Key::Named(NamedKey::Enter) => b'M',
+        _ => return None,
+    };
+    Some(final_byte)
 }
 
 /// Le paramètre xterm des modificateurs, ou `None` sans modificateur.
@@ -172,9 +201,18 @@ fn encode_named(key: NamedKey, mods: Mods, modes: TermModes) -> Option<Vec<u8>> 
             const CODES: [u8; 8] = [15, 17, 18, 19, 20, 21, 23, 24];
             tilde(CODES[usize::from(n - 5)], mods)
         }
+        // F13 à F24 : F1 à F12 avec Maj (xterm, `modifyFunctionKeys`).
+        NamedKey::F(n @ 13..=24) => {
+            let shifted = Mods {
+                shift: true,
+                ..mods
+            };
+            return encode_named(NamedKey::F(n - 12), shifted, modes);
+        }
         NamedKey::F(_) => return None,
+        NamedKey::Enter if modes.line_feed => with_alt(mods, b"\r\n"),
         NamedKey::Enter => with_alt(mods, b"\r"),
-        NamedKey::Tab if mods.shift => b"\x1b[Z".to_vec(),
+        NamedKey::Tab if mods.shift => with_alt(mods, b"\x1b[Z"),
         NamedKey::Tab => with_alt(mods, b"\t"),
         NamedKey::Escape => with_alt(mods, &[ESC]),
         NamedKey::Backspace if mods.ctrl => with_alt(mods, &[0x08]),
@@ -373,6 +411,7 @@ mod tests {
             mods,
             text: None,
             altgr: true,
+            keypad: false,
         }
     }
 
@@ -384,6 +423,7 @@ mod tests {
             mods,
             text: text.map(str::to_string),
             altgr: true,
+            keypad: false,
         }
     }
 
@@ -480,6 +520,7 @@ mod tests {
     ) {
         let input = KeyInput {
             altgr: false,
+            keypad: false,
             ..ch(c, CTRL_ALT, text)
         };
         assert_eq!(enc(input, NORMAL), Some(expected.as_bytes().to_vec()));
@@ -491,9 +532,11 @@ mod tests {
         assert_eq!(enc(named(NamedKey::Up, Mods::LOGO), NORMAL), None);
     }
 
+    /// F13 à F24 ont des séquences depuis le jalon 4d (voir
+    /// `keypad_tests::f13_a_f24`) : au-delà, rien.
     #[test]
-    fn au_dela_de_f12_rien_n_est_envoye() {
-        assert_eq!(enc(named(NamedKey::F(13), Mods::NONE), NORMAL), None);
+    fn au_dela_de_f24_rien_n_est_envoye() {
+        assert_eq!(enc(named(NamedKey::F(25), Mods::NONE), NORMAL), None);
     }
 
     #[test]
@@ -796,5 +839,148 @@ mod large_paste_tests {
         assert_eq!(out.len(), 6 + per_line * (1 << 16) + 6);
         assert!(out.starts_with(b"\x1b[200~") && out.ends_with(b"\x1b[201~"));
         assert_eq!(out.iter().filter(|&&b| b == 0x1b).count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod keypad_tests {
+    use super::*;
+    use crate::keys::{Key, Mods, NamedKey};
+    use rstest::rstest;
+
+    const NORMAL: TermModes = TermModes::OFF;
+
+    fn named(key: NamedKey, mods: Mods) -> KeyInput {
+        KeyInput {
+            key: Key::Named(key),
+            mods,
+            text: None,
+            altgr: true,
+            keypad: false,
+        }
+    }
+
+    fn ch(c: char, mods: Mods, text: Option<&str>) -> KeyInput {
+        KeyInput {
+            key: Key::Char(c),
+            mods,
+            text: text.map(str::to_string),
+            altgr: true,
+            keypad: false,
+        }
+    }
+
+    fn enc(input: KeyInput, modes: TermModes) -> Option<Vec<u8>> {
+        encode_key(&input, modes)
+    }
+
+    const KEYPAD_APP: TermModes = TermModes {
+        app_keypad: true,
+        ..TermModes::OFF
+    };
+
+    fn keypad(c: char) -> KeyInput {
+        KeyInput {
+            keypad: true,
+            ..ch(c, Mods::NONE, Some(&c.to_string()))
+        }
+    }
+
+    /// Le pavé numérique en mode application : les séquences de xterm.
+    #[rstest]
+    #[case('0', "\x1bOp")]
+    #[case('1', "\x1bOq")]
+    #[case('5', "\x1bOu")]
+    #[case('9', "\x1bOy")]
+    #[case('.', "\x1bOn")]
+    #[case(',', "\x1bOl")]
+    #[case('+', "\x1bOk")]
+    #[case('-', "\x1bOm")]
+    #[case('*', "\x1bOj")]
+    #[case('/', "\x1bOo")]
+    #[case('=', "\x1bOX")]
+    fn le_pave_numerique_en_mode_application(#[case] c: char, #[case] expected: &str) {
+        assert_eq!(
+            enc(keypad(c), KEYPAD_APP),
+            Some(expected.as_bytes().to_vec())
+        );
+        // Hors du mode : son texte.
+        assert_eq!(enc(keypad(c), NORMAL), Some(c.to_string().into_bytes()));
+    }
+
+    #[test]
+    fn entree_du_pave_en_mode_application() {
+        let enter = KeyInput {
+            keypad: true,
+            ..named(NamedKey::Enter, Mods::NONE)
+        };
+        assert_eq!(enc(enter.clone(), KEYPAD_APP), Some(b"\x1bOM".to_vec()));
+        assert_eq!(enc(enter, NORMAL), Some(b"\r".to_vec()));
+        // L'Entrée principale ne change pas.
+        assert_eq!(
+            enc(named(NamedKey::Enter, Mods::NONE), KEYPAD_APP),
+            Some(b"\r".to_vec())
+        );
+    }
+
+    /// Les chiffres de la rangée du haut ne sont pas le pavé.
+    #[test]
+    fn les_chiffres_ordinaires_restent_des_chiffres_en_mode_application() {
+        assert_eq!(
+            enc(ch('5', Mods::NONE, Some("5")), KEYPAD_APP),
+            Some(b"5".to_vec())
+        );
+    }
+
+    /// F13 à F24 : F1 à F12 avec Maj de plus (convention de xterm par
+    /// défaut, `modifyFunctionKeys`), les autres modificateurs gardés.
+    #[rstest]
+    #[case(13, Mods::NONE, "\x1b[1;2P")]
+    #[case(14, Mods::NONE, "\x1b[1;2Q")]
+    #[case(16, Mods::NONE, "\x1b[1;2S")]
+    #[case(17, Mods::NONE, "\x1b[15;2~")]
+    #[case(20, Mods::NONE, "\x1b[19;2~")]
+    #[case(24, Mods::NONE, "\x1b[24;2~")]
+    #[case(13, Mods::CTRL, "\x1b[1;6P")]
+    #[case(24, Mods::SHIFT, "\x1b[24;2~")]
+    fn f13_a_f24(#[case] n: u8, #[case] mods: Mods, #[case] expected: &str) {
+        assert_eq!(
+            enc(named(NamedKey::F(n), mods), NORMAL),
+            Some(expected.as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn alt_maj_tab_ajoute_echap() {
+        let alt_shift = Mods {
+            alt: true,
+            shift: true,
+            ..Mods::NONE
+        };
+        assert_eq!(
+            enc(named(NamedKey::Tab, alt_shift), NORMAL),
+            Some(b"\x1b\x1b[Z".to_vec())
+        );
+    }
+
+    /// Mode LNM (`ESC [ 20 h`) : Entrée envoie CR LF.
+    #[test]
+    fn en_mode_lnm_entree_envoie_cr_lf() {
+        let lnm = TermModes {
+            line_feed: true,
+            ..TermModes::OFF
+        };
+        assert_eq!(
+            enc(named(NamedKey::Enter, Mods::NONE), lnm),
+            Some(b"\r\n".to_vec())
+        );
+        let alt = Mods {
+            alt: true,
+            ..Mods::NONE
+        };
+        assert_eq!(
+            enc(named(NamedKey::Enter, alt), lnm),
+            Some(b"\x1b\r\n".to_vec())
+        );
     }
 }

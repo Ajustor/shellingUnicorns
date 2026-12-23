@@ -23,6 +23,11 @@ pub enum Effect {
     CloseOnExit,
     /// La touche Option de macOS.
     OptionAsAlt,
+    /// Le curseur réglé : la session en cours et les suivantes.
+    Cursor,
+    /// La marge autour de la grille : la grille (et le PTY) se
+    /// redimensionnent à la prochaine image.
+    Padding,
     /// Le shell et l'historique : pour les sessions ouvertes ensuite.
     NextSession,
 }
@@ -43,6 +48,11 @@ pub fn apply(old: &Config, new: &Config) -> Vec<Effect> {
         ),
         (old.close_on_exit != new.close_on_exit, Effect::CloseOnExit),
         (old.option_as_alt != new.option_as_alt, Effect::OptionAsAlt),
+        (
+            old.cursor_style != new.cursor_style || old.cursor_blink != new.cursor_blink,
+            Effect::Cursor,
+        ),
+        (old.padding != new.padding, Effect::Padding),
         (
             old.shell != new.shell || old.scrollback != new.scrollback,
             Effect::NextSession,
@@ -113,6 +123,7 @@ mod tests {
     use super::*;
     use domain::color::Rgb;
     use domain::config::{Config, ConfigIssue};
+    use domain::cursor::CursorStyle;
     use domain::keys::{KeyBindings, OptionAsAlt, Platform};
     use domain::session::CloseOnExit;
     use domain::theme::Theme;
@@ -137,6 +148,9 @@ mod tests {
     #[case::clic_droit(Config { right_click_paste: false, ..base() }, vec![Effect::Pointer])]
     #[case::fin(Config { close_on_exit: CloseOnExit::Never, ..base() }, vec![Effect::CloseOnExit])]
     #[case::option(Config { option_as_alt: OptionAsAlt::Both, ..base() }, vec![Effect::OptionAsAlt])]
+    #[case::curseur(Config { cursor_style: CursorStyle::Bar, ..base() }, vec![Effect::Cursor])]
+    #[case::clignotement(Config { cursor_blink: true, ..base() }, vec![Effect::Cursor])]
+    #[case::marge(Config { padding: 12, ..base() }, vec![Effect::Padding])]
     #[case::shell(Config { shell: Some("cmd".into()), ..base() }, vec![Effect::NextSession])]
     #[case::historique(Config { scrollback: 0, ..base() }, vec![Effect::NextSession])]
     fn chaque_changement_a_son_effet(#[case] new: Config, #[case] expected: Vec<Effect>) {

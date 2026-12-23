@@ -45,6 +45,21 @@ impl FromStr for OptionAsAlt {
     }
 }
 
+impl OptionAsAlt {
+    /// Option pressée de ce côté sert-elle d'Alt ? Seulement si le réglage
+    /// le permet pour un côté pressé ; sinon Option compose un caractère
+    /// et ne doit pas ajouter `ESC`.
+    pub fn alt_applies(self, left_pressed: bool, right_pressed: bool) -> bool {
+        let (left, right) = match self {
+            Self::None => (false, false),
+            Self::Left => (true, false),
+            Self::Right => (false, true),
+            Self::Both => (true, true),
+        };
+        (left && left_pressed) || (right && right_pressed)
+    }
+}
+
 /// Les touches de modification d'une combinaison. `logo` : Cmd sur macOS,
 /// la touche Windows ou Super ailleurs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -919,5 +934,26 @@ mod tests {
             BadChord("Hyper+C".into()).to_string(),
             "« Hyper+C » n'est pas un raccourci (ex. Ctrl+Shift+C)"
         );
+    }
+
+    #[rstest]
+    #[case(OptionAsAlt::None, true, false, false)]
+    #[case(OptionAsAlt::None, false, true, false)]
+    #[case(OptionAsAlt::Left, true, false, true)]
+    #[case(OptionAsAlt::Left, false, true, false)]
+    #[case(OptionAsAlt::Right, true, false, false)]
+    #[case(OptionAsAlt::Right, false, true, true)]
+    #[case(OptionAsAlt::Both, true, false, true)]
+    #[case(OptionAsAlt::Both, false, true, true)]
+    #[case(OptionAsAlt::Left, true, true, true)]
+    #[case(OptionAsAlt::Right, true, true, true)]
+    #[case(OptionAsAlt::Both, false, false, false)]
+    fn option_sert_d_alt_seulement_du_cote_regle(
+        #[case] option: OptionAsAlt,
+        #[case] left: bool,
+        #[case] right: bool,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(option.alt_applies(left, right), expected);
     }
 }

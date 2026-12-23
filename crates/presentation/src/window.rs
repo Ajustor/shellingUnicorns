@@ -17,20 +17,21 @@ use domain::vt::{KeyInput, MouseButton};
 use egui::{ViewportEvent, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, KeyEvent, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, KeyEvent, Modifiers, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::ModifiersState;
 use winit::monitor::MonitorHandle;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
 use crate::atlas::{Atlases, GlyphAtlas};
+use crate::blink::{self, BlinkClock, LoopWake};
 use crate::chrome::ChromeState;
 use crate::font::{
     choose_primary, missing_font_text, PrimaryChoice, Rasterizer, Variants, EMBEDDED,
 };
 use crate::gpu::{Acquired, Gpu};
 use crate::grid_renderer::{AtlasFrame, GridRenderer};
+use crate::ime::{ImeOutcome, ImeState};
 use crate::instances::{Frame, Quads};
 use crate::keymap::{self, KeyParts, Route};
 use crate::mouse::{
@@ -181,7 +182,17 @@ struct Running {
     /// Les pixels par point de la dernière image.
     pixels_per_point: f32,
     /// Les modificateurs du dernier `ModifiersChanged`.
-    modifiers: ModifiersState,
+    modifiers: Modifiers,
+    /// La fenêtre a le focus (dernier `Focused`) : sans, le curseur est
+    /// un contour et ne clignote pas.
+    focused: bool,
+    /// La composition en cours de l'IME.
+    ime: ImeState,
+    /// La dernière frappe ou sortie : le clignotement repart allumé.
+    blink: BlinkClock,
+    /// Le curseur tel qu'il est dans le tampon du GPU (allumé ou éteint
+    /// par le clignotement).
+    cursor_lit: bool,
     /// La session est à relire (sortie, fin, ouverture finie, touche hors
     /// session, première image).
     session_stale: bool,
@@ -347,18 +358,33 @@ impl ApplicationHandler<UserEvent> for App {
             } => {
                 // Synthétiques : les touches déjà enfoncées quand la fenêtre
                 // prend le focus (elles seraient tapées une seconde fois).
-                if !is_synthetic && running.key(key) {
+                // Pendant une composition, les touches sont à l'IME.
+                if !is_synthetic && running.ime.passes_keys() && running.key(key) {
                     running.request_repaint(&mut self.next_repaint);
                 }
                 return;
             }
             WindowEvent::Ime(ime) => {
-                if let Ime::Commit(text) = ime {
-                    running.pane.text(text);
+                match running.ime.on_event(ime) {
+                    ImeOutcome::Nothing => {}
+                    ImeOutcome::Redraw => {
+                        if running.ime.reveals_cursor(running.grid.scroll.offset) {
+                            running.pane.scroll(Scroll::Bottom);
+                            running.session_stale = true;
+                        }
+                        running.quads_stale = true;
+                        running.request_repaint(&mut self.next_repaint);
+                    }
+                    ImeOutcome::Commit(text) => {
+                        running.blink.activity(Instant::now());
+                        running.pane.text(&text);
+                        running.quads_stale = true;
+                        running.request_repaint(&mut self.next_repaint);
+                    }
                 }
                 return;
             }
-            WindowEvent::ModifiersChanged(modifiers) => running.modifiers = modifiers.state(),
+            WindowEvent::ModifiersChanged(modifiers) => running.modifiers = *modifiers,
             // La souris sur la grille va au terminal ; ailleurs (barre de
             // titre, bords, bandes), à egui.
             WindowEvent::CursorMoved { position, .. } => {
@@ -383,8 +409,22 @@ impl ApplicationHandler<UserEvent> for App {
                 if !focused {
                     let commands = running.pointer.cancel();
                     running.run_mouse(commands);
+                    // La composition est abandonnée (le clavier n'est jamais
+                    // laissé avalé).
+                    if running.ime.focus_lost() {
+                        running.quads_stale = true;
+                    }
                 }
                 running.pane.focus_changed(*focused);
+                // Revenu au premier plan : le curseur allumé, phase pleine.
+                running.blink.focus(*focused, Instant::now());
+                log::debug!("focus : {focused}");
+                if running.focused != *focused {
+                    running.focused = *focused;
+                    // Le curseur change de forme (plein ou contour).
+                    running.quads_stale = true;
+                    running.request_repaint(&mut self.next_repaint);
+                }
             }
             _ => {}
         }
@@ -423,14 +463,23 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        match (self.next_repaint, self.running.as_ref()) {
-            (Some(at), Some(running)) if Instant::now() >= at => {
+        // Le clignotement du curseur : un réveil à son prochain
+        // basculement, seulement s'il clignote (focus, pas réduite).
+        let Some(running) = self.running.as_ref() else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        };
+        let blink = running
+            .blink_state()
+            .map(|(lit, at)| (lit != running.cursor_lit, at));
+        match blink::wake(self.next_repaint, blink, Instant::now()) {
+            LoopWake::Redraw => {
                 self.next_repaint = None;
                 running.window.request_redraw();
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
-            (Some(at), Some(_)) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
-            _ => event_loop.set_control_flow(ControlFlow::Wait),
+            LoopWake::Until(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            LoopWake::Wait => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 }
@@ -562,6 +611,7 @@ impl Running {
         );
         let metrics = rasterizer.metrics();
         pane.set_colors(&config.theme);
+        pane.set_default_cursor(config.cursor_style, config.cursor_blink);
         let (cell_w, cell_h) = cell_pixels(metrics.width, metrics.height);
         pane.set_cell_pixels(cell_w, cell_h);
         let inner = window.inner_size();
@@ -572,6 +622,7 @@ impl Running {
                 width: metrics.width,
                 height: metrics.height,
             },
+            config.padding,
         );
         if let Some(size) = grid_size {
             pane.set_size(size);
@@ -656,7 +707,11 @@ impl Running {
             font_notches: NotchAccumulator::default(),
             cursor_px: None,
             pixels_per_point,
-            modifiers: ModifiersState::empty(),
+            modifiers: Modifiers::default(),
+            focused: false,
+            ime: ImeState::default(),
+            blink: BlinkClock::new(Instant::now()),
+            cursor_lit: true,
             session_stale: true,
             quads_stale: true,
             grid_origin: [0.0; 2],
@@ -778,6 +833,23 @@ impl Running {
                     );
                     #[cfg(target_os = "macos")]
                     crate::macos::set_option_as_alt(&self.window, new.option_as_alt);
+                }
+                Effect::Cursor => {
+                    log::info!(
+                        "réglage : cursor.style {:?}, cursor.blink {}",
+                        new.cursor_style,
+                        new.cursor_blink
+                    );
+                    self.pane
+                        .set_default_cursor(new.cursor_style, new.cursor_blink);
+                    // Le curseur se relit dans la session.
+                    self.session_stale = true;
+                }
+                Effect::Padding => {
+                    log::info!("réglage : window.padding {} → {}", old.padding, new.padding);
+                    // La zone change : grille, PTY et quads suivent à la
+                    // prochaine image (`prepare_grid`).
+                    self.quads_stale = true;
                 }
                 Effect::NextSession => {
                     log::info!(
@@ -978,6 +1050,27 @@ impl Running {
         }
     }
 
+    /// Le clignotement du curseur maintenant : `None` s'il ne clignote
+    /// pas (allumé, pas de réveil), sinon s'il est allumé et le prochain
+    /// basculement.
+    fn blink_state(&self) -> Option<(bool, Instant)> {
+        let cursor = self.grid.cursor;
+        let state = blink::Cursor {
+            blinking: cursor.blinking,
+            visible: cursor.visible,
+            composing: self.ime.preedit().is_some(),
+            focused: self.focused,
+            running: *self.pane.state() == PaneState::Running,
+        };
+        let minimized = || self.window.is_minimized() == Some(true);
+        self.blink.state(state, minimized, Instant::now())
+    }
+
+    /// Le curseur doit-il être allumé maintenant (clignotement) ?
+    fn cursor_lit_now(&self) -> bool {
+        self.blink_state().is_none_or(|(lit, _)| lit)
+    }
+
     /// Une touche : un raccourci de l'app est consommé, le reste va au
     /// panneau. Rend `true` si une image est à redessiner sans que la
     /// session le dise (touche hors session : relance, nouvel échec).
@@ -989,8 +1082,19 @@ impl Running {
             physical: event.physical_key,
             text: event.text.as_deref(),
             pressed: event.state == ElementState::Pressed,
+            location: event.location,
         };
-        let Some(input) = keymap::to_input(&parts, self.modifiers, cfg!(windows)) else {
+        // macOS : Option du côté non réglé compose, sans Alt.
+        #[cfg(target_os = "macos")]
+        let state = keymap::option_modifiers(
+            self.modifiers.state(),
+            self.config.option_as_alt,
+            self.modifiers.lalt_state(),
+            self.modifiers.ralt_state(),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let state = self.modifiers.state();
+        let Some(input) = keymap::to_input(&parts, state, self.platform) else {
             return false;
         };
         let pane = &self.pane;
@@ -1005,6 +1109,11 @@ impl Running {
         // En cours ou en ouverture, la session dira elle-même quand
         // redessiner ; sinon (relance, nouvel échec) c'est à nous.
         let live = matches!(self.pane.state(), PaneState::Running | PaneState::Opening);
+        self.blink.activity(Instant::now());
+        // `^` puis Entrée : l'accent en attente part d'abord.
+        if let Some(accent) = keymap::pending_accent(&parts) {
+            self.pane.text(accent);
+        }
         self.pane.key(&input);
         if live {
             false
@@ -1055,7 +1164,7 @@ impl Running {
         };
         let held = self.pointer.is_held();
         if held || self.over_grid(&geometry, pos) {
-            let mods = keymap::mods(self.modifiers);
+            let mods = keymap::mods(self.modifiers.state());
             let commands = self
                 .pointer
                 .moved(geometry.cell_at(pos), mods, self.pane.modes());
@@ -1077,7 +1186,7 @@ impl Running {
             return false;
         };
         let at = geometry.cell_at(pos);
-        let mods = keymap::mods(self.modifiers);
+        let mods = keymap::mods(self.modifiers.state());
         let commands = match state {
             ElementState::Pressed if self.pointer.is_held() || self.over_grid(&geometry, pos) => {
                 self.pointer
@@ -1110,7 +1219,7 @@ impl Running {
             MouseScrollDelta::LineDelta(_, y) => WheelDelta::Lines(y),
             MouseScrollDelta::PixelDelta(p) => WheelDelta::Pixels(p.y as f32),
         };
-        let mods = keymap::mods(self.modifiers);
+        let mods = keymap::mods(self.modifiers.state());
         let outcome = route_wheel(
             delta,
             mods,
@@ -1163,6 +1272,7 @@ impl Running {
                         mods: Mods::NONE,
                         text: None,
                         altgr: false,
+                        keypad: false,
                     };
                     for _ in 0..count {
                         self.pane.key(&arrow);
@@ -1344,14 +1454,14 @@ impl Running {
     /// au GPU. Rend `Close` si le processus vient de se terminer et que le
     /// panneau doit se fermer.
     fn prepare_grid(&mut self, area: egui::Rect, pixels_per_point: f32) -> PaneEvent {
-        // En pixels physiques entiers : l'échantillonnage au plus proche et
-        // les décalages entiers des glyphes en dépendent.
-        let origin = [
-            (area.min.x * pixels_per_point).round(),
-            (area.min.y * pixels_per_point).round(),
-        ];
-        let width = (area.max.x * pixels_per_point).round() - origin[0];
-        let height = (area.max.y * pixels_per_point).round() - origin[1];
+        // En pixels physiques entiers, la marge retirée (le fond de
+        // l'image la remplit).
+        let (origin, [width, height]) = chrome::padded_area(
+            area.min.into(),
+            area.max.into(),
+            self.config.padding,
+            pixels_per_point,
+        );
         let metrics = self.rasterizer.metrics();
         // Jamais de taille dégénérée pour la session (fenêtre réduite, zone
         // plus petite qu'une cellule) : elle garde la dernière valide.
@@ -1380,11 +1490,15 @@ impl Running {
 
         let rebuilt = self.quads_stale;
         if rebuilt {
+            log::debug!("quads reconstruits");
             self.quads_stale = false;
             let frame = Frame {
                 origin,
                 metrics,
                 palette: &self.palette,
+                focused: self.focused,
+                scale: pixels_per_point,
+                preedit: self.ime.view(),
             };
             let rasterizer = &mut self.rasterizer;
             let mut raster = |ch, style, span| rasterizer.rasterize(ch, style, span);
@@ -1401,6 +1515,18 @@ impl Running {
             AtlasFrame::new(self.atlas.color.size(), &color_uploads),
             rebuilt.then(|| self.quads.as_slice()),
         );
+        // Les quads construits ont le curseur allumé ; le clignotement ne
+        // réécrit que les siens.
+        if rebuilt {
+            self.cursor_lit = true;
+        }
+        let lit = self.cursor_lit_now();
+        if lit != self.cursor_lit {
+            log::debug!("curseur {}", if lit { "allumé" } else { "éteint" });
+            self.grid_renderer
+                .patch(&self.gpu.queue, self.quads.cursor_patches(lit));
+            self.cursor_lit = lit;
+        }
         if rebuilt {
             self.place_ime(origin, metrics.width, metrics.height);
         }
@@ -1419,6 +1545,8 @@ impl Running {
         self.wake.consumed();
         let event = self.pane.refresh(&mut self.grid);
         self.quads_stale = true;
+        // Une sortie rallume le curseur.
+        self.blink.activity(Instant::now());
         if !self.text_shown && self.grid.cells().iter().any(|cell| cell.ch != ' ') {
             self.text_pending = true;
         }
@@ -1430,6 +1558,11 @@ impl Running {
     /// donc une image).
     fn place_ime(&mut self, origin: [f32; 2], cell_width: f32, cell_height: f32) {
         let cursor = self.grid.cursor;
+        // Hors de la vue : pas de case où placer l'IME (la composition
+        // ramène la vue en bas).
+        if !cursor.in_view {
+            return;
+        }
         let x = origin[0] + f32::from(cursor.col) * cell_width;
         let y = origin[1] + f32::from(cursor.row) * cell_height;
         let area = (
