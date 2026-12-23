@@ -24,7 +24,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
 use crate::atlas::{Atlases, GlyphAtlas};
-use crate::blink::{self, blink_phase, blinks, LoopWake};
+use crate::blink::{self, BlinkClock, LoopWake};
 use crate::chrome::ChromeState;
 use crate::font::{
     choose_primary, missing_font_text, PrimaryChoice, Rasterizer, Variants, EMBEDDED,
@@ -189,7 +189,7 @@ struct Running {
     /// La composition en cours de l'IME.
     ime: ImeState,
     /// La dernière frappe ou sortie : le clignotement repart allumé.
-    last_activity: Instant,
+    blink: BlinkClock,
     /// Le curseur tel qu'il est dans le tampon du GPU (allumé ou éteint
     /// par le clignotement).
     cursor_lit: bool,
@@ -376,7 +376,7 @@ impl ApplicationHandler<UserEvent> for App {
                         running.request_repaint(&mut self.next_repaint);
                     }
                     ImeOutcome::Commit(text) => {
-                        running.last_activity = Instant::now();
+                        running.blink.activity(Instant::now());
                         running.pane.text(&text);
                         running.quads_stale = true;
                         running.request_repaint(&mut self.next_repaint);
@@ -416,6 +416,8 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 running.pane.focus_changed(*focused);
+                // Revenu au premier plan : le curseur allumé, phase pleine.
+                running.blink.focus(*focused, Instant::now());
                 log::debug!("focus : {focused}");
                 if running.focused != *focused {
                     running.focused = *focused;
@@ -468,8 +470,8 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         };
         let blink = running
-            .next_blink()
-            .map(|at| (running.cursor_lit_now() != running.cursor_lit, at));
+            .blink_state()
+            .map(|(lit, at)| (lit != running.cursor_lit, at));
         match blink::wake(self.next_repaint, blink, Instant::now()) {
             LoopWake::Redraw => {
                 self.next_repaint = None;
@@ -708,7 +710,7 @@ impl Running {
             modifiers: Modifiers::default(),
             focused: false,
             ime: ImeState::default(),
-            last_activity: Instant::now(),
+            blink: BlinkClock::new(Instant::now()),
             cursor_lit: true,
             session_stale: true,
             quads_stale: true,
@@ -1048,21 +1050,25 @@ impl Running {
         }
     }
 
-    /// Le prochain basculement du curseur, s'il clignote.
-    fn next_blink(&self) -> Option<Instant> {
+    /// Le clignotement du curseur maintenant : `None` s'il ne clignote
+    /// pas (allumé, pas de réveil), sinon s'il est allumé et le prochain
+    /// basculement.
+    fn blink_state(&self) -> Option<(bool, Instant)> {
         let cursor = self.grid.cursor;
-        // `is_minimized` en dernier : un appel au système.
-        let visible = cursor.visible && self.ime.preedit().is_none();
-        let blinking = blinks(cursor.blinking, visible, self.focused, false)
-            && self.window.is_minimized() != Some(true);
-        blinking.then(|| blink_phase(Instant::now(), self.last_activity).1)
+        let state = blink::Cursor {
+            blinking: cursor.blinking,
+            visible: cursor.visible,
+            composing: self.ime.preedit().is_some(),
+            focused: self.focused,
+            running: *self.pane.state() == PaneState::Running,
+        };
+        let minimized = || self.window.is_minimized() == Some(true);
+        self.blink.state(state, minimized, Instant::now())
     }
 
     /// Le curseur doit-il être allumé maintenant (clignotement) ?
     fn cursor_lit_now(&self) -> bool {
-        let cursor = self.grid.cursor;
-        !blinks(cursor.blinking, cursor.visible, self.focused, false)
-            || blink_phase(Instant::now(), self.last_activity).0
+        self.blink_state().is_none_or(|(lit, _)| lit)
     }
 
     /// Une touche : un raccourci de l'app est consommé, le reste va au
@@ -1103,7 +1109,7 @@ impl Running {
         // En cours ou en ouverture, la session dira elle-même quand
         // redessiner ; sinon (relance, nouvel échec) c'est à nous.
         let live = matches!(self.pane.state(), PaneState::Running | PaneState::Opening);
-        self.last_activity = Instant::now();
+        self.blink.activity(Instant::now());
         self.pane.key(&input);
         if live {
             false
@@ -1536,7 +1542,7 @@ impl Running {
         let event = self.pane.refresh(&mut self.grid);
         self.quads_stale = true;
         // Une sortie rallume le curseur.
-        self.last_activity = Instant::now();
+        self.blink.activity(Instant::now());
         if !self.text_shown && self.grid.cells().iter().any(|cell| cell.ch != ' ') {
             self.text_pending = true;
         }
