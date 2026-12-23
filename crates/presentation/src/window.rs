@@ -1110,6 +1110,10 @@ impl Running {
         // redessiner ; sinon (relance, nouvel échec) c'est à nous.
         let live = matches!(self.pane.state(), PaneState::Running | PaneState::Opening);
         self.blink.activity(Instant::now());
+        // `^` puis Entrée : l'accent en attente part d'abord.
+        if let Some(accent) = keymap::pending_accent(&parts) {
+            self.pane.text(accent);
+        }
         self.pane.key(&input);
         if live {
             false

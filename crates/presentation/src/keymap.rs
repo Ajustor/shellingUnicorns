@@ -100,6 +100,18 @@ pub fn to_input(
         return None;
     }
     let mods = mods(state);
+    // L'espace insécable d'Espace avec un modificateur (Option+Espace,
+    // AltGr ou Maj+Espace en bépo) : une espace ordinaire, sans les
+    // modificateurs qui l'ont produite (AltGr n'est pas Ctrl+Alt+Espace).
+    if parts.physical == PhysicalKey::Code(KeyCode::Space) && parts.text == Some("\u{a0}") {
+        return Some(KeyInput {
+            key: DomainKey::Char(' '),
+            mods: Mods::NONE,
+            text: Some(" ".to_string()),
+            altgr,
+            keypad: false,
+        });
+    }
     // Le texte composé par une touche morte, quand la touche ne le dit pas
     // elle-même : `^` puis Espace (touche nommée, texte `^`), `^` deux
     // fois (touche morte, texte `^^`).
@@ -156,6 +168,20 @@ pub fn to_input(
         altgr,
         keypad,
     })
+}
+
+/// L'accent d'une touche morte resté en attente devant une touche
+/// nommée qui ne le compose pas (Entrée, Retour arrière, Échap, Tab) :
+/// Windows donne alors le texte `^\r`. À envoyer avant la touche (comme
+/// Windows Terminal), sinon il est perdu.
+pub fn pending_accent<'a>(parts: &KeyParts<'a>) -> Option<&'a str> {
+    let Key::Named(NamedKey::Enter | NamedKey::Backspace | NamedKey::Escape | NamedKey::Tab) =
+        parts.logical
+    else {
+        return None;
+    };
+    let accent = parts.text?.trim_end_matches(char::is_control);
+    (!accent.is_empty() && !accent.chars().any(char::is_control)).then_some(accent)
 }
 
 /// Les touches du pavé que Verr Num change en chiffres (Windows, Linux) :
@@ -995,6 +1021,56 @@ mod tests {
         assert_eq!(
             encode_key(&input, TermModes::default()),
             Some(b"\x1bA".to_vec())
+        );
+    }
+
+    fn parts_of<'a>(logical: &'a Key, physical: KeyCode, text: Option<&'a str>) -> KeyParts<'a> {
+        KeyParts {
+            logical,
+            without_modifiers: logical,
+            physical: PhysicalKey::Code(physical),
+            text,
+            pressed: true,
+            location: KeyLocation::Standard,
+        }
+    }
+
+    /// Windows : `^` puis Entrée donne la touche Entrée avec le texte
+    /// `^\r` ; l'accent part avant la touche.
+    #[rstest]
+    #[case::entree(NamedKey::Enter, KeyCode::Enter, "^\r", Some("^"))]
+    #[case::retour_arriere(NamedKey::Backspace, KeyCode::Backspace, "^\u{8}", Some("^"))]
+    #[case::echap(NamedKey::Escape, KeyCode::Escape, "¨\u{1b}", Some("¨"))]
+    #[case::tab(NamedKey::Tab, KeyCode::Tab, "^\t", Some("^"))]
+    #[case::entree_seule(NamedKey::Enter, KeyCode::Enter, "\r", None)]
+    #[case::retour_arriere_seul(NamedKey::Backspace, KeyCode::Backspace, "\u{8}", None)]
+    fn l_accent_en_attente_part_avant_la_touche(
+        #[case] key: NamedKey,
+        #[case] physical: KeyCode,
+        #[case] text: &str,
+        #[case] accent: Option<&str>,
+    ) {
+        let logical = named(key);
+        let parts = parts_of(&logical, physical, Some(text));
+        assert_eq!(pending_accent(&parts), accent);
+        // La touche elle-même reste la touche nommée.
+        let input = to_input(&parts, NONE, Platform::Windows).expect("une saisie");
+        assert!(matches!(input.key, DKey::Named(_)));
+    }
+
+    /// Espace insécable d'Espace avec un modificateur (Option+Espace sous
+    /// macOS, AltGr ou Maj+Espace en bépo) : une espace ordinaire (sinon
+    /// `| head` casse dans le shell).
+    #[rstest]
+    #[case::maj_espace_nommee(named(NamedKey::Space), SHIFT)]
+    #[case::altgr_espace_caractere(ch("\u{a0}"), CTRL_ALT)]
+    #[case::option_espace(ch("\u{a0}"), NONE)]
+    fn l_espace_insecable_devient_une_espace(#[case] logical: Key, #[case] state: ModifiersState) {
+        let parts = parts_of(&logical, KeyCode::Space, Some("\u{a0}"));
+        let input = to_input(&parts, state, Platform::Windows).expect("une saisie");
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some(b" ".to_vec())
         );
     }
 }
