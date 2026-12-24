@@ -50,6 +50,16 @@ dirs-next = "2"
 # regroupés.
 notify-debouncer-full = "0.7"
 tempfile = "3"
+# Mises à jour (jalon 5), comme dictatingUnicorns. `platform-verifier` : les
+# certificats du système, pour passer derrière un proxy d'entreprise.
+ureq = { version = "3", features = ["platform-verifier"] }
+# sha2 0.11 est sortie : on garde 0.10, comme dictatingUnicorns.
+sha2 = "0.10"
+# Vérification Ed25519 de latest.json : déjà liée par rustls (TLS d'ureq).
+aws-lc-rs = "1"
+self-replace = "1.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
