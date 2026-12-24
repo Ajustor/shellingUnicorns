@@ -17,6 +17,10 @@ use crate::update_news::UpdateNews;
 /// Hauteur de la barre de titre, en points.
 const TITLE_BAR_HEIGHT: f32 = 36.0;
 
+/// La place gardée à droite du titre pour la pastille de mise à jour, en
+/// points : un long titre est coupé avant elle.
+const BADGE_ROOM: f32 = 150.0;
+
 /// Le titre quand le programme n'en demande pas.
 const APP_TITLE: &str = "shellingUnicorns";
 
@@ -310,7 +314,24 @@ pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> ChromeOutput {
         .show_separator_line(false)
         .show(ui, |ui| {
             TitleBar::new(&p).height(TITLE_BAR_HEIGHT).show(ui, |ui| {
-                ui.label(RichText::new(state.window_title()).strong());
+                let room = if state.update.is_some() {
+                    BADGE_ROOM
+                } else {
+                    0.0
+                };
+                let width = (ui.available_width() - room).max(0.0);
+                // Un long titre (chemin, commande) est coupé : la pastille
+                // reste visible.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, ui.available_height()),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(state.window_title()).strong())
+                                .truncate(),
+                        )
+                    },
+                );
                 state.update.is_some_and(|news| update_badge(ui, &p, news))
             })
         })
@@ -612,41 +633,64 @@ mod tests {
         assert!(drawn < 500.0, "dessiné sur {drawn}");
     }
 
-    /// La zone de la grille d'une image sans GPU, et si l'étiquette de la
-    /// pastille a été dessinée.
-    fn frame_with_update(update: Option<UpdateNews>) -> (egui::Rect, bool) {
+    /// Une image sans GPU de `width` points de large : la zone de la
+    /// grille, et le rectangle de l'étiquette de la pastille s'il est dessiné.
+    fn frame_with_update(
+        width: f32,
+        title: Option<&str>,
+        update: Option<UpdateNews>,
+    ) -> (egui::Rect, Option<egui::Rect>) {
         let ctx = egui::Context::default();
-        let state =
-            ChromeState::new(None, &PaneState::Running, None, None).with_update(update, None);
+        let state = ChromeState::new(title.map(Into::into), &PaneState::Running, None, None)
+            .with_update(update, None);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(800.0, 600.0),
+                egui::vec2(width, 600.0),
             )),
             ..Default::default()
         };
         let mut grid = egui::Rect::NOTHING;
         let mut output = ctx.run_ui(input, |ui| grid = super::ui(ui, &state).grid);
         output.textures_delta.clear();
-        let badge = output.shapes.iter().any(|clipped| {
-            matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.job.text == "v0.1.1 prête")
-        });
+        let badge = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "v0.1.1 prête" => {
+                    Some(text.visual_bounding_rect().intersect(clipped.clip_rect))
+                }
+                _ => None,
+            });
         (grid, badge)
     }
 
+    const V011: domain::update::Version = domain::update::Version {
+        major: 0,
+        minor: 1,
+        patch: 1,
+    };
+
     #[test]
     fn la_pastille_ne_change_ni_la_barre_ni_la_grille() {
-        use domain::update::Version;
-        let v = Version {
-            major: 0,
-            minor: 1,
-            patch: 1,
-        };
-        let (without, drawn) = frame_with_update(None);
-        assert!(!drawn);
-        let (with, drawn) = frame_with_update(Some(UpdateNews::NextLaunch(v)));
-        assert!(drawn, "la pastille est dessinée");
+        let (without, badge) = frame_with_update(800.0, None, None);
+        assert!(badge.is_none());
+        let (with, badge) = frame_with_update(800.0, None, Some(UpdateNews::NextLaunch(V011)));
+        assert!(badge.is_some(), "la pastille est dessinée");
         assert_eq!(with, without);
+    }
+
+    #[test]
+    fn un_long_titre_ne_cache_pas_la_pastille() {
+        let title = "C:\\un\\chemin\\très\\long ".repeat(20);
+        let (_, badge) = frame_with_update(400.0, Some(&title), Some(UpdateNews::NextLaunch(V011)));
+        let badge = badge.expect("la pastille est dessinée");
+        // Entière, dans la barre, avant les boutons de la fenêtre.
+        assert!(badge.width() > 20.0, "{badge:?}");
+        assert!(
+            badge.max.x <= 400.0 && badge.max.y <= TITLE_BAR_HEIGHT,
+            "{badge:?}"
+        );
     }
 
     /// Le dialogue de redémarrage, image après image : `events` à la
