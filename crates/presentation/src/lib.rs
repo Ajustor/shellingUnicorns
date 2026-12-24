@@ -10,6 +10,7 @@ mod font;
 mod fonts_loader;
 mod gpu;
 mod grid_renderer;
+mod icon;
 mod ime;
 mod instances;
 mod keymap;

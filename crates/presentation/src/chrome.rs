@@ -305,35 +305,43 @@ fn restart_dialog(ctx: &egui::Context, news: UpdateNews) -> Option<bool> {
 }
 
 /// Dessine une image de l'interface et rend la zone de la grille (en
-/// points) et ce que l'utilisateur a demandé.
-pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> ChromeOutput {
+/// points) et ce que l'utilisateur a demandé. `icon` est l'icône de l'app,
+/// à gauche de la barre de titre.
+pub fn ui(
+    ui: &mut egui::Ui,
+    state: &ChromeState,
+    icon: Option<&egui::TextureHandle>,
+) -> ChromeOutput {
     let p = Palette::of(ui);
     let update_clicked = egui::Panel::top("title bar")
         .frame(egui::Frame::NONE)
         .exact_size(TITLE_BAR_HEIGHT)
         .show_separator_line(false)
         .show(ui, |ui| {
-            TitleBar::new(&p).height(TITLE_BAR_HEIGHT).show(ui, |ui| {
-                let room = if state.update.is_some() {
-                    BADGE_ROOM
-                } else {
-                    0.0
-                };
-                let width = (ui.available_width() - room).max(0.0);
-                // Un long titre (chemin, commande) est coupé : la pastille
-                // reste visible.
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, ui.available_height()),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(state.window_title()).strong())
-                                .truncate(),
-                        )
-                    },
-                );
-                state.update.is_some_and(|news| update_badge(ui, &p, news))
-            })
+            TitleBar::new(&p)
+                .height(TITLE_BAR_HEIGHT)
+                .icon(icon)
+                .show(ui, |ui| {
+                    let room = if state.update.is_some() {
+                        BADGE_ROOM
+                    } else {
+                        0.0
+                    };
+                    let width = (ui.available_width() - room).max(0.0);
+                    // Un long titre (chemin, commande) est coupé : la pastille
+                    // reste visible.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, ui.available_height()),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(state.window_title()).strong())
+                                    .truncate(),
+                            )
+                        },
+                    );
+                    state.update.is_some_and(|news| update_badge(ui, &p, news))
+                })
         })
         .inner;
     if let Some(warning) = &state.warning {
@@ -600,7 +608,7 @@ mod tests {
             ..Default::default()
         };
         let mut grid = egui::Rect::NOTHING;
-        let mut output = ctx.run_ui(input, |ui| grid = super::ui(ui, &state).grid);
+        let mut output = ctx.run_ui(input, |ui| grid = super::ui(ui, &state, None).grid);
         output.textures_delta.clear();
         let band = output
             .shapes
@@ -651,7 +659,7 @@ mod tests {
             ..Default::default()
         };
         let mut grid = egui::Rect::NOTHING;
-        let mut output = ctx.run_ui(input, |ui| grid = super::ui(ui, &state).grid);
+        let mut output = ctx.run_ui(input, |ui| grid = super::ui(ui, &state, None).grid);
         output.textures_delta.clear();
         let badge = output
             .shapes
@@ -715,7 +723,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |ui| restart = super::ui(ui, &state).restart);
+            let mut output = ctx.run_ui(input, |ui| restart = super::ui(ui, &state, None).restart);
             output.textures_delta.clear();
         }
         restart

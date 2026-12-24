@@ -149,6 +149,8 @@ struct Running {
     window: Arc<Window>,
     gpu: Gpu,
     egui: egui_winit::State,
+    /// L'icône de la barre de titre, chargée une fois.
+    icon: egui::TextureHandle,
     renderer: egui_wgpu::Renderer,
     viewport: ViewportInfo,
     /// Durée d'un rafraîchissement de l'écran : l'écart minimal entre deux
@@ -604,7 +606,7 @@ impl Running {
     ) -> Result<Self, PresentationError> {
         let mut steps = Steps::new(services.started);
         steps.mark("boucle prête");
-        let attributes = Window::default_attributes()
+        let attributes = crate::icon::with_icon(Window::default_attributes())
             .with_title("shellingUnicorns")
             .with_decorations(false)
             .with_inner_size(LogicalSize::new(960.0, 600.0))
@@ -743,6 +745,11 @@ impl Running {
             egui::ThemePreference::System,
         );
         steps.mark("egui + unicorns_ui::install");
+        let icon = ctx.load_texture(
+            "icône",
+            crate::icon::color_image(),
+            egui::TextureOptions::LINEAR,
+        );
         let max_texture_side = gpu.device.limits().max_texture_dimension_2d as usize;
         let egui = egui_winit::State::new(
             ctx,
@@ -780,6 +787,7 @@ impl Running {
             window,
             gpu,
             egui,
+            icon,
             renderer,
             viewport,
             frame_interval,
@@ -1552,8 +1560,9 @@ impl Running {
         let mut open_settings = false;
         let mut update_clicked = false;
         let mut restart_choice = None;
+        let icon = &self.icon;
         let output = ctx.run_ui(input, |ui| {
-            let chrome = chrome::ui(ui, &chrome_state);
+            let chrome = chrome::ui(ui, &chrome_state, Some(icon));
             grid_area = chrome.grid;
             open_settings = chrome.open_settings;
             update_clicked = chrome.update_clicked;
