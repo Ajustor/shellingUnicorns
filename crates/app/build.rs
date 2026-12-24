@@ -14,9 +14,14 @@ fn main() {
             .set("OriginalFilename", "shelling-unicorns.exe");
         // FileVersion et ProductVersion viennent de CARGO_PKG_VERSION
         // (winresource les remplit seul).
+        println!("cargo:rerun-if-env-changed=CI");
         if let Err(e) = res.compile() {
-            // Sans compilateur de ressources, l'exe garde l'icône générique :
-            // la compilation ne casse pas pour autant.
+            // En CI (release comprise), un exe sans icône ni version ne doit
+            // pas partir : la compilation échoue. En local, sans
+            // compilateur de ressources, l'exe garde l'icône générique.
+            if std::env::var_os("CI").is_some() {
+                panic!("icône et version de l'app non intégrées : {e}");
+            }
             println!("cargo:warning=icône de l'app non intégrée : {e}");
         }
     }
