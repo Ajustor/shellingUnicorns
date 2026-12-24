@@ -147,11 +147,13 @@ impl PendingMsi {
         if let Some(s) = staged {
             log::info!("mise à jour : {}", s.msi.display());
             let version = s.version.to_string();
+            let temp = std::env::temp_dir();
             let job = MsiJob {
                 msi: &s.msi,
                 sha256: &s.sha256,
                 exe: &s.exe,
                 version: &version,
+                temp: &temp,
                 relaunch,
             };
             if let Err(e) = install::run_msi(&job) {

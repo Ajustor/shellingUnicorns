@@ -27,8 +27,8 @@ pub type Restore<'a> = &'a dyn Fn(&Path, &Path) -> Result<(), UpdateError>;
 
 /// La garde, pour `exe` en version `current`, à l'heure `now` (secondes
 /// Unix). Rend aussi le verrou de l'essai quand ce lancement en commence
-/// un : à garder jusqu'à la sortie du processus (il dit aux autres
-/// lancements que l'essai vit).
+/// un : à garder jusqu'à la fin de l'essai (première image ou fenêtre
+/// montrée) ; il dit aux autres lancements que l'essai vit.
 pub fn launch_guard(
     exe: &Path,
     current: Version,
@@ -43,12 +43,18 @@ pub fn launch_guard(
         // lancement.
         state.clear();
     }
-    match on_launch(trial, current, old.is_file(), trial_alive(exe), now) {
+    // Seul le verrou de la version en essai compte (une fenêtre d'un
+    // essai passé peut vivre encore).
+    let alive = match trial {
+        Some(Trial::Started(v, _)) => trial_alive(exe, v),
+        _ => false,
+    };
+    match on_launch(trial, current, old.is_file(), alive, now) {
         LaunchStep::Nothing => (Guarded::Continue, None),
         LaunchStep::MarkStarted(v) => {
             // Le verrou d'abord : dès que `started` est écrit, un autre
             // lancement doit voir l'essai vivant.
-            let lock = match hold_trial(exe) {
+            let lock = match hold_trial(exe, v) {
                 Ok(lock) => lock,
                 Err(e) => {
                     log::warn!("mises à jour : verrou de l'essai non pris : {e}");
@@ -217,7 +223,7 @@ mod tests {
         let (next, lock) = launch_guard(&c.exe, V, T, &never);
         assert_eq!(next, Guarded::Continue);
         assert!(lock.is_some());
-        assert!(trial_alive(&c.exe));
+        assert!(trial_alive(&c.exe, V));
         // Ce processus vit : même longtemps après, sans image, pas de retour.
         let later = T + STARTUP_GRACE_SECS + 100;
         assert_eq!(launch_guard(&c.exe, V, later, &never).0, Guarded::Continue);
@@ -228,6 +234,28 @@ mod tests {
             std::fs::rename(old, exe).expect("remis");
             Ok(())
         };
+        assert_eq!(
+            launch_guard(&c.exe, V, later, &restore).0,
+            Guarded::Relaunch
+        );
+    }
+
+    /// Une fenêtre d'un essai passé vit encore (elle tient le verrou de la
+    /// 0.1.0) : la 0.1.1, morte sans image, revient quand même en arrière.
+    #[test]
+    fn le_verrou_d_un_ancien_essai_ne_bloque_pas_le_retour() {
+        let c = copy(Some("started 0.1.1 1767000000"), true);
+        let v010 = Version {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        };
+        let _old_trial = hold_trial(&c.exe, v010).expect("verrou").expect("libre");
+        let restore = |old: &Path, exe: &Path| {
+            std::fs::rename(old, exe).expect("remis");
+            Ok(())
+        };
+        let later = T + STARTUP_GRACE_SECS + 1;
         assert_eq!(
             launch_guard(&c.exe, V, later, &restore).0,
             Guarded::Relaunch

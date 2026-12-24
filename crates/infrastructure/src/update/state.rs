@@ -6,21 +6,22 @@
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use domain::update::Trial;
+use domain::update::{Trial, Version};
 
-use super::install::{state_path, trial_path, try_lock_file, FileLock};
+use super::install::{report_lock_error, state_path, trial_path, try_lock_file, FileLock};
 
-/// Tient le verrou de l'essai de la copie `exe` pour la vie du processus
-/// (le garder jusqu'à la sortie) : un autre lancement voit ainsi que
-/// l'essai vit. `None` s'il est déjà tenu (une autre fenêtre en essai).
-pub fn hold_trial(exe: &Path) -> std::io::Result<Option<FileLock>> {
-    try_lock_file(&trial_path(exe))
+/// Tient le verrou de l'essai de `version` pour la copie `exe`, jusqu'à
+/// la fin de l'essai (première image ou fenêtre montrée) : un autre
+/// lancement voit ainsi que l'essai vit. `None` s'il est déjà tenu.
+pub fn hold_trial(exe: &Path, version: Version) -> std::io::Result<Option<FileLock>> {
+    let path = trial_path(exe, version);
+    try_lock_file(&path).inspect_err(|e| report_lock_error(&path, e))
 }
 
-/// Un processus tient-il le verrou de l'essai de `exe` ? Dans le doute
-/// (erreur), oui : on ne revient pas en arrière sans savoir.
-pub fn trial_alive(exe: &Path) -> bool {
-    let path = trial_path(exe);
+/// Un processus tient-il le verrou de l'essai de `version` ? Dans le
+/// doute (erreur), oui : on ne revient pas en arrière sans savoir.
+pub fn trial_alive(exe: &Path, version: Version) -> bool {
+    let path = trial_path(exe, version);
     if !path.exists() {
         return false;
     }
@@ -28,7 +29,7 @@ pub fn trial_alive(exe: &Path) -> bool {
         Ok(Some(_free)) => false,
         Ok(None) => true,
         Err(e) => {
-            log::warn!("mises à jour : verrou de l'essai illisible : {e}");
+            report_lock_error(&path, &e);
             true
         }
     }
@@ -100,7 +101,6 @@ impl UpdateState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::update::Version;
 
     #[test]
     fn l_etat_s_ecrit_se_relit_et_s_efface() {
@@ -131,13 +131,39 @@ mod tests {
     fn un_essai_vit_tant_que_son_processus_tient_le_verrou() {
         let dir = tempfile::tempdir().expect("dossier");
         let exe = dir.path().join("shelling-unicorns.exe");
-        assert!(!trial_alive(&exe), "jamais lancé");
-        let held = hold_trial(&exe).expect("verrou").expect("libre");
-        assert!(trial_alive(&exe));
-        assert!(hold_trial(&exe).expect("verrou").is_none(), "déjà tenu");
+        let v = Version {
+            major: 0,
+            minor: 1,
+            patch: 1,
+        };
+        assert!(!trial_alive(&exe, v), "jamais lancé");
+        let held = hold_trial(&exe, v).expect("verrou").expect("libre");
+        assert!(trial_alive(&exe, v));
+        assert!(hold_trial(&exe, v).expect("verrou").is_none(), "déjà tenu");
         // Le système le rend à la fermeture du fichier (sortie ou plantage).
         drop(held);
-        assert!(!trial_alive(&exe));
+        assert!(!trial_alive(&exe, v));
+    }
+
+    /// Une fenêtre d'un essai passé (0.1.0) vit encore : elle ne dit rien
+    /// de l'essai de la 0.1.1.
+    #[test]
+    fn le_verrou_d_un_essai_est_propre_a_sa_version() {
+        let dir = tempfile::tempdir().expect("dossier");
+        let exe = dir.path().join("shelling-unicorns.exe");
+        let v010 = Version {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        };
+        let v011 = Version {
+            major: 0,
+            minor: 1,
+            patch: 1,
+        };
+        let _old_trial = hold_trial(&exe, v010).expect("verrou").expect("libre");
+        assert!(trial_alive(&exe, v010));
+        assert!(!trial_alive(&exe, v011));
     }
 
     #[test]

@@ -44,9 +44,13 @@ pub fn self_replace_swap(staged: &Path, _exe: &Path) -> Result<(), UpdateError> 
     self_replace::self_replace(staged).map_err(install_error)
 }
 
-/// `exe` est-il l'exécutable en cours ? Refusé sinon, et quand
-/// `current_exe()` ne se résout plus (sous Linux, `/proc/self/exe` finit
-/// par « (deleted) » une fois le fichier remplacé).
+/// `exe` est-il le chemin de l'exécutable en cours ? `self_replace` relit
+/// `current_exe()` et ignore `exe` : on refuse s'ils diffèrent. Sous
+/// Linux, `current_exe()` ne se résout plus une fois le fichier remplacé
+/// (« (deleted) ») : refusé aussi. Sous Windows, `current_exe()` rend le
+/// chemin de lancement, qui reste valable même si une autre fenêtre a déjà
+/// remplacé le fichier : la vérification porte sur le chemin, pas sur le
+/// contenu du fichier.
 pub fn is_running_exe(exe: &Path) -> Result<(), UpdateError> {
     let running = std::env::current_exe()
         .and_then(std::fs::canonicalize)
@@ -85,10 +89,21 @@ pub fn lock_path(exe: &Path) -> PathBuf {
     beside(exe, ".update-lock")
 }
 
-/// Le verrou tenu par le processus d'un essai, toute sa vie : un autre
-/// lancement sait ainsi qu'il n'a pas planté.
-pub fn trial_path(exe: &Path) -> PathBuf {
-    beside(exe, ".update-trial")
+/// Le verrou tenu par le processus de l'essai de `version`, jusqu'à la
+/// fin de l'essai : un autre lancement sait ainsi qu'il n'a pas planté.
+/// Propre à la version : une fenêtre d'un essai passé ne compte pas.
+pub fn trial_path(exe: &Path, version: domain::update::Version) -> PathBuf {
+    beside(exe, &format!(".update-trial-{version}"))
+}
+
+/// Une vraie erreur de verrou (pas « déjà tenu ») : journalisée en erreur,
+/// une fois par processus.
+pub(crate) fn report_lock_error(path: &Path, e: &std::io::Error) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if !REPORTED.swap(true, Ordering::Relaxed) {
+        log::error!("mises à jour : verrou {} impossible : {e}", path.display());
+    }
 }
 
 /// Un verrou du système sur un fichier, rendu par le système à la
@@ -120,7 +135,10 @@ pub fn take_lock(path: &Path) -> Result<FileLock, UpdateError> {
         Ok(None) => Err(UpdateError::Install(
             "une autre fenêtre installe déjà".into(),
         )),
-        Err(e) => Err(install_error(e)),
+        Err(e) => {
+            report_lock_error(path, &e);
+            Err(install_error(e))
+        }
     }
 }
 
@@ -248,6 +266,9 @@ pub fn replace_binary_with(
     let dir = exe
         .parent()
         .ok_or_else(|| install_error("dossier de l'application introuvable"))?;
+    // Les fichiers de transit oubliés (plantage pendant un remplacement) :
+    // l'appelant tient le verrou du remplacement.
+    clean_old_staging(dir, STAGING_MAX_AGE);
     let mut file = tempfile::Builder::new()
         .prefix(STAGING_PREFIX)
         .tempfile_in(dir)
@@ -345,6 +366,9 @@ pub struct MsiJob<'a> {
     pub sha256: &'a str,
     pub exe: &'a Path,
     pub version: &'a str,
+    /// Le dossier temporaire de l'app (`std::env::temp_dir()`) : les
+    /// marques y sont écrites.
+    pub temp: &'a Path,
     /// Rouvrir l'app après (« Redémarrer maintenant »), quelle que soit
     /// l'issue de l'installation.
     pub relaunch: bool,
@@ -386,16 +410,20 @@ pub(crate) fn detached(cmd: &mut std::process::Command) {
 }
 
 /// Le PowerShell qui installe le `.msi` :
-/// 1. il attend que toutes les fenêtres de l'app (même chemin, même
-///    session) soient fermées : sinon le MSI remplacerait un exe ouvert, et
-///    le Restart Manager pourrait fermer les autres fenêtres et leurs
-///    shells ;
-/// 2. un seul script à la fois par version (mutex de la session), et pas
-///    de second `msiexec` (ni de seconde demande UAC) dans les 10 minutes
-///    qui suivent une tentative : plusieurs fenêtres posent chacune leur
-///    `.msi`, un seul s'installe ;
-/// 3. le SHA-256 du `.msi` est revérifié juste avant `msiexec` (le fichier
-///    a attendu dans un dossier où l'utilisateur écrit) : faux, rien ne
+/// 1. il attend que toutes les fenêtres de l'app de la session soient
+///    fermées (même chemin, ou chemin illisible : une fenêtre élevée vue
+///    d'un script qui ne l'est pas) : sinon le MSI remplacerait un exe
+///    ouvert, et le Restart Manager pourrait fermer les autres fenêtres et
+///    leurs shells ; il attend encore une fois le mutex pris ;
+/// 2. un seul script à la fois par version (mutex de la session, abandonné
+///    compris), et pas de second `msiexec` (ni de seconde demande UAC) dans
+///    les 10 minutes qui suivent une tentative (marque dans le dossier
+///    temporaire de l'app, touchée avant et après `msiexec`) : plusieurs
+///    fenêtres posent chacune leur `.msi`, un seul s'installe ;
+/// 3. le `.msi` est ouvert sans partage en écriture ni effacement, haché
+///    depuis ce flux, et gardé ouvert pendant `msiexec` : le fichier a
+///    attendu dans un dossier où l'utilisateur écrit, il ne peut plus être
+///    échangé entre la vérification et l'installation. Faux : rien ne
 ///    s'installe ;
 /// 4. `msiexec` par son chemin complet, `/passive` (barre de progression,
 ///    demande UAC ; `/quiet` échouerait sans élévation) ;
@@ -416,23 +444,32 @@ pub fn msi_script(job: &MsiJob<'_>) -> String {
     format!(
         "$exe = {exe}\n\
          $msi = {msi}\n\
+         $temp = {temp}\n\
          $session = (Get-Process -Id $PID).SessionId\n\
-         while (Get-Process -Name {process} -ErrorAction SilentlyContinue | Where-Object {{ $_.SessionId -eq $session -and $_.Path -eq $exe }}) {{ Start-Sleep -Seconds 2 }}\n\
+         function Wait-Windows {{ while (Get-Process -Name {process} -ErrorAction SilentlyContinue | Where-Object {{ $_.SessionId -eq $session -and ($null -eq $_.Path -or $_.Path -eq $exe) }}) {{ Start-Sleep -Seconds 2 }} }}\n\
+         Wait-Windows\n\
          $mutex = New-Object System.Threading.Mutex($false, {mutex})\n\
-         [void]$mutex.WaitOne()\n\
+         try {{ [void]$mutex.WaitOne() }} catch [System.Threading.AbandonedMutexException] {{ }}\n\
          try {{\n\
-         $tried = Join-Path $env:TEMP {tried}\n\
+         Wait-Windows\n\
+         $tried = Join-Path $temp {tried}\n\
          $recent = (Test-Path -LiteralPath $tried) -and ((Get-Item -LiteralPath $tried).LastWriteTime -gt (Get-Date).AddMinutes(-10))\n\
-         $hash = (Get-FileHash -LiteralPath $msi -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash\n\
+         $stream = $null\n\
+         try {{\n\
+         $stream = [IO.File]::Open($msi, 'Open', 'Read', 'Read')\n\
+         $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)).Replace('-', '')\n\
          if (-not $recent -and $hash -eq {sha256}) {{\n\
          New-Item -ItemType File -Force -Path $tried | Out-Null\n\
          $p = Start-Process -FilePath \"$env:SystemRoot\\System32\\msiexec.exe\" -ArgumentList '/i',('\"' + $msi + '\"'),'/passive' -Wait -PassThru\n\
+         New-Item -ItemType File -Force -Path $tried | Out-Null\n\
          }}\n\
+         }} catch {{ }} finally {{ if ($null -ne $stream) {{ $stream.Dispose() }} }}\n\
          }} finally {{ $mutex.ReleaseMutex() }}\n\
          Remove-Item -LiteralPath (Split-Path -LiteralPath $msi) -Recurse -Force -ErrorAction SilentlyContinue\n\
          {relaunch}",
         exe = literal(job.exe),
         msi = literal(job.msi),
+        temp = literal(job.temp),
         process = quote(&process),
         mutex = quote(&format!("Local\\{STAGING_PREFIX}-{}", job.version)),
         tried = quote(&format!("{STAGING_PREFIX}-{}.tried", job.version)),
@@ -584,6 +621,7 @@ pub(crate) mod tests {
             sha256: SHA,
             exe: Path::new(EXE),
             version: "0.1.1",
+            temp: Path::new(r"C:\Users\a\AppData\Local\Temp"),
             relaunch,
         })
     }
@@ -621,24 +659,70 @@ pub(crate) mod tests {
             script.contains("Get-Process -Name 'shelling-unicorns'"),
             "{script}"
         );
+        // Une fenêtre élevée, vue d'un script qui ne l'est pas, n'a pas de
+        // chemin : elle compte aussi.
         assert!(
-            script.contains("$_.SessionId -eq $session -and $_.Path -eq $exe"),
+            script.contains(
+                "$_.SessionId -eq $session -and ($null -eq $_.Path -or $_.Path -eq $exe)"
+            ),
             "{script}"
         );
     }
 
     #[test]
-    fn le_script_reverifie_le_sha256_juste_avant_msiexec() {
+    fn le_script_attend_encore_les_fenetres_une_fois_le_mutex_pris() {
         let script = job(false);
-        let hash = script.find("Get-FileHash -LiteralPath $msi -Algorithm SHA256");
-        let check = script.find("$hash -eq 'ab12cd'");
-        let msiexec = script.find(r#""$env:SystemRoot\System32\msiexec.exe""#);
+        let first = script.find("Wait-Windows\n");
+        let mutex = script.find("$mutex.WaitOne()");
+        let again = script.rfind("Wait-Windows\n");
+        assert!(first.is_some() && mutex.is_some(), "{script}");
+        assert!(first < mutex && mutex < again, "{script}");
         assert!(
-            hash.is_some() && check.is_some() && msiexec.is_some(),
+            script.contains("catch [System.Threading.AbandonedMutexException]"),
             "{script}"
         );
-        assert!(hash < check && check < msiexec, "{script}");
+    }
+
+    /// Le `.msi` est ouvert sans partage en écriture ni effacement, haché
+    /// depuis ce flux, et gardé ouvert pendant `msiexec` : il ne peut pas
+    /// être échangé entre la vérification et l'installation.
+    #[test]
+    fn le_msi_reste_verrouille_de_la_verification_a_l_installation() {
+        let script = job(false);
+        let at = |needle: &str| {
+            script
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} absent : {script}"))
+        };
+        let open = at("[IO.File]::Open($msi, 'Open', 'Read', 'Read')");
+        let hash = at("ComputeHash($stream)");
+        let check = at("$hash -eq 'ab12cd'");
+        let msiexec = at(r#""$env:SystemRoot\System32\msiexec.exe""#);
+        let close = at("$stream.Dispose()");
+        assert!(open < hash && hash < check && check < msiexec && msiexec < close);
+        assert!(!script.contains("Get-FileHash"), "{script}");
         assert!(script.contains("'/passive'"), "{script}");
+    }
+
+    #[test]
+    fn les_marques_sont_dans_le_dossier_temporaire_de_l_app_et_touchees_apres() {
+        let script = job(false);
+        assert!(
+            script.contains(r"$temp = 'C:\Users\a\AppData\Local\Temp'"),
+            "{script}"
+        );
+        assert!(!script.contains("$env:TEMP"), "{script}");
+        assert_eq!(
+            script
+                .matches("New-Item -ItemType File -Force -Path $tried")
+                .count(),
+            2
+        );
+        let msiexec = script.find("msiexec.exe").unwrap_or(0);
+        let touched = script
+            .rfind("New-Item -ItemType File -Force -Path $tried")
+            .unwrap_or(0);
+        assert!(msiexec < touched, "{script}");
     }
 
     #[test]
@@ -685,8 +769,15 @@ pub(crate) mod tests {
             PathBuf::from("/opt/su/shelling-unicorns.update-lock")
         );
         assert_eq!(
-            trial_path(exe),
-            PathBuf::from("/opt/su/shelling-unicorns.update-trial")
+            trial_path(
+                exe,
+                domain::update::Version {
+                    major: 0,
+                    minor: 1,
+                    patch: 1
+                }
+            ),
+            PathBuf::from("/opt/su/shelling-unicorns.update-trial-0.1.1")
         );
     }
 
@@ -728,6 +819,24 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(&exe).expect("exe"), b"0.2.1");
         assert_eq!(std::fs::read(old_path(&exe)).expect("old"), b"0.1.0");
         assert_eq!(names(dir.path()).len(), 2, "pas de fichier de transit");
+    }
+
+    /// Un fichier de transit oublié (plantage pendant un remplacement)
+    /// depuis plus d'un jour est effacé au remplacement suivant.
+    #[test]
+    fn le_remplacement_efface_les_fichiers_de_transit_oublies() {
+        let dir = tempfile::tempdir().expect("dossier");
+        let exe = fake_exe(dir.path());
+        let orphan = dir.path().join(format!("{STAGING_PREFIX}abcd"));
+        let file = File::create(&orphan).expect("orphelin");
+        file.set_modified(SystemTime::now() - Duration::from_secs(2 * 24 * 3_600))
+            .expect("date");
+        drop(file);
+        let recent = dir.path().join(format!("{STAGING_PREFIX}efgh"));
+        std::fs::write(&recent, b"").expect("récent");
+        replace_binary_with(b"nouvelle", &exe, false, rename_swap, any_exe).expect("remplacé");
+        assert!(!orphan.exists(), "orphelin effacé");
+        assert!(recent.exists(), "récent gardé");
     }
 
     #[test]

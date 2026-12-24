@@ -159,15 +159,16 @@ fn main() -> anyhow::Result<()> {
     // qui ouvre une fenêtre (pas pour --help, --version, ni une erreur
     // d'usage, sortis plus haut).
     let trial = exe.clone().zip(current);
-    // Tenu jusqu'à la sortie : l'essai de cette version vit.
-    let mut _trial_lock = None;
+    // Tenu jusqu'à la fin de l'essai (première image ou fenêtre montrée) :
+    // l'essai de cette version vit.
+    let mut trial_lock = None;
     if let Some((exe, current)) = &trial {
         let (next, lock) = guard::launch_guard(exe, *current, now(), &restore_previous);
         if next == guard::Guarded::Relaunch {
             relaunch(exe);
             return Ok(());
         }
-        _trial_lock = lock;
+        trial_lock = lock;
     }
     if let Some(profile) = &command {
         // Le programme seul en info : les arguments peuvent être privés.
@@ -217,7 +218,11 @@ fn main() -> anyhow::Result<()> {
         None => (None, None),
     };
     let on_first_frame = trial.clone().map(|(exe, current)| {
-        Box::new(move || guard::first_frame(&exe, current)) as Box<dyn FnOnce() + Send>
+        Box::new(move || {
+            guard::first_frame(&exe, current);
+            // L'essai est fini : son verrou est rendu.
+            drop(trial_lock);
+        }) as Box<dyn FnOnce() + Send>
     });
     let services = presentation::Services {
         sessions: Box::new(LocalSessionFactory::new(config.scrollback)),
