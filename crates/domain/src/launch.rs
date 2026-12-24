@@ -1,13 +1,20 @@
-//! La ligne de commande : rien, ou un programme à lancer à la place du shell.
+//! La ligne de commande : rien, un dossier de départ (`-d`), ou un programme
+//! à lancer à la place du shell (`-e`).
+
+use std::path::PathBuf;
 
 use crate::profile::Profile;
 
 /// Ce que demande la ligne de commande.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Launch {
-    /// Le shell de la configuration (ou du système).
-    Shell,
-    /// `-e programme args…`
+    /// Le shell de la configuration (ou du système), dans le dossier de
+    /// `-d` s'il est donné.
+    Shell {
+        cwd: Option<PathBuf>,
+    },
+    /// `[-d dossier] -e programme args…` : le dossier de `-d`, s'il est
+    /// donné, est déjà dans `cwd` du profil.
     Command(Profile),
     Help,
     Version,
@@ -18,6 +25,8 @@ pub enum Launch {
 pub enum LaunchError {
     #[error("-e attend un programme")]
     MissingProgram,
+    #[error("-d attend un dossier")]
+    MissingDirectory,
     #[error("argument inconnu : {0}")]
     Unknown(String),
     /// Un argument qui n'est pas de l'Unicode valide (montré avec des
@@ -29,38 +38,60 @@ pub enum LaunchError {
 /// L'usage, pour `--help` et les erreurs.
 pub const USAGE: &str = "\
 Usage : shelling-unicorns [options]
-        shelling-unicorns -e <programme> [arguments…]
+        shelling-unicorns [-d <dossier>] -e <programme> [arguments…]
 
 Options :
+  -d, --working-directory <dossier>
+                   dossier de départ (du shell ou du programme de -e)
   -e, --command <programme> [arguments…]
                    lance ce programme à la place du shell (tout ce qui
                    suit lui est passé tel quel)
   -h, --help       cette aide
   -V, --version    la version";
 
-/// Lit les arguments, sans le nom du binaire.
+/// Lit les arguments, sans le nom du binaire. Les options sont lues
+/// jusqu'à `-e` : tout ce qui suit le programme lui appartient.
 pub fn parse_args<I, S>(args: I) -> Result<Launch, LaunchError>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
     let mut args = args.into_iter().map(Into::into);
-    let Some(first) = args.next() else {
-        return Ok(Launch::Shell);
-    };
-    match first.as_str() {
-        "-h" | "--help" => Ok(Launch::Help),
-        "-V" | "--version" => Ok(Launch::Version),
-        "-e" | "--command" => {
-            let program = args
-                .next()
-                .filter(|program| !program.trim().is_empty())
-                .ok_or(LaunchError::MissingProgram)?;
-            let mut profile = Profile::new(file_name(&program), program);
-            profile.args = args.collect();
-            Ok(Launch::Command(profile))
+    let mut cwd = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Launch::Help),
+            "-V" | "--version" => return Ok(Launch::Version),
+            "-d" | "--working-directory" => {
+                let dir = args
+                    .next()
+                    .filter(|dir| !dir.trim().is_empty())
+                    .ok_or(LaunchError::MissingDirectory)?;
+                // Le dernier `-d` l'emporte.
+                cwd = Some(PathBuf::from(repair_quoted_dir(&dir)));
+            }
+            "-e" | "--command" => {
+                let program = args
+                    .next()
+                    .filter(|program| !program.trim().is_empty())
+                    .ok_or(LaunchError::MissingProgram)?;
+                let mut profile = Profile::new(file_name(&program), program);
+                profile.args = args.collect();
+                profile.cwd = cwd;
+                return Ok(Launch::Command(profile));
+            }
+            _ => return Err(LaunchError::Unknown(arg)),
         }
-        _ => Err(LaunchError::Unknown(first)),
+    }
+    Ok(Launch::Shell { cwd })
+}
+
+/// `"C:\"` passé par l'explorateur arrive en `C:"` (le `\` a échappé le
+/// guillemet) : un `"` final redevient `\`. Aucun chemin Windows n'en contient.
+fn repair_quoted_dir(dir: &str) -> String {
+    match dir.strip_suffix('"') {
+        Some(head) => format!("{head}\\"),
+        None => dir.to_string(),
     }
 }
 
@@ -79,6 +110,7 @@ fn file_name(program: &str) -> String {
 mod tests {
     use super::*;
     use rstest::rstest;
+    use std::path::PathBuf;
 
     fn parse(args: &[&str]) -> Result<Launch, LaunchError> {
         parse_args(args.iter().copied())
@@ -86,7 +118,84 @@ mod tests {
 
     #[test]
     fn sans_argument_le_shell() {
-        assert_eq!(parse(&[]), Ok(Launch::Shell));
+        assert_eq!(parse(&[]), Ok(Launch::Shell { cwd: None }));
+    }
+
+    #[rstest]
+    #[case::court(&["-d", r"C:\src"], r"C:\src")]
+    #[case::long(&["--working-directory", "/home/a/src"], "/home/a/src")]
+    #[case::espaces(&["-d", r"C:\Mes documents"], r"C:\Mes documents")]
+    fn d_donne_le_dossier_du_shell(#[case] args: &[&str], #[case] dir: &str) {
+        assert_eq!(
+            parse(args),
+            Ok(Launch::Shell {
+                cwd: Some(PathBuf::from(dir))
+            })
+        );
+    }
+
+    #[test]
+    fn d_puis_e_lance_le_programme_dans_le_dossier() {
+        let Ok(Launch::Command(p)) = parse(&["-d", "/tmp", "-e", "htop", "-d"]) else {
+            panic!("commande attendue")
+        };
+        assert_eq!(p.program, "htop");
+        assert_eq!(p.args, vec!["-d"]);
+        assert_eq!(p.cwd, Some(PathBuf::from("/tmp")));
+    }
+
+    #[test]
+    fn e_sans_d_laisse_le_dossier_a_l_app() {
+        let Ok(Launch::Command(p)) = parse(&["-e", "htop"]) else {
+            panic!("commande attendue")
+        };
+        assert_eq!(p.cwd, None);
+    }
+
+    #[test]
+    fn le_dernier_d_l_emporte() {
+        assert_eq!(
+            parse(&["-d", "/a", "-d", "/b"]),
+            Ok(Launch::Shell {
+                cwd: Some(PathBuf::from("/b"))
+            })
+        );
+    }
+
+    #[rstest]
+    #[case::seul(&["-d"])]
+    #[case::long_seul(&["--working-directory"])]
+    #[case::vide(&["-d", ""])]
+    #[case::blanc(&["-d", "  "])]
+    fn d_sans_dossier_est_une_erreur(#[case] args: &[&str]) {
+        assert_eq!(parse(args), Err(LaunchError::MissingDirectory));
+    }
+
+    #[rstest]
+    #[case::racine("C:\"", r"C:\")]
+    #[case::sous_dossier_normal(r"C:\src", r"C:\src")]
+    fn la_racine_venue_de_l_explorateur_est_reparee(#[case] raw: &str, #[case] dir: &str) {
+        assert_eq!(
+            parse(&["-d", raw]),
+            Ok(Launch::Shell {
+                cwd: Some(PathBuf::from(dir))
+            })
+        );
+    }
+
+    #[rstest]
+    #[case::aide_apres_d(&["-d", "/a", "--help"], Launch::Help)]
+    #[case::version_apres_d(&["-d", "/a", "-V"], Launch::Version)]
+    fn aide_et_version_partout_avant_e(#[case] args: &[&str], #[case] expected: Launch) {
+        assert_eq!(parse(args), Ok(expected));
+    }
+
+    #[test]
+    fn d_sans_dossier_se_dit() {
+        assert_eq!(
+            LaunchError::MissingDirectory.to_string(),
+            "-d attend un dossier"
+        );
     }
 
     #[rstest]

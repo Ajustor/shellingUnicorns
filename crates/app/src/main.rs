@@ -4,6 +4,7 @@
 // Pas de console noire derrière la fenêtre sous Windows, en release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use application::use_cases::load_config::LoadConfig;
@@ -50,6 +51,13 @@ fn args() -> Result<Vec<String>, LaunchError> {
         .collect()
 }
 
+/// Un dossier de `-d` relatif est résolu contre le dossier courant ; s'il
+/// ne peut pas l'être, il est gardé tel quel (la session dira qu'il
+/// n'existe pas).
+fn absolute_dir(dir: PathBuf) -> PathBuf {
+    std::path::absolute(&dir).unwrap_or(dir)
+}
+
 fn main() -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
@@ -58,11 +66,20 @@ fn main() -> anyhow::Result<()> {
     // La ligne de commande, la journalisation prête (une erreur y est
     // aussi écrite : en release sous Windows, pas de console).
     let command = match args().and_then(parse_args) {
-        Ok(Launch::Shell) => None,
+        Ok(Launch::Shell { cwd }) => {
+            // Branché jusqu'à la session à la tâche suivante.
+            let start_dir = cwd.map(absolute_dir);
+            log::debug!("dossier de départ demandé : {start_dir:?}");
+            None
+        }
         Ok(Launch::Command(mut profile)) => {
-            // Lancé depuis un terminal : le programme part du dossier
-            // courant, pas du dossier personnel.
-            profile.cwd = std::env::current_dir().ok();
+            // Le dossier de `-d`, rendu absolu ; sinon, lancé depuis un
+            // terminal, le programme part du dossier courant, pas du
+            // dossier personnel.
+            profile.cwd = match profile.cwd.take() {
+                Some(dir) => Some(absolute_dir(dir)),
+                None => std::env::current_dir().ok(),
+            };
             Some(profile)
         }
         Ok(Launch::Help) => {
