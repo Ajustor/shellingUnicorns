@@ -30,7 +30,13 @@ pub type Restore<'a> = &'a dyn Fn(&Path, &Path) -> Result<(), UpdateError>;
 pub fn launch_guard(exe: &Path, current: Version, now: u64, restore: Restore<'_>) -> Guarded {
     let state = UpdateState::for_exe(exe);
     let old = old_path(exe);
-    match on_launch(state.read(), current, old.is_file(), now) {
+    let trial = state.read();
+    if trial.is_none() && state.path().exists() {
+        // Illisible (déjà journalisé) : oublié, plutôt que relu à chaque
+        // lancement.
+        state.clear();
+    }
+    match on_launch(trial, current, old.is_file(), now) {
         LaunchStep::Nothing => Guarded::Continue,
         LaunchStep::MarkStarted(v) => {
             if let Err(e) = state.write(Trial::Started(v, now)) {
@@ -185,6 +191,14 @@ mod tests {
         // touche à rien.
         first_frame(&c.exe, V);
         assert_eq!(state_of(&c.exe).as_deref(), Some("rolled-back 0.2.0"));
+    }
+
+    #[test]
+    fn un_etat_illisible_est_oublie() {
+        let c = copy(Some(""), true);
+        assert_eq!(launch_guard(&c.exe, V, T, &never), Guarded::Continue);
+        assert_eq!(state_of(&c.exe), None);
+        assert!(old_path(&c.exe).exists());
     }
 
     #[test]

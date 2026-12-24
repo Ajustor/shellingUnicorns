@@ -88,6 +88,23 @@ fn read_capped(mut reader: impl Read, max: u64, what: &str) -> Result<Vec<u8>, U
     Ok(bytes)
 }
 
+/// Tenu pendant le remplacement de l'exécutable ; l'app l'attend avant de
+/// sortir, pour ne jamais couper un remplacement en cours (sous Windows,
+/// l'exécutable est absent un instant).
+#[derive(Debug, Clone, Default)]
+pub struct InstallGate(Arc<Mutex<()>>);
+
+impl InstallGate {
+    fn hold(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Attend la fin d'un remplacement en cours (à la sortie de l'app).
+    pub fn wait(&self) {
+        drop(self.hold());
+    }
+}
+
 /// Le `.msi` à lancer quand l'app se ferme, partagé avec l'app.
 #[derive(Debug, Clone, Default)]
 pub struct PendingMsi(Arc<Mutex<Option<StagedMsi>>>);
@@ -134,6 +151,7 @@ pub struct PagesUpdates {
     exe: PathBuf,
     state: UpdateState,
     pending: PendingMsi,
+    gate: InstallGate,
     public_key: String,
     max_asset_bytes: u64,
     fetch: Box<dyn Fetch>,
@@ -147,9 +165,10 @@ pub struct PagesUpdates {
 impl PagesUpdates {
     /// `current` : la version de ce binaire ; `exe` : son chemin, capturé
     /// une fois au lancement. La clé publique est celle du binaire.
-    pub fn new(current: Version, exe: PathBuf, pending: PendingMsi) -> Self {
+    /// `gate` est tenu pendant le remplacement.
+    pub fn new(current: Version, exe: PathBuf, pending: PendingMsi, gate: InstallGate) -> Self {
         let kind = install_kind(&exe);
-        Self::with_parts(
+        let mut updates = Self::with_parts(
             current,
             exe,
             pending,
@@ -159,7 +178,9 @@ impl PagesUpdates {
                 user_agent: format!("shellingUnicorns/{current}"),
             }),
             install::self_replace_swap,
-        )
+        );
+        updates.gate = gate;
+        updates
     }
 
     fn with_parts(
@@ -179,6 +200,7 @@ impl PagesUpdates {
             state: UpdateState::for_exe(&exe),
             exe,
             pending,
+            gate: InstallGate::default(),
             public_key: public_key.to_string(),
             max_asset_bytes: MAX_ASSET_BYTES,
             fetch,
@@ -193,6 +215,8 @@ impl PagesUpdates {
     }
 
     fn replace(&self, version: Version, bytes: &[u8]) -> Result<Applied, UpdateError> {
+        // La sortie de l'app attend la fin du remplacement et de l'état.
+        let _gate = self.gate.hold();
         let _lock = take_lock(&install::lock_path(&self.exe))?;
         if !may_replace(self.state.read(), version) {
             log::info!("mises à jour : {version} déjà installée par une autre fenêtre");

@@ -90,8 +90,14 @@ fn relaunch(exe: &Path) {
 /// en attente s'installe (relancé seulement après « Redémarrer
 /// maintenant ») ; sinon un redémarrage relance l'exécutable, déjà
 /// remplacé au même chemin.
-fn finish(exit: Exit, pending: Option<&infrastructure::update::PendingMsi>, exe: Option<&Path>) {
+fn finish(exit: Exit, control: Option<&updates::UpdateControl>, exe: Option<&Path>) {
     let restart = exit == Exit::Restart;
+    // Un remplacement en cours n'est jamais coupé (l'exécutable peut être
+    // absent un instant).
+    if let Some(control) = control {
+        control.gate.wait();
+    }
+    let pending = control.map(|c| &c.pending);
     match pending {
         Some(pending) if pending.is_waiting() => pending.run_on_quit(restart),
         _ => {
@@ -235,7 +241,7 @@ fn main() -> anyhow::Result<()> {
     let result = presentation::run(services);
     finish(
         result.as_ref().map_or(Exit::Closed, |exit| *exit),
-        control.as_ref().map(|c| &c.pending),
+        control.as_ref(),
         exe.as_deref(),
     );
     result?;

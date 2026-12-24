@@ -87,7 +87,7 @@ $wanted = 'close_on_exit = "always"'
 if (Test-Path $config) {
     # Un config.toml d'un autre usage n'est jamais écrasé (la ligne
     # `updates` mise à part).
-    $body = (Get-Content -Encoding utf8 $config) -notmatch '^\s*updates\s*='
+    $body = @(Get-Content -Encoding utf8 $config) -notmatch '^\s*updates\s*='
     if (($body -join "`n").Trim() -ne $wanted) {
         throw "Refusé : $config existe déjà avec un autre contenu (choisir un autre -Dir)."
     }

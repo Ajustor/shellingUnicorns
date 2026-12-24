@@ -14,7 +14,7 @@ use application::ports::Applied;
 use application::use_cases::check_for_update::{CheckForUpdate, UpdateOutcome};
 use domain::update::{effective_policy, should_check, UpdatePolicy, Version};
 use infrastructure::update::state::UpdateState;
-use infrastructure::update::{manifest, PagesUpdates, PendingMsi, SITE_URL};
+use infrastructure::update::{manifest, InstallGate, PagesUpdates, PendingMsi, SITE_URL};
 use presentation::update_news::UpdateNews;
 use presentation::{UpdateLink, Waker};
 
@@ -23,17 +23,34 @@ const FIRST_CHECK_DELAY: Duration = Duration::from_secs(20);
 /// Le fil se réveille à ce rythme pour voir si une vérification est due.
 const NAP: Duration = Duration::from_secs(60);
 
-/// Partagé avec la fenêtre (politique) et la fin du programme (MSI).
+/// Partagé avec la fenêtre (politique) et la fin du programme (MSI,
+/// remplacement en cours).
 #[derive(Clone)]
 pub struct UpdateControl {
-    policy: Arc<Mutex<UpdatePolicy>>,
+    /// La politique de config.toml (relue à chaud).
+    configured: Arc<Mutex<UpdatePolicy>>,
+    state: UpdateState,
+    current: Version,
     pub pending: PendingMsi,
+    /// Tenu pendant un remplacement : la sortie l'attend.
+    pub gate: InstallGate,
 }
 
 impl UpdateControl {
+    /// La politique appliquée à cette vérification : relue dans l'état à
+    /// chaque fois (une autre fenêtre a pu revenir en arrière depuis).
     fn policy(&self) -> UpdatePolicy {
-        *self.policy.lock().unwrap_or_else(PoisonError::into_inner)
+        let configured = *self
+            .configured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        policy_now(configured, &self.state, self.current)
     }
+}
+
+/// `configured` corrigée par l'état de l'essai lu maintenant.
+fn policy_now(configured: UpdatePolicy, state: &UpdateState, current: Version) -> UpdatePolicy {
+    effective_policy(configured, state.read(), current)
 }
 
 /// Ce que la fenêtre apprend d'une vérification (rien : rien à dire).
@@ -65,21 +82,18 @@ pub fn start(
         return None;
     }
     let control = UpdateControl {
-        policy: Arc::new(Mutex::new(effective_policy(
-            configured,
-            state.read(),
-            current,
-        ))),
+        configured: Arc::new(Mutex::new(configured)),
+        state,
+        current,
         pending: PendingMsi::default(),
+        gate: InstallGate::default(),
     };
     let (news_tx, news_rx) = std::sync::mpsc::channel();
     let waker: Waker = Arc::new(OnceLock::new());
     let set_policy = {
-        let policy = Arc::clone(&control.policy);
-        let state = state.clone();
+        let policy = Arc::clone(&control.configured);
         Box::new(move |configured: UpdatePolicy| {
-            let effective = effective_policy(configured, state.read(), current);
-            *policy.lock().unwrap_or_else(PoisonError::into_inner) = effective;
+            *policy.lock().unwrap_or_else(PoisonError::into_inner) = configured;
         })
     };
     let link = UpdateLink {
@@ -111,7 +125,8 @@ fn run(
     news: &Sender<UpdateNews>,
     waker: &Waker,
 ) {
-    let mut updates = PagesUpdates::new(current, exe, control.pending.clone());
+    let mut updates =
+        PagesUpdates::new(current, exe, control.pending.clone(), control.gate.clone());
     thread::sleep(FIRST_CHECK_DELAY);
     let mut last: Option<u64> = None;
     loop {
@@ -189,6 +204,34 @@ mod tests {
         #[case] expected: Option<UpdateNews>,
     ) {
         assert_eq!(news_of(&outcome), expected);
+    }
+
+    #[test]
+    fn la_politique_suit_un_retour_fait_par_une_autre_fenetre() {
+        let dir = tempfile::tempdir().expect("dossier");
+        let exe = dir.path().join("shelling-unicorns.exe");
+        let state = UpdateState::for_exe(&exe);
+        let v010 = Version {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        };
+        assert_eq!(
+            policy_now(UpdatePolicy::Automatic, &state, v010),
+            UpdatePolicy::Automatic
+        );
+        // Une autre fenêtre (0.1.1) a planté puis est revenue en 0.1.0.
+        state
+            .write(domain::update::Trial::RolledBack(V))
+            .expect("écrit");
+        assert_eq!(
+            policy_now(UpdatePolicy::Automatic, &state, v010),
+            UpdatePolicy::NotifyOnly
+        );
+        assert_eq!(
+            policy_now(UpdatePolicy::Off, &state, v010),
+            UpdatePolicy::Off
+        );
     }
 
     /// Le binaire porte le bouche-trou : aucun fil, aucune requête.

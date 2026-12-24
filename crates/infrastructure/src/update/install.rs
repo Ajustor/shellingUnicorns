@@ -172,7 +172,9 @@ pub fn stage_msi(name: &str, bytes: &[u8], parent: Option<&Path>) -> Result<Path
 
 /// Remplace `exe` par `bytes` : écrits d'abord à côté (même disque), puis
 /// `exe` copié en `<exe>.old`, puis l'échange. Si l'échange échoue, la
-/// copie `.old` est retirée : rien n'a changé.
+/// copie `.old` est retirée (rien n'a changé) ; si l'échange a laissé
+/// `exe` absent (sous Windows, `self_replace` déplace l'exécutable avant
+/// de copier le nouveau), `.old` est remis à sa place.
 pub fn replace_binary_with(bytes: &[u8], exe: &Path, swap: Swap) -> Result<(), UpdateError> {
     use std::io::Write;
 
@@ -197,8 +199,16 @@ pub fn replace_binary_with(bytes: &[u8], exe: &Path, swap: Swap) -> Result<(), U
     // Permissions comprises sous Unix.
     std::fs::copy(exe, &old).map_err(install_error)?;
     if let Err(e) = swap(&staged, exe) {
-        if let Err(removed) = std::fs::remove_file(&old) {
-            log::warn!("mises à jour : {} non retiré : {removed}", old.display());
+        if exe.exists() {
+            if let Err(removed) = std::fs::remove_file(&old) {
+                log::warn!("mises à jour : {} non retiré : {removed}", old.display());
+            }
+        } else if let Err(restored) = std::fs::rename(&old, exe) {
+            log::error!(
+                "mises à jour : {} absent et {} non remis : {restored}",
+                exe.display(),
+                old.display()
+            );
         }
         return Err(e);
     }
@@ -331,6 +341,13 @@ pub(crate) mod tests {
 
     fn failing_swap(_: &Path, _: &Path) -> Result<(), UpdateError> {
         Err(UpdateError::Install("échange refusé".into()))
+    }
+
+    /// Comme `self_replace` sous Windows qui échouerait après avoir
+    /// déplacé l'exécutable : `exe` n'est plus là.
+    fn swap_failing_after_moving(_: &Path, exe: &Path) -> Result<(), UpdateError> {
+        std::fs::rename(exe, exe.with_extension("deplace")).map_err(install_error)?;
+        Err(UpdateError::Install("copie ratée".into()))
     }
 
     #[test]
@@ -496,6 +513,15 @@ pub(crate) mod tests {
             .map(|e| e.expect("entrée").file_name())
             .collect();
         assert_eq!(names, vec![OsString::from("shelling-unicorns.exe")]);
+    }
+
+    #[test]
+    fn un_echange_qui_laisse_l_exe_absent_le_remet() {
+        let dir = tempfile::tempdir().expect("dossier");
+        let exe = fake_exe(dir.path());
+        assert!(replace_binary_with(b"nouvelle", &exe, swap_failing_after_moving).is_err());
+        assert_eq!(std::fs::read(&exe).expect("exe remis"), b"ancienne");
+        assert!(!old_path(&exe).exists());
     }
 
     #[test]
