@@ -59,6 +59,9 @@ pub struct Services {
     /// Le programme de `-e`, lancé à la place du shell de la
     /// configuration (sans détection des shells).
     pub command: Option<domain::profile::Profile>,
+    /// Le dossier de départ du shell (`-d`, déjà absolu) ; sans effet sur
+    /// `command`, qui porte le sien.
+    pub start_dir: Option<std::path::PathBuf>,
     /// Les problèmes de la configuration lue au démarrage (bandeau).
     pub config_issues: Vec<domain::config::ConfigIssue>,
     /// config.toml et les thèmes : relus quand ils changent.

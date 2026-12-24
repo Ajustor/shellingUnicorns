@@ -27,6 +27,7 @@ fn une_session_en_memoire_de_bout_en_bout() {
     let opened = OpenSession {
         factory: &mut factory,
         detector: &detector,
+        start_dir: None,
     }
     .execute(None, size, notify.clone())
     .expect("la session devait s'ouvrir");

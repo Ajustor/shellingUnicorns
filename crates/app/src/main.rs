@@ -65,13 +65,8 @@ fn main() -> anyhow::Result<()> {
         .init();
     // La ligne de commande, la journalisation prête (une erreur y est
     // aussi écrite : en release sous Windows, pas de console).
-    let command = match args().and_then(parse_args) {
-        Ok(Launch::Shell { cwd }) => {
-            // Branché jusqu'à la session à la tâche suivante.
-            let start_dir = cwd.map(absolute_dir);
-            log::debug!("dossier de départ demandé : {start_dir:?}");
-            None
-        }
+    let (command, start_dir) = match args().and_then(parse_args) {
+        Ok(Launch::Shell { cwd }) => (None, cwd.map(absolute_dir)),
         Ok(Launch::Command(mut profile)) => {
             // Le dossier de `-d`, rendu absolu ; sinon, lancé depuis un
             // terminal, le programme part du dossier courant, pas du
@@ -80,7 +75,7 @@ fn main() -> anyhow::Result<()> {
                 Some(dir) => Some(absolute_dir(dir)),
                 None => std::env::current_dir().ok(),
             };
-            Some(profile)
+            (Some(profile), None)
         }
         Ok(Launch::Help) => {
             println!("{USAGE}");
@@ -103,6 +98,11 @@ fn main() -> anyhow::Result<()> {
         // Le programme seul en info : les arguments peuvent être privés.
         log::info!("commande : {}", profile.program);
         log::debug!("arguments de la commande : {:?}", profile.args);
+        log::debug!("dossier de la commande : {:?}", profile.cwd);
+    }
+    if let Some(dir) = &start_dir {
+        // En debug : un chemin peut être privé.
+        log::debug!("dossier de départ : {}", dir.display());
     }
     // config.toml (dossier de l'OS, ou SHELLING_UNICORNS_CONFIG_DIR pour
     // les essais) : petits fichiers, lus avant la fenêtre.
@@ -140,6 +140,7 @@ fn main() -> anyhow::Result<()> {
         fonts: Box::new(|| std::sync::Arc::new(FontdbFonts::load())),
         config,
         command,
+        start_dir,
         config_issues: loaded.issues,
         config_store,
         opener: Box::new(SystemOpener { platform }),

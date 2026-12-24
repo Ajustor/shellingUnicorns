@@ -585,6 +585,7 @@ impl Running {
             fonts: load_fonts,
             config,
             command,
+            start_dir,
             config_issues,
             config_store,
             opener,
@@ -641,6 +642,7 @@ impl Running {
             Arc::clone(&wake) as Arc<dyn Notify>,
         );
         pane.set_command(command);
+        pane.set_start_dir(start_dir);
         let metrics = rasterizer.metrics();
         pane.set_colors(&config.theme);
         pane.set_default_cursor(config.cursor_style, config.cursor_blink);
