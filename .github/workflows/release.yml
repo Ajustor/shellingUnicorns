@@ -1,0 +1,223 @@
+name: Release
+
+# A `v*` tag builds the three binaries and the MSI, publishes them as a GitHub
+# release and rebuilds the download page (GitHub Pages). Started by hand
+# (Actions › Release › Run workflow), it only builds them: a dry run that
+# publishes nothing. Repris de dictatingUnicorns.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Write access only on the jobs that publish: `release` (contents) and
+# `pages` (pages).
+permissions:
+  contents: read
+
+jobs:
+  verify-version:
+    name: Verify tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compare versions
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          cargo_version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$cargo_version" != "$tag_version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $cargo_version"
+            exit 1
+          fi
+
+      - name: Check CHANGELOG.md entry
+        if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
+        run: |
+          if ! python3 scripts/changelog.py CHANGELOG.md "$GITHUB_REF_NAME" > /dev/null; then
+            echo "::error::CHANGELOG.md has no '## [${GITHUB_REF_NAME#v}]' section"
+            exit 1
+          fi
+
+      # On a dry run too: the placeholder key would make every installed
+      # copy refuse every update.
+      - name: Refuse the placeholder public key
+        run: |
+          if grep -q 'CLE-PUBLIQUE-A-FOURNIR' crates/infrastructure/update-signing-key.pub; then
+            echo "::error::crates/infrastructure/update-signing-key.pub is still the placeholder (see docs/superpowers/plans/2026-12-24-jalon-5-publication.md, task 13)"
+            exit 1
+          fi
+
+      # On a dry run too: a missing secret, or one whose public half is not
+      # crates/infrastructure/update-signing-key.pub, must fail before a
+      # release publishes a manifest every installed copy refuses. The
+      # script signs a probe with the secret and verifies the signature with
+      # the committed public key.
+      - name: Check the update signing key
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          echo '{"version":"0.0.0","notes":"","page_url":"https://example.test/","assets":[]}' > probe.json
+          python3 scripts/sign-manifest.py probe.json crates/infrastructure/update-signing-key.pub
+
+  build:
+    name: Build ${{ matrix.artifact }}
+    needs: verify-version
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            # Built on Ubuntu 22.04 (glibc 2.35): the binary only starts on
+            # systems with a glibc at least as recent as the build machine's.
+            container: ubuntu:22.04
+            binary: shelling-unicorns
+            artifact: shellingUnicorns-linux-x64
+          - os: macos-latest
+            binary: shelling-unicorns
+            artifact: shellingUnicorns-macos-arm64
+          - os: windows-latest
+            binary: shelling-unicorns.exe
+            artifact: shellingUnicorns-windows-x64.exe
+    steps:
+      # The bare ubuntu:22.04 image has no toolchain. aws-lc-sys builds C
+      # (cc, cmake, clang, perl); winit loads X11, Wayland and xkbcommon at
+      # run time (dlopen), and arboard X11 too: no -dev package to link.
+      - name: Prepare the Linux build container
+        if: matrix.container
+        timeout-minutes: 10
+        run: |
+          apt-get -o Acquire::Retries=5 update
+          DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            git curl ca-certificates build-essential pkg-config file cmake clang perl
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release${{ matrix.container && '-jammy' || '' }}
+
+      - name: Build release binary
+        run: cargo build --release -p app
+
+      # Which glibc the Linux binary asks for: it must stay at 2.35 or below.
+      - name: Check glibc requirement (Linux)
+        if: matrix.container
+        shell: bash
+        run: |
+          set -euo pipefail
+          need=$(objdump -T target/release/${{ matrix.binary }} | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          echo "Requires $need"
+          if [ "$(printf '%s\nGLIBC_2.35\n' "$need" | sort -V | tail -1)" != GLIBC_2.35 ]; then
+            echo "::error::The binary needs $need, newer than Ubuntu 22.04's glibc"
+            exit 1
+          fi
+
+      - name: Rename binary
+        shell: bash
+        run: cp target/release/${{ matrix.binary }} ${{ matrix.artifact }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+
+      # The installer, with the Visual C++ runtime next to the exe, the
+      # feature tree (WixToolset.UI.wixext) and « Ouvrir shellingUnicorns
+      # ici ».
+      - name: Build Windows installer (MSI)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          ./scripts/build-msi.ps1 -Version $version -Out shellingUnicorns-setup.msi
+
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shellingUnicorns-setup-msi
+          path: shellingUnicorns-setup.msi
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts/
+      - name: Release notes
+        id: notes
+        run: |
+          if python3 scripts/changelog.py CHANGELOG.md "$GITHUB_REF_NAME" > release-notes.md; then
+            echo "generate=false" >> "$GITHUB_OUTPUT"
+          else
+            : > release-notes.md
+            echo "generate=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          name: shellingUnicorns ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body_path: release-notes.md
+          files: artifacts/**/*
+          generate_release_notes: ${{ steps.notes.outputs.generate }}
+
+  # Binaries + latest.json + install scripts on GitHub Pages: what the
+  # download page and scripts/install.* read. Each deploy replaces the whole
+  # site, so only the latest stable release is hosted.
+  pages:
+    name: Publish to GitHub Pages
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts/
+      - id: pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - name: Build site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: bash scripts/build-site.sh "$GITHUB_REF_NAME" "$BASE_URL" artifacts
+      # One artifact name per attempt: a re-run would otherwise find the
+      # previous attempt's "github-pages" too, and deploy-pages refuses two.
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+          name: github-pages-${{ github.run_attempt }}
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
