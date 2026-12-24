@@ -71,6 +71,18 @@ bash scripts/check-architecture.sh
 
 ---
 
+## Compléments du contrôleur (24/12/2026, à respecter dans toutes les tâches)
+
+- **Tâche 0 — CI macOS rouge depuis le 4c.** Sur `master`, le job `Check (macos-latest)` échoue à `cargo test` (dee054c, f76755f, 6ac333a ; Ubuntu et Windows passent). Les journaux demandent d'être connecté : l'utilisateur colle le test qui échoue. La corriger dans ce jalon (`release.yml` construit sur macOS) avant les autres tâches si l'information est là, sinon dès qu'elle arrive.
+- **Rien ne s'installe sur cette machine** : ni `msiexec`, ni `install.ps1`/`install.sh`, ni écriture dans le registre, ni installation de WiX ou d'un outil global. Le vrai `self_replace` n'est appelé par aucun test : le code d'installation prend le chemin de l'exe **en paramètre**, et les tests travaillent sur une copie dans un dossier temporaire.
+- **Un test de bout en bout sans réseau**, par une couture de téléchargement (trait ou fonction injectée) et la clé d'essai : manifeste signé → choix de l'asset → octets → plafond de taille → SHA-256 → remplacement d'un faux exe dans un dossier temporaire → `.old` → fichier d'état `pending`. Plus les refus : signature fausse, SHA-256 faux, taille dépassée.
+- **Fermé par défaut** : avec la clé bouche-trou, aucun manifeste n'est accepté et rien ne panique au démarrage (un `warn!`, l'app tourne). Une version **égale ou plus ancienne** est refusée (pas de rejeu d'un vieux manifeste signé). Tests.
+- **La garde de l'essai ne vaut que pour le chemin qui ouvre une fenêtre** : `--help`, `--version` et une erreur d'usage sortent sans marquer `started` ni restaurer `.old`. Test.
+- **Mesures** : les `config.toml` des dossiers de mesure (scripts `mesure-*.ps1`) écrivent `updates = "off"`, pour que le démarrage ne compte pas d'appel réseau.
+- **Revue** : les tâches 4 à 8 (chemin de mise à jour) auront une revue centrée sur la sécurité (signature, rejeu, chemins, verrou, retour au `.old`).
+- **Tâche 15, avant le tag `v0.1.0`**, en plus de la liste macOS/Linux : la latence de frappe relevée par l'utilisateur (chemin « fermer la fenêtre → ligne `latence :` » à confirmer) et la comparaison du `cat` de 100 Mo avec Windows Terminal (objectifs de la v0.1).
+- **Icône** : montrer l'aperçu à l'utilisateur avant de l'intégrer à l'exe et au MSI.
+
 ### Tâche 1 : version 0.1.0, CHANGELOG, licence
 
 **Fichiers :**
