@@ -1025,6 +1025,8 @@ Puis **supprimer `site/`**, et l'ajouter à `.gitignore`. Le `latest.json` produ
           fi
 ```
 
+  > **Note de la revue des tâches 4 à 8** : ce pas, **et** le refus d'une clé publique qui ne correspond pas au secret `UPDATE_SIGNING_KEY` (le contrôle de `scripts/sign-manifest.py`, à faire passer par le dry run), sont à faire ici. Voir `docs/superpowers/notes-jalon-5.md`.
+
   - matrice `build` : `binary: shelling-unicorns` (`.exe` sous Windows), artefacts `shellingUnicorns-linux-x64` (conteneur `ubuntu:22.04`), `shellingUnicorns-macos-arm64` (`macos-latest`), `shellingUnicorns-windows-x64.exe`, comme dictatingUnicorns (macOS x64 : question 4) ;
   - paquets du conteneur Linux : **pas** la liste de whisper/cpal. Partir de `git curl ca-certificates build-essential pkg-config file cmake clang perl` et n'ajouter que ce que la compilation demande (aws-lc-sys, winit et arboard chargent X11 et Wayland à l'exécution). Contrôle glibc ≤ 2.35 tel quel ;
   - MSI : installer `wix` 5.0.2 **et** `wix extension add -g WixToolset.UI.wixext/5.0.2`, puis `./scripts/build-msi.ps1 -Version $version -Out shellingUnicorns-setup.msi`, artefact `shellingUnicorns-setup-msi` ;
