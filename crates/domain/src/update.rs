@@ -100,6 +100,130 @@ pub fn restart_needs_confirmation(live: usize) -> bool {
     live > 0
 }
 
+/// Le temps qu'un lancement a pour présenter sa première image avant
+/// qu'un autre lancement de la même version le croie planté.
+pub const STARTUP_GRACE_SECS: u64 = 20;
+
+/// Où en est une version installée par remplacement de l'exécutable
+/// (une ligne du fichier `<exe>.update-state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trial {
+    /// Installée, pas encore lancée.
+    Pending(Version),
+    /// Lancée à cette heure (secondes Unix), première image pas encore présentée.
+    Started(Version, u64),
+    /// A planté avant sa première image : l'ancienne version a été remise.
+    RolledBack(Version),
+}
+
+/// Une ligne d'état illisible (on l'oublie, en le journalisant).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("état de mise à jour illisible : « {0} »")]
+pub struct BadTrial(pub String);
+
+impl FromStr for Trial {
+    type Err = BadTrial;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let bad = || BadTrial(text.to_string());
+        let mut words = text.split_whitespace();
+        let keyword = words.next().ok_or_else(bad)?;
+        let version: Version = words.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+        let trial = match keyword {
+            "pending" => Self::Pending(version),
+            "rolled-back" => Self::RolledBack(version),
+            "started" => {
+                let at = words.next().ok_or_else(bad)?;
+                if at.is_empty() || !at.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(bad());
+                }
+                Self::Started(version, at.parse().map_err(|_| bad())?)
+            }
+            _ => return Err(bad()),
+        };
+        match words.next() {
+            None => Ok(trial),
+            Some(_) => Err(bad()),
+        }
+    }
+}
+
+impl fmt::Display for Trial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pending(v) => write!(f, "pending {v}"),
+            Self::Started(v, at) => write!(f, "started {v} {at}"),
+            Self::RolledBack(v) => write!(f, "rolled-back {v}"),
+        }
+    }
+}
+
+/// Ce que le lancement doit faire de l'état, avant d'ouvrir la fenêtre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchStep {
+    Nothing,
+    /// Écrire `Started(v, maintenant)`.
+    MarkStarted(Version),
+    /// Remettre `.old`, écrire `RolledBack(v)`, relancer.
+    RollBack(Version),
+    /// L'état ne concerne plus aucune version à venir : l'effacer.
+    Forget,
+}
+
+/// Ce que fait un lancement de `current` qui trouve `trial`, sachant si
+/// `<exe>.old` existe, à l'heure `now` (secondes Unix). Un `started` de
+/// moins de [`STARTUP_GRACE_SECS`] est une autre fenêtre qui démarre ; plus
+/// vieux, ou dans le futur (horloge qui recule), un plantage.
+pub fn on_launch(trial: Option<Trial>, current: Version, old_exists: bool, now: u64) -> LaunchStep {
+    match trial {
+        None => LaunchStep::Nothing,
+        Some(Trial::Pending(v)) if v == current => LaunchStep::MarkStarted(v),
+        Some(Trial::Started(v, at)) if v == current => {
+            let starting = at <= now && now - at <= STARTUP_GRACE_SECS;
+            match (starting, old_exists) {
+                (true, _) => LaunchStep::Nothing,
+                (false, true) => LaunchStep::RollBack(v),
+                (false, false) => LaunchStep::Forget,
+            }
+        }
+        // Une version plus récente attend ou s'essaie (autre fenêtre encore
+        // ancienne) : ne pas y toucher.
+        Some(Trial::Pending(v) | Trial::Started(v, _)) if current < v => LaunchStep::Nothing,
+        Some(Trial::RolledBack(bad)) if current < bad => LaunchStep::Nothing,
+        Some(_) => LaunchStep::Forget,
+    }
+}
+
+/// Le fil peut-il remplacer l'exécutable par `release` ? Non si une autre
+/// fenêtre l'a déjà fait pour cette version ou une plus récente.
+pub fn may_replace(trial: Option<Trial>, release: Version) -> bool {
+    match trial {
+        Some(Trial::Pending(v) | Trial::Started(v, _)) => v < release,
+        _ => true,
+    }
+}
+
+/// La première image de `current` valide-t-elle l'essai en cours ?
+pub fn first_frame_ends_trial(trial: Option<Trial>, current: Version) -> bool {
+    matches!(trial, Some(Trial::Started(v, _)) if v == current)
+}
+
+/// La politique appliquée : `automatic` devient `notify` tant que la version
+/// lancée est plus ancienne que celle qui a planté (config.toml n'est
+/// jamais réécrit).
+pub fn effective_policy(
+    configured: UpdatePolicy,
+    trial: Option<Trial>,
+    current: Version,
+) -> UpdatePolicy {
+    match (configured, trial) {
+        (UpdatePolicy::Automatic, Some(Trial::RolledBack(bad))) if current < bad => {
+            UpdatePolicy::NotifyOnly
+        }
+        _ => configured,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +317,191 @@ mod tests {
             "jamais".parse::<UpdatePolicy>().map_err(|e| e.to_string()),
             Err("« jamais » n'est pas permis (automatic, notify, off)".to_string())
         );
+    }
+
+    const T: u64 = 1_767_000_000;
+
+    #[rstest]
+    #[case("pending 0.1.1", Trial::Pending(v(0, 1, 1)))]
+    #[case("started 0.1.1 1767000000\n", Trial::Started(v(0, 1, 1), T))]
+    #[case(" rolled-back 1.2.3 ", Trial::RolledBack(v(1, 2, 3)))]
+    fn l_etat_de_l_essai_se_lit(#[case] text: &str, #[case] expected: Trial) {
+        assert_eq!(text.parse::<Trial>(), Ok(expected));
+    }
+
+    #[rstest]
+    #[case(Trial::Pending(v(0, 1, 1)), "pending 0.1.1")]
+    #[case(Trial::Started(v(0, 1, 1), T), "started 0.1.1 1767000000")]
+    #[case(Trial::RolledBack(v(0, 1, 1)), "rolled-back 0.1.1")]
+    fn l_etat_de_l_essai_s_ecrit(#[case] trial: Trial, #[case] expected: &str) {
+        assert_eq!(trial.to_string(), expected);
+        assert_eq!(expected.parse::<Trial>(), Ok(trial));
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case("pending")]
+    #[case("pending x.y.z")]
+    #[case("started 0.1.1")]
+    #[case("started 0.1.1 hier")]
+    #[case("launched 0.1.1")]
+    #[case("pending 0.1.1 de trop")]
+    fn un_etat_illisible_est_refuse(#[case] text: &str) {
+        assert_eq!(text.parse::<Trial>(), Err(BadTrial(text.to_string())));
+    }
+
+    const OLD: bool = true;
+    const NO_OLD: bool = false;
+    const LATER: u64 = T + STARTUP_GRACE_SECS + 1;
+
+    #[rstest]
+    #[case::rien(None, v(0, 1, 1), OLD, LATER, LaunchStep::Nothing)]
+    #[case::premier_lancement(
+        Some(Trial::Pending(v(0, 1, 1))),
+        v(0, 1, 1),
+        OLD,
+        T,
+        LaunchStep::MarkStarted(v(0, 1, 1))
+    )]
+    #[case::pending_d_une_autre(
+        Some(Trial::Pending(v(0, 1, 1))),
+        v(0, 1, 0),
+        OLD,
+        T,
+        LaunchStep::Nothing
+    )]
+    #[case::plantage(
+        Some(Trial::Started(v(0, 1, 1), T)),
+        v(0, 1, 1),
+        OLD,
+        LATER,
+        LaunchStep::RollBack(v(0, 1, 1))
+    )]
+    #[case::autre_fenetre_qui_demarre(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 1), OLD, T + 5, LaunchStep::Nothing)]
+    #[case::horloge_qui_recule(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 1), OLD, T - 100, LaunchStep::RollBack(v(0, 1, 1)))]
+    #[case::plantage_sans_old(
+        Some(Trial::Started(v(0, 1, 1), T)),
+        v(0, 1, 1),
+        NO_OLD,
+        LATER,
+        LaunchStep::Forget
+    )]
+    #[case::started_d_une_plus_recente(
+        Some(Trial::Started(v(0, 1, 2), T)),
+        v(0, 1, 1),
+        OLD,
+        LATER,
+        LaunchStep::Nothing
+    )]
+    #[case::started_d_une_plus_ancienne(
+        Some(Trial::Started(v(0, 1, 1), T)),
+        v(0, 1, 2),
+        OLD,
+        LATER,
+        LaunchStep::Forget
+    )]
+    #[case::apres_retour(
+        Some(Trial::RolledBack(v(0, 1, 1))),
+        v(0, 1, 0),
+        NO_OLD,
+        LATER,
+        LaunchStep::Nothing
+    )]
+    #[case::reinstallee_a_la_main(
+        Some(Trial::RolledBack(v(0, 1, 1))),
+        v(0, 1, 1),
+        NO_OLD,
+        LATER,
+        LaunchStep::Forget
+    )]
+    #[case::plus_recente(
+        Some(Trial::RolledBack(v(0, 1, 1))),
+        v(0, 1, 2),
+        NO_OLD,
+        LATER,
+        LaunchStep::Forget
+    )]
+    fn ce_que_fait_un_lancement(
+        #[case] trial: Option<Trial>,
+        #[case] current: Version,
+        #[case] old_exists: bool,
+        #[case] now: u64,
+        #[case] expected: LaunchStep,
+    ) {
+        assert_eq!(on_launch(trial, current, old_exists, now), expected);
+    }
+
+    #[rstest]
+    #[case::rien(None, v(0, 1, 1), true)]
+    #[case::deja_installee_par_une_autre_fenetre(
+        Some(Trial::Pending(v(0, 1, 1))),
+        v(0, 1, 1),
+        false
+    )]
+    #[case::une_plus_recente_attend(Some(Trial::Pending(v(0, 1, 2))), v(0, 1, 1), false)]
+    #[case::en_essai(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 1), false)]
+    #[case::une_plus_ancienne_attendait(Some(Trial::Pending(v(0, 1, 1))), v(0, 1, 2), true)]
+    #[case::apres_retour(Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 2), true)]
+    fn remplacer_l_exe_seulement_si_personne_ne_l_a_fait(
+        #[case] trial: Option<Trial>,
+        #[case] release: Version,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(may_replace(trial, release), expected);
+    }
+
+    #[rstest]
+    #[case(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 1), true)]
+    #[case(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 0), false)]
+    #[case(Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 0), false)]
+    #[case(Some(Trial::Pending(v(0, 1, 1))), v(0, 1, 1), false)]
+    #[case(None, v(0, 1, 1), false)]
+    fn la_premiere_image_valide_l_essai(
+        #[case] trial: Option<Trial>,
+        #[case] current: Version,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(first_frame_ends_trial(trial, current), expected);
+    }
+
+    #[rstest]
+    #[case::sans_etat(UpdatePolicy::Automatic, None, v(0, 1, 0), UpdatePolicy::Automatic)]
+    #[case::apres_retour(
+        UpdatePolicy::Automatic,
+        Some(Trial::RolledBack(v(0, 1, 1))),
+        v(0, 1, 0),
+        UpdatePolicy::NotifyOnly
+    )]
+    #[case::off_reste_off(
+        UpdatePolicy::Off,
+        Some(Trial::RolledBack(v(0, 1, 1))),
+        v(0, 1, 0),
+        UpdatePolicy::Off
+    )]
+    #[case::notify_reste(
+        UpdatePolicy::NotifyOnly,
+        Some(Trial::RolledBack(v(0, 1, 1))),
+        v(0, 1, 0),
+        UpdatePolicy::NotifyOnly
+    )]
+    #[case::deja_plus_recente(
+        UpdatePolicy::Automatic,
+        Some(Trial::RolledBack(v(0, 1, 1))),
+        v(0, 1, 1),
+        UpdatePolicy::Automatic
+    )]
+    #[case::essai_en_cours(
+        UpdatePolicy::Automatic,
+        Some(Trial::Started(v(0, 1, 1), T)),
+        v(0, 1, 1),
+        UpdatePolicy::Automatic
+    )]
+    fn la_politique_apres_un_retour(
+        #[case] configured: UpdatePolicy,
+        #[case] trial: Option<Trial>,
+        #[case] current: Version,
+        #[case] expected: UpdatePolicy,
+    ) {
+        assert_eq!(effective_policy(configured, trial, current), expected);
     }
 }
