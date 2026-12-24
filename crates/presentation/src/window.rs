@@ -340,6 +340,10 @@ impl ApplicationHandler<UserEvent> for App {
                 window.set_visible(true);
                 if let Some(running) = self.running.as_mut() {
                     running.steps.milestone(Milestone::WindowShown);
+                    // Fenêtre montrée : l'essai a réussi, même si aucune
+                    // image n'est encore présentée (lancée réduite, GPU qui
+                    // réessaie).
+                    running.end_trial();
                 }
             }
             Err(error) => {
@@ -1000,6 +1004,14 @@ impl Running {
         }
     }
 
+    /// Valide l'essai d'une nouvelle version, une seule fois (première
+    /// image présentée ou fenêtre montrée, la première des deux).
+    fn end_trial(&mut self) {
+        if let Some(on_first_frame) = self.on_first_frame.take() {
+            on_first_frame();
+        }
+    }
+
     /// Vide les nouvelles du fil des mises à jour et garde la dernière.
     /// Rend `true` si elle a changé.
     fn poll_updates(&mut self) -> bool {
@@ -1629,9 +1641,7 @@ impl Running {
         // La première image vraiment présentée valide l'essai d'une
         // nouvelle version (une seule fois).
         if !retry {
-            if let Some(on_first_frame) = self.on_first_frame.take() {
-                on_first_frame();
-            }
+            self.end_trial();
         }
         if self.text_pending && !retry {
             self.text_pending = false;

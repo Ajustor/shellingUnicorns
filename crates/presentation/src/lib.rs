@@ -102,8 +102,9 @@ pub struct Services {
     pub heap: Option<fn() -> usize>,
     /// Le fil des mises à jour, s'il tourne.
     pub updates: Option<UpdateLink>,
-    /// Appelé une fois, à la première image présentée (fin de l'essai
-    /// d'une nouvelle version).
+    /// Appelé une fois, à la première image présentée ou quand la fenêtre
+    /// est montrée, le premier des deux (fin de l'essai d'une nouvelle
+    /// version).
     pub on_first_frame: Option<Box<dyn FnOnce() + Send>>,
 }
 
