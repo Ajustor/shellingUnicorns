@@ -49,16 +49,74 @@ de sécurité.
 - La sortie de l'app ferme le passage des installations : elle attend un
   remplacement en cours, et aucun ne commence ensuite.
 
-### Pour les tâches suivantes
+### Pour les tâches suivantes (fait aux tâches 9 à 12)
 
-- **Tâche 9** : le script du MSI ne lit plus `VersionInfo.ProductVersion`
-  (le mutex et la marque `.tried` le remplacent) ; la ressource de version
-  de l'exe reste utile à l'explorateur, mais rien n'en dépend.
-- **Tâche 10** : l'installation MSI est reconnue par le chemin (dans
-  `%ProgramFiles%`, comparé sans la casse, chemins résolus) : aucun fichier
-  marqueur à installer.
-- **Tâche 12** : `release.yml` doit refuser la clé bouche-trou
-  (`CLE-PUBLIQUE-A-FOURNIR`, pas déjà écrit dans le plan) **et** une clé
-  publique qui ne correspond pas au secret `UPDATE_SIGNING_KEY`
-  (`scripts/sign-manifest.py` le vérifie : le dry run doit passer par
-  là). Pas fait aux tâches 4 à 8.
+- **Tâche 9** : la ressource de version de l'exe est posée par `build.rs`
+  (FileVersion, ProductVersion depuis `CARGO_PKG_VERSION`) ; rien n'en
+  dépend.
+- **Tâche 10** : aucun marqueur installé par le MSI ; l'app reconnaît
+  l'installation MSI par son chemin.
+- **Tâche 12** : `release.yml` refuse le bouche-trou (étape
+  « Refuse the placeholder public key ») **et**, par
+  `scripts/sign-manifest.py` sur une sonde (étape « Check the update
+  signing key »), un secret dont la moitié publique n'est pas
+  `update-signing-key.pub`. Les deux étapes tournent aussi au dry run.
+
+## Publication (tâches 9 à 14)
+
+Ces notes sont ici et non dans `notes-jalons-3-4.md` comme le disait le
+plan (tâche 14) : le jalon 5 a son propre fichier.
+
+### Choix faits
+
+- **Icône** : `scripts/make_icon.py` (Pillow) reprend les étapes 1, 2 et 4
+  de dictatingUnicorns ; le micro devient une fenêtre de terminal à
+  l'invite `>_`. Régénérer :
+  `python scripts/make_icon.py ../browsingUnicorns/assets/icon.png assets/icon.png assets/icon.ico <aperçu.png> assets/icon-64.rgba`.
+  `assets/icon-64.rgba` (64 × 64, RGBA brut) sert à la fenêtre, à la
+  barre des tâches (Windows) et à la barre de titre : pas de décodeur PNG
+  dans la présentation. Intégrée avant l'accord de l'utilisateur sur
+  l'aperçu : à retoucher s'il le demande.
+- **Version de l'exe** : `FileDescription` vaut « shellingUnicorns »
+  (c'est le nom que montre le Gestionnaire des tâches).
+- **MSI, runtime Visual C++** : l'exe n'importe que `VCRUNTIME140.dll`
+  (`objdump -p` ; le reste du CRT est l'UCRT de Windows). Seul
+  `vcruntime140.dll` est livré, pas `msvcp140*` ni `vcruntime140_1`
+  (question 5 du plan toujours ouverte : CRT statique proposé).
+- **MSI, interface** : `WixUI_FeatureTree` en français (`-culture fr-FR`),
+  licence MIT en RTF (`packaging/windows/licence.rtf`, tirée de
+  `LICENSE`), `UpgradeCode` neuf. `build-msi.ps1` prend `-UiExtension`
+  (chemin de `WixToolset.UI.wixext.dll`) pour construire sans l'extension
+  globale.
+- **`sign-manifest.py`** vérifie en plus la signature avec la clé du
+  fichier `.pub` (pas seulement la clé tirée du secret).
+- **Conteneur Linux de `release.yml`** : `git curl ca-certificates
+  build-essential pkg-config file cmake clang perl`, sans paquet `-dev` :
+  `wayland-sys` est en `dlopen`, `xkbcommon-dl` et `x11-dl` chargent à
+  l'exécution. Seul le dry run le confirme.
+- **Job `site` de la CI** : construit le site sans secret, avec la clé
+  d'essai, et vérifie que la signature refuse la clé d'essai pour la clé
+  du dépôt (bouche-trou ou vraie clé).
+
+### Relevés (release, Windows 11, Radeon 780M, `-e cmd`, 3 lancements)
+
+Fenêtre montrée à 332 ms (médiane ; 356 au 4e), privée 111 Mo (106 au
+4e), working set 128 Mo. Sous les objectifs révisés (< 500 ms, < 150 Mo).
+Avec le bouche-trou, le fil des mises à jour ne démarre pas : le journal
+des mesures (`updates = "off"`) dit « mises à jour : pas de clé publique
+dans ce binaire, aucune mise à jour possible ». Le cas `automatic` avec
+le bouche-trou n'a pas été lancé ici (pas d'app hors `off`) : il est
+couvert par le code (`updates::start` ne regarde pas la politique) et
+par les tests de `manifest`.
+
+### Ce qui reste
+
+- Pas de vérification à la demande (pas de fenêtre de réglages en v0.1).
+- « Redémarrer maintenant » relance dans le dossier du processus, pas
+  dans celui où le shell s'est déplacé.
+- Une erreur de mise à jour est seulement journalisée (pas de pastille).
+- Binaire macOS non signé (Gatekeeper), pas de bundle `.app`.
+- CI macOS (« Tâche 0 » du plan) : rouge depuis le 4c, toujours pas
+  corrigée faute du nom du test qui échoue. Elle bloque l'étape 3 de la
+  tâche 15 (CI verte sur les trois OS).
+- Questions ouvertes 1 à 6 du plan : choix par défaut appliqués.

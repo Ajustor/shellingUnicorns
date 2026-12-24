@@ -221,3 +221,143 @@ Sous macOS et Linux : `RUST_LOG=info ./target/release/shelling-unicorns 2> journ
   fenêtre qui reste invisible (Wayland : premier `present`).
 - [ ] IME (fcitx5 ou ibus) sous X11 et sous Wayland.
 - [ ] Mise à l'échelle fractionnaire (Wayland 125 %, 150 %).
+
+---
+
+## Publication (jalon 5)
+
+À faire **après** la tâche 13 du plan du jalon 5 (clé publique commitée,
+secret `UPDATE_SIGNING_KEY`, GitHub Pages) : avec la clé bouche-trou, le
+binaire ne vérifie aucune mise à jour (journal : « mises à jour : pas de
+clé publique dans ce binaire, aucune mise à jour possible »). Le MSI vient
+du dry run de `release.yml` (artefact `shellingUnicorns-setup-msi`) ou de
+la release. Pour lire le journal d'une copie installée, la lancer comme
+plus haut (`RUST_LOG=info`, sortie d'erreur redirigée), avec un dossier de
+configuration d'essai qui garde `updates = "automatic"`.
+
+Noms des fichiers, **à côté de l'exécutable** (`<exe>` =
+`shelling-unicorns.exe`) : `<exe>.old` (version précédente),
+`<exe>.update-state` (`pending X`, `started X <secondes>`,
+`rolled-back X`), `<exe>.update-lock` et `<exe>.update-trial-X` (verrous,
+fichiers vides qui restent). Le `.msi` d'une mise à jour attend dans
+`%TEMP%\shellingUnicorns-update…\`, la marque d'une tentative est
+`%TEMP%\shellingUnicorns-update-X.tried` (10 minutes).
+
+### Installateur Windows (MSI)
+
+- [ ] Installation du MSI : demande UAC, licence MIT en français, arbre
+  des fonctionnalités avec « « Ouvrir shellingUnicorns ici » dans
+  l'explorateur » **coché**. L'app va dans
+  `C:\Program Files\shellingUnicorns\` (avec `vcruntime140.dll`) ;
+  raccourci « shellingUnicorns » dans le menu Démarrer.
+- [ ] Clic droit sur un dossier → « Ouvrir shellingUnicorns ici » : le
+  shell s'ouvre dans ce dossier. **Windows 11** : l'entrée est dans
+  « Afficher d'autres options » (ou Maj+clic droit), pas dans le premier
+  menu ; ce n'est pas un échec.
+- [ ] Clic droit dans le **fond** d'un dossier → idem, dans le dossier
+  affiché.
+- [ ] Fond de **`C:\`** (la racine) : le shell est en `C:\` (l'explorateur
+  passe `"C:\"`, que `-d` répare).
+- [ ] Nom avec espaces et accents (`C:\Mes documents\été`) : sur le
+  dossier et dans son fond.
+- [ ] Icône de l'entrée du menu contextuel : la licorne.
+- [ ] Réinstallation avec l'option **décochée** (Ajout/Suppression de
+  programmes → Modifier, ou désinstaller puis réinstaller) : l'entrée
+  disparaît. Une mise à jour `/passive` ensuite (tâche 15 du plan) la
+  garde absente.
+- [ ] Icône : explorateur (`shelling-unicorns.exe`), menu Démarrer, barre
+  des tâches (et épinglée), barre de titre, Ajout/Suppression de
+  programmes. Propriétés de l'exe → Détails : version 0.1.0, nom
+  « shellingUnicorns ». Gestionnaire des tâches : « shellingUnicorns ».
+- [ ] Depuis un terminal : `shelling-unicorns -d .. -e cmd` → cmd dans le
+  dossier parent.
+- [ ] `install.ps1` (`irm https://ajustor.github.io/shellingUnicorns/install.ps1 | iex`) :
+  copie dans `%LOCALAPPDATA%\Programs\shellingUnicorns\shelling-unicorns.exe`,
+  raccourci du menu Démarrer, runtime Visual C++ installé s'il manque.
+
+### Mises à jour (tâche 15 du plan, étape 6)
+
+Préparer une v0.1.0 installée des deux façons (MSI et `install.ps1`),
+puis publier une v0.1.1. Le premier contrôle a lieu 20 s après le
+lancement ; compter une trentaine de secondes avec le téléchargement.
+
+- [ ] **Copie portable, vraie mise à jour** : la pastille dit « v0.1.1
+  prête » ; `<exe>.old` est là ; `<exe>.update-state` contient
+  `pending 0.1.1`. **Rien ne redémarre** : les shells continuent.
+  Clic sur la pastille → le dialogue demande confirmation ; « Annuler »
+  ne fait rien ; « Redémarrer » relance en 0.1.1 (`--version`, ou
+  l'info-bulle), avec les mêmes `-e` / `-d`. Après la première image,
+  `.update-state` et `.old` disparaissent (journal : « la version 0.1.1
+  a démarré, essai réussi »).
+- [ ] **Copie portable, vrai retour en arrière** (tâche 15, étape 6 g) :
+  en 0.1.1, copier la v0.1.0 en `<exe>.old`, écrire `started 0.1.1 1`
+  dans `<exe>.update-state`, lancer avec `RUST_LOG=info`. Attendu : « la
+  version 0.1.1 a planté avant sa première image : retour à la
+  précédente », la v0.1.0 se relance, `.update-state` contient
+  `rolled-back 0.1.1`, la pastille dit « v0.1.1 disponible » (annoncée,
+  **pas** réinstallée). Remettre la 0.1.1 avec `install.ps1` :
+  `.update-state` disparaît au lancement suivant.
+- [ ] **Échange raté** (copie portable en 0.1.0, avant que la v0.1.1 ne
+  soit trouvée) : tenir l'exe ouvert sans partage d'effacement, ce qui
+  empêche de le renommer :
+
+  ```powershell
+  $exe = "$env:LOCALAPPDATA\Programs\shellingUnicorns\shelling-unicorns.exe"
+  $h = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
+  # lancer l'app (RUST_LOG=info, sortie d'erreur redirigée), attendre 40 s
+  $h.Dispose()
+  ```
+
+  Attendu : un journal « mises à jour : … » (installation refusée), pas
+  de pastille, **l'exe est toujours là et se lance en 0.1.0**, pas de
+  `.old` ni de `.update-state`, pas de fichier
+  `shellingUnicorns-update*` oublié dans le dossier. Variante : exe en
+  lecture seule (`attrib +R $exe`, puis `attrib -R $exe`) ; noter si
+  l'échange échoue ou passe : dans les deux cas il doit rester un exe qui
+  se lance.
+- [ ] **MSI par le script de mise à jour** : la pastille dit « v0.1.1
+  prête », info-bulle « … s'installera à la fermeture ». Fermer la
+  fenêtre : `msiexec` affiche la demande UAC puis une barre de
+  progression, **l'app ne se rouvre pas**, le lancement suivant est en
+  0.1.1, le choix du menu contextuel est gardé. **À confirmer** : le
+  script garde le `.msi` ouvert en lecture seule (partage `Read`) pendant
+  `msiexec` ; vérifier que `msiexec` l'ouvre bien malgré ce handle. S'il
+  échoue, noter son code de sortie (Observateur d'événements → Journaux
+  Windows → Application, source MsiInstaller) et le message.
+- [ ] **MSI par « Redémarrer maintenant »** (avec une v0.1.2, ou en
+  refaisant l'essai) : l'app se ferme, l'installation se fait, **l'app se
+  rouvre** après.
+- [ ] **Plusieurs fenêtres** : deux fenêtres de la copie portable ouvertes
+  à quelques secondes d'écart avant la publication de la v0.1.1. Un seul
+  `.old` ; le journal de l'autre dit que la version est déjà installée
+  (« mises à jour : 0.1.1 non installée (état : …) ») ; les deux montrent
+  « v0.1.1 prête ». Côté MSI, deux fenêtres ouvertes : fermer la
+  première ne lance **pas** `msiexec` ; il attend la dernière ; **une
+  seule** demande UAC ; aucune fenêtre ni aucun shell n'est fermé par
+  l'installeur.
+- [ ] **UAC refusé** : à la demande UAC du MSI, répondre « Non ». Après
+  une simple fermeture : rien ne se rouvre, l'app reste en 0.1.0. Après
+  « Redémarrer maintenant » : l'app **se rouvre** quand même (en 0.1.0).
+  Une nouvelle demande UAC ne vient pas avant 10 minutes (marque
+  `.tried`).
+- [ ] **Fenêtre élevée ouverte** pendant l'installation du MSI : une
+  fenêtre lancée « en tant qu'administrateur » reste ouverte, fermer les
+  autres. Attendu : `msiexec` **ne se lance pas** tant qu'elle est
+  ouverte (le script ne lit pas son chemin et l'attend), puis s'installe
+  quand on la ferme.
+- [ ] **`updates = "off"`** : aucun contrôle dans le journal, aucune
+  connexion (Resource Monitor ou pare-feu).
+
+### macOS et Linux
+
+- [ ] `curl -fsSL https://ajustor.github.io/shellingUnicorns/install.sh | sh` :
+  binaire dans `~/.local/bin/shelling-unicorns` (ou
+  `SHELLINGUNICORNS_INSTALL_DIR`), empreinte vérifiée.
+- [ ] Linux : entrée « shellingUnicorns » dans le menu des applications
+  (`.desktop`, catégorie Terminal), avec l'icône.
+- [ ] Icône de la fenêtre sous X11 (barre des tâches, Alt+Tab). Sous
+  Wayland, l'icône vient du `.desktop` (pas de la fenêtre).
+- [ ] macOS : noter ce que dit Gatekeeper ; la commande `xattr` donnée
+  par le script débloque le binaire.
+- [ ] Mise à jour de la copie (comme la copie portable Windows) : `.old`,
+  `.update-state`, relance par « Redémarrer maintenant ».
