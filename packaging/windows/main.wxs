@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Windows installer (WiX 5) for shellingUnicorns: scripts/build-msi.ps1
+  builds it after a release build (repris de dictatingUnicorns).
+
+  The Visual C++ runtime DLL the exe imports (VCRUNTIME140 only: no C++ in
+  shellingUnicorns, checked with `objdump -p`) is installed next to it, as
+  Microsoft allows: nothing else to install on a fresh Windows. Crt is the
+  folder Microsoft.VC143.CRT of Visual Studio's redistributables. The UCRT
+  (api-ms-win-crt-*) is part of Windows 10 and 11.
+
+  UpgradeCode is this product's own: never reuse another app's, MajorUpgrade
+  would uninstall it.
+
+  Features: the app (always), and the Explorer entry « Ouvrir
+  shellingUnicorns ici » (checked by default, can be unchecked in the
+  feature tree). On a /passive update, MajorUpgrade migrates the features'
+  state (MigrateFeatures): the user's choice is kept.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="shellingUnicorns"
+           Language="1036"
+           Codepage="1252"
+           Version="$(var.ProductVersion)"
+           Manufacturer="Ajustor"
+           UpgradeCode="{58837B91-E4A6-4172-B42B-E5A261326124}"
+           Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="Une version plus récente de shellingUnicorns est déjà installée." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon" SourceFile="assets\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPHELPLINK" Value="https://ajustor.github.io/shellingUnicorns/" />
+
+    <ui:WixUI Id="WixUI_FeatureTree" />
+    <WixVariable Id="WixUILicenseRtf" Value="packaging\windows\licence.rtf" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="shellingUnicorns" />
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="shellingUnicorns" Description="Le terminal et son raccourci du menu Démarrer."
+             AllowAbsent="no" Display="expand">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="MainExecutable" Name="shelling-unicorns.exe"
+              Source="$(var.Exe)" KeyPath="yes" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Source="$(var.Crt)\vcruntime140.dll" KeyPath="yes" />
+      </Component>
+
+      <!-- No Icon on the shortcut: the exe carries its own. An Icon is kept
+           under the product code's folder in C:\Windows\Installer, removed
+           by the next update: a copy pinned to the taskbar would lose it. -->
+      <Component Directory="ProgramMenuFolder">
+        <Shortcut Id="StartMenuLink" Name="shellingUnicorns"
+                  Description="Terminal rapide et léger"
+                  Target="[INSTALLFOLDER]shelling-unicorns.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\shellingUnicorns" Name="StartMenu"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+
+      <Feature Id="ContextMenu" Level="1"
+               Title="« Ouvrir shellingUnicorns ici » dans l'explorateur"
+               Description="Ajoute l'entrée au clic droit sur un dossier et dans le fond d'un dossier.">
+        <!-- Right click on a folder: %V is the folder. -->
+        <Component Directory="INSTALLFOLDER" Id="ContextMenuDirectory">
+          <RegistryKey Root="HKLM" Key="Software\Classes\Directory\shell\shellingUnicorns">
+            <RegistryValue Type="string" Value="Ouvrir shellingUnicorns ici" KeyPath="yes" />
+            <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]shelling-unicorns.exe,0" />
+            <RegistryKey Key="command">
+              <RegistryValue Type="string"
+                             Value="&quot;[INSTALLFOLDER]shelling-unicorns.exe&quot; -d &quot;%V&quot;" />
+            </RegistryKey>
+          </RegistryKey>
+        </Component>
+        <!-- Right click in a folder's background (C:\ included): %V is the
+             folder shown. -->
+        <Component Directory="INSTALLFOLDER" Id="ContextMenuBackground">
+          <RegistryKey Root="HKLM" Key="Software\Classes\Directory\Background\shell\shellingUnicorns">
+            <RegistryValue Type="string" Value="Ouvrir shellingUnicorns ici" KeyPath="yes" />
+            <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]shelling-unicorns.exe,0" />
+            <RegistryKey Key="command">
+              <RegistryValue Type="string"
+                             Value="&quot;[INSTALLFOLDER]shelling-unicorns.exe&quot; -d &quot;%V&quot;" />
+            </RegistryKey>
+          </RegistryKey>
+        </Component>
+      </Feature>
+    </Feature>
+  </Package>
+</Wix>
