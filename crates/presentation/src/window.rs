@@ -596,6 +596,25 @@ fn frame_interval(monitor: Option<&MonitorHandle>) -> Duration {
     Duration::from_secs_f64(1000.0 / f64::from(millihertz))
 }
 
+/// Le nom de l'app pour le bureau : `WM_CLASS` sous X11, `app_id` sous
+/// Wayland. Le même que le `.desktop` écrit par `scripts/install.sh`
+/// (`shellingUnicorns.desktop`, `StartupWMClass=shellingUnicorns`), pour
+/// que le bureau associe la fenêtre à son entrée et à son icône.
+const APP_ID: &str = "shellingUnicorns";
+
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+fn with_app_id(attributes: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+    // X11 et Wayland lisent le même champ : un seul appel suffit.
+    use winit::platform::x11::WindowAttributesExtX11;
+    attributes.with_name(APP_ID, APP_ID)
+}
+
+#[cfg(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+fn with_app_id(attributes: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+    let _ = APP_ID;
+    attributes
+}
+
 impl Running {
     /// Crée la fenêtre sans cadre, son GPU et l'état egui, avec le look
     /// unicorns-ui.
@@ -606,7 +625,7 @@ impl Running {
     ) -> Result<Self, PresentationError> {
         let mut steps = Steps::new(services.started);
         steps.mark("boucle prête");
-        let attributes = crate::icon::with_icon(Window::default_attributes())
+        let attributes = with_app_id(crate::icon::with_icon(Window::default_attributes()))
             .with_title("shellingUnicorns")
             .with_decorations(false)
             .with_inner_size(LogicalSize::new(960.0, 600.0))
