@@ -437,3 +437,216 @@ arrêt par PID.
 - `Ime::Enabled` n'est pas suivi (seule la composition non vide compte).
 - IME sous Wayland et macOS non essayée ; le clignotement n'a pas de
   délai d'arrêt après inactivité.
+
+## Jalon 4e (bancs d'essai)
+
+Mesures en release, Windows 11, Radeon 780M (GPU intégré, Vulkan),
+écran à 165 Hz, 23/12/2026. Configuration dans un dossier de mesure
+(`SHELLING_UNICORNS_CONFIG_DIR`), aucune saisie simulée, arrêt par PID.
+
+### Démarrage
+
+`scripts/mesure-demarrage.ps1 -ConfigDir <dossier> [-Command prog,args] [-Runs 5]`
+relève les jalons `démarrage :` du journal (`info`, ms depuis le début du
+processus) et la mémoire 3 s après le texte. Médianes de 5 lancements :
+
+| Jalon (ms) | défaut (pwsh + profil) | `-e pwsh -NoLogo -NoProfile` | `-e cmd` |
+| --- | ---: | ---: | ---: |
+| configuration lue | 4 | 5 | 4 |
+| processus lancé | 113 | 135 | 67 |
+| premiers octets du programme | 132 | 163 | 83 |
+| polices du système chargées | 181 | 228 | 173 |
+| adaptateur GPU prêt | 304 | 386 | 296 |
+| première image présentée | 328 | 411 | 318 |
+| première image avec du texte du programme | 2786 | 843 | 318 |
+| fenêtre montrée | 384 | 467 | 356 |
+| working set / privée (Mo) | 132 / 106 | 131 / 105 | 126 / 106 |
+
+- **Part de l'app** (jusqu'à « fenêtre montrée ») : 355 à 470 ms, au-dessus
+  des 300 ms visés. Avec cmd, le texte du shell est dans la première image
+  (318 ms) : le shell est prêt avant le GPU.
+- **Part du shell** : pwsh sans profil met ≈ 700 ms de plus que la
+  fenêtre à écrire son invite (démarrage de .NET). « Texte » est la
+  première cellule non blanche, pas une invite prête : avec le profil de
+  l'utilisateur (≈ 7 s à lui seul), c'est son premier affichage, à 2,3 à
+  4,5 s ; l'invite vient plus tard. Le terminal n'y est pour rien : le processus
+  est lancé à ≈ 110 ms, sur son fil, pendant que le GPU s'ouvre.
+- Où va le temps de l'app (`-Log 'info,presentation=debug'`, `-e cmd`,
+  3 lancements) :
+  1. `surface.configure` (création de la chaîne d'échange Vulkan par le
+     pilote AMD) : 170 à 290 ms. Le reste de la configuration de la
+     surface (défauts, capacités) : 1 ms.
+  2. L'instance wgpu (chargeur Vulkan, couches et ICD du registre) : 90 à
+     115 ms.
+  3. `set_visible(true)` jusqu'au retour : 35 à 60 ms ; la création de
+     la fenêtre (cachée) : 18 à 24 ms ; le device : 22 à 30 ms.
+  egui, unicorns-ui, l'atlas, les pipelines et la première image (egui
+  + grille + présentation) font ensemble ≈ 30 ms.
+- Autres backends (`WGPU_BACKEND`, `-e cmd`, médianes de 3) : DX12 fenêtre
+  montrée à 473 ms (GPU prêt à 291, mais la première image à 435 :
+  compilation FXC des shaders), 160 / 143 Mo ; GL 498 ms (GPU prêt à 209,
+  première image à 457), 125 / 140 Mo. Vulkan reste le plus rapide.
+- Pas de gain simple : les deux postes lourds sont dans le pilote et le
+  chargeur Vulkan. Pistes, non faites (refonte de l'initialisation) :
+  créer l'instance wgpu sur un fil dès le début de `main`, en parallèle
+  de la boucle et de la fenêtre (≈ 100 ms au mieux, mais l'instance
+  demande aujourd'hui le handle d'affichage de la fenêtre) ; montrer la
+  fenêtre avant la configuration de la surface, avec un fond peint par
+  le système (au prix de l'éclair évité au jalon 4) ; mesurer si
+  `PresentMode::Immediate` ou une autre latence de chaîne d'échange
+  raccourcit `configure` sur ce pilote.
+
+### `cat` de 100 Mo
+
+`scripts/mesure-cat.ps1 -Dir <dossier>` : `gros.txt` de 100 Mo (lignes
+ASCII de 80 à 120 colonnes, une sur dix avec des couleurs SGR 256),
+`-e cmd /c type gros.txt`, `close_on_exit = "always"`, 3 lancements ;
+temps du lancement à la sortie du processus (démarrage compris, ≈ 0,4 s).
+
+| run | total | débit | reçus (ConPTY) | images | écart max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 62,9 s | 1,6 Mo/s | 104,2 Mo | 9662 | 24,0 ms |
+| 2 | 60,7 s | 1,6 Mo/s | 104,2 Mo | 9329 | 55,6 ms |
+| 3 | 76,2 s | 1,3 Mo/s | 104,2 Mo | 11587 | 19,7 ms |
+
+Remesuré après la revue (la fin du processus n'est plus annoncée
+qu'une fois sa sortie lue et analysée, voir plus bas ; le script marque
+un lancement incomplet, reçu < taille du fichier) :
+
+| run | complet | total | débit | reçus (ConPTY) | images | écart max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | oui | 62,6 s | 1,6 Mo/s | 109 210 138 o | 9684 | 18,9 ms |
+| 2 | oui | 62,1 s | 1,6 Mo/s | 109 209 530 o | 9555 | 25,4 ms |
+| 3 | oui | 59,9 s | 1,7 Mo/s | 109 209 276 o | 9275 | 17,9 ms |
+
+- **Validité de la première série** : avec `close_on_exit = "always"`,
+  l'app annonçait la fin dès le code de sortie, avant la fin de fichier
+  du PTY ; un test (3000 lignes) a montré jusqu'à 17 octets analysés après
+  l'annonce, et la sonde ≈ 540 octets entre le code de sortie et la fin
+  de fichier. La première série avait reçu 104,2 Mio comme la seconde
+  (≈ +4 % sur le fichier) : au plus la toute fin manquait, temps et débit
+  restent valables (les deux séries concordent).
+- **L'interface ne fige pas** : l'écart le plus long entre deux images
+  pendant le flot est de 18 à 56 ms sur les deux séries (objectif :
+  < 100 ms) ; ≈ 155 images par seconde (écran à 165 Hz).
+- **Le débit est celui de ConPTY** : une sonde sans terminal (lecture
+  brute du PTY de portable-pty, sans analyse ni rendu, `cmd /c type` ;
+  `docs/superpowers/essais-api/conpty_debit.rs`)
+  met 78 s pour le même fichier, et la session seule (analyse
+  alacritty, sans fenêtre) 79 s. L'app n'ajoute rien de mesurable : le
+  goulot est le ConPTY de Windows (conhost de `kernel32`), qui réécrit
+  tout l'écran en VT (104,2 Mo reçus pour 100 Mo de fichier).
+- Windows Terminal livre sa propre ConPTY (`OpenConsole.exe`, plus
+  récente, et sans doute plus rapide : non mesuré ici) : l'objectif « au moins aussi vite que
+  Windows Terminal » ne tiendra sans doute pas avec la ConPTY du
+  système. Piste : portable-pty charge un `conpty.dll` posé à côté de
+  l'exécutable (avec `OpenConsole.exe`), comme WezTerm ; les livrer
+  (paquet NuGet `Microsoft.Windows.Console.ConPTY`, licence MIT) au
+  jalon 5, puis remesurer. Pas essayé ici (binaires à télécharger et à
+  livrer : décision de l'utilisateur).
+- La comparaison avec Windows Terminal est à faire à la main : la
+  commande est affichée par le script (`wt cmd /v:on /c "echo !time! &
+  type … & echo !time! & pause"`, lire les deux heures ; avec `%time%`,
+  comme dans le plan, cmd développe les deux à l'analyse de la ligne et
+  affiche deux fois l'heure du début).
+
+### Banc `criterion` de la grille
+
+`RUSTC_WRAPPER= cargo bench -p infrastructure --bench grille` (release,
+Ryzen de la machine de mesure ; `infrastructure::headless::HeadlessTerm` :
+le `Term` d'alacritty et son analyseur, sans PTY ni fil) :
+
+| banc | temps (médiane) | débit |
+| --- | ---: | ---: |
+| `analyse/texte` (4 Mo ASCII, lignes de 80 à 120 colonnes) | 70,2 ms | 57 Mio/s |
+| `analyse/couleurs` (4 Mo, SGR 24 bits à chaque mot) | 40,4 ms | 99 Mio/s |
+| `instantane/120x40` (copie de l'écran dans le `GridBuffer`) | 37,5 µs | — |
+
+- L'analyse va 35 à 60 fois plus vite que ce que la ConPTY du système
+  débite (≈ 1,5 Mo/s) : elle n'est pas le goulot du `cat`. Le débit en
+  couleurs est plus haut en octets parce que les séquences SGR
+  s'analysent plus vite que le texte qu'il faut écrire dans la grille.
+- La copie d'un écran 120 × 40 coûte ≈ 40 µs par image (0,6 % d'une
+  image à 60 Hz). Le banc n'a pas de verrou : l'attente du verrou du
+  `Term` pendant un flot n'y est pas.
+
+### Latence de frappe
+
+Mesurée par l'app (`latence : …` à la fermeture, voir
+`docs/verifications-v0.1.md`) : de la réception de la touche par la
+fenêtre à la première image présentée après que le programme a écrit
+(le compteur d'octets de la session a bougé). Pas mesurée ici : il faut
+taper (aucune frappe simulée). Ce que la mesure ne voit pas : le délai du
+système avant la fenêtre, et le balayage de l'écran après la
+présentation ; une sortie sans rapport arrivée juste après la touche
+(flot en cours) comptait comme l'écho : corrigé à la revue, une touche
+frappée moins de 50 ms après les derniers octets n'est plus mesurée, et
+aucune mesure ne dépasse 1 s. La mesure part de la **dernière** touche
+en attente (un mot de passe puis Entrée mesure Entrée, pas la première
+lettre ; le plan disait la première). Un programme en mise à jour
+synchronisée (DECSET 2026) retient ses images : la mesure va jusqu'à
+l'image qui montre la réponse, donc inclut cette retenue. L'IME (texte
+validé) n'est pas mesurée, seulement les touches.
+
+### Bilan des objectifs de la v0.1 (Windows 11, Radeon 780M)
+
+| Objectif (`docs/BRIEF.md`) | Mesure | État |
+| --- | --- | --- |
+| < 50 Mo de RAM, un onglet | working set 126–132 Mo, privée 104–106 Mo (Vulkan) ; tas Rust ≈ 5,7 Mo (relevé du 4b) | **pas tenu** : le reste est au pilote et au runtime GPU |
+| Fenêtre et shell prêts < 300 ms | fenêtre montrée à 355 ms (cmd), 384 ms (pwsh), 467 ms (pwsh sans profil) ; texte de cmd dans la première image (318 ms) ; invite de pwsh sans profil à 843 ms | **pas tenu** pour l'app (+55 à +170 ms selon le lancement) ; le shell en plus dépend du shell |
+| `cat` de 100 Mo sans figer, ≥ Windows Terminal | écart max 18–56 ms (pas de gel) ; 1,3–1,7 Mo/s, la limite de la ConPTY du système | **sans figer : tenu** ; vitesse : **à mesurer par l'utilisateur** contre Windows Terminal, probablement pas tenu sans ConPTY livrée |
+| Latence touche → écran < 16,7 ms | instrumentée (`latence :`) | **à mesurer par l'utilisateur** |
+| vim, htop, less, tmux corrects | liste `docs/verifications-v0.1.md` | **à vérifier à la main** sur les trois OS |
+
+Décomposition et pistes chiffrées :
+
+- **Mémoire** (privée ≈ 105 Mo sous Vulkan) : tas Rust ≈ 6 Mo, le reste
+  au pilote AMD, au runtime Vulkan et à la chaîne d'échange (voir
+  « Mémoire », 4b). GL : 125 Mo de working set, 140 Mo privés ici (pas
+  mieux). Pistes : mesurer sur un GPU dédié et sous Linux/macOS (Metal),
+  où le pilote pèse autrement ; une chaîne d'échange à 2 images ; viser
+  < 50 Mo de mémoire **privée hors pilote GPU** serait déjà tenu. À
+  trancher avec le brief.
+- **Démarrage** : l'app est à ≈ 355 ms, dont ≈ 270 ms dans le GPU
+  (instance Vulkan ≈ 100 ms, chaîne d'échange ≈ 180 ms) et ≈ 45 ms pour
+  montrer la fenêtre ; tout le reste (configuration, fenêtre, police,
+  egui, première image) tient en ≈ 70 ms. Gains possibles : l'instance
+  sur un fil dès `main` (≈ −100 ms) ; montrer la fenêtre avant la
+  surface (≈ −180 ms perçus, éclair à gérer). Le shell : pwsh avec
+  profil (≈ 7 s chez l'utilisateur) et sans (≈ 0,7 s) domine ; cmd est
+  prêt avant la fenêtre.
+- **`cat`** : l'analyse (57–99 Mio/s au banc) et le rendu (≈ 155 images/s,
+  copie d'écran ≈ 40 µs) ont de la marge ; la ConPTY du système plafonne
+  à ≈ 1,5 Mo/s. Piste : livrer `conpty.dll` + `OpenConsole.exe`
+  (portable-pty les charge s'ils sont à côté de l'exécutable).
+
+### Relu au 4e
+
+- « Démarrage et branchement (jalon 4) » : rien de cette liste n'est fait
+  au 4e (fin de processus, Dozen, DXC, fil d'ouverture, keymap, fenêtre
+  invisible restent ouverts) ; le démarrage est maintenant mesuré par
+  jalons (`scripts/mesure-demarrage.ps1`). La fenêtre invisible puis
+  montrée est dans la liste de vérification macOS et Linux.
+- « Pour plus tard » (4d) : inchangé ; l'IME coréenne et Google Japanese
+  Input sont dans la liste de vérification.
+- Nouveau, pour plus tard : `--help` et `--version` n'écrivent rien de
+  visible en release sous Windows (pas de console : `AttachConsole`
+  demanderait de l'`unsafe` ou une dépendance) ; la ligne `latence :` ne
+  compte pas l'IME.
+
+### Décisions de l'utilisateur (23/12/2026)
+
+- Mémoire : objectif du brief révisé à **< 150 Mo privés** (≈ 105 mesurés).
+- Démarrage : objectif révisé à **fenêtre affichée en < 500 ms**, sans le
+  chargement du shell (300–470 ms mesurés).
+- ConPTY récente : essayée avant de décider. NuGet
+  `Microsoft.Windows.Console.ConPTY` 1.25.261218001 (`conpty.dll` et
+  `OpenConsole.exe` x64 posés à côté d'une copie de l'exécutable ;
+  portable-pty les charge depuis le dossier de l'exe). `cat` de 100 Mo,
+  3 runs complets : 59,7 / 100,0 / 66,2 s (1,7 / 1,0 / 1,5 Mo/s), écart
+  max 18–36 ms ; 100,01 Mo reçus au lieu de 104,2 (c'est bien elle qui
+  sert). **Aucun gain** : on ne la livre pas. Le plafond est côté hôte de
+  console (`type` de cmd vers une console), pas dans l'app. La
+  comparaison avec Windows Terminal reste à faire à la main.
+- Liste de vérification macOS et Linux : faite par l'utilisateur, avant
+  le jalon 5.

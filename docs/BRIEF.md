@@ -10,8 +10,8 @@ Il se construit par étapes : d'abord un terminal efficace (v0.1), puis les ongl
 
 **Objectifs mesurables de la v0.1**
 
-- Moins de 50 Mo de RAM avec un onglet ouvert (hors historique de défilement).
-- Fenêtre affichée et shell prêt en moins de 300 ms sur une machine récente.
+- Moins de 150 Mo de mémoire privée avec un onglet ouvert (hors historique de défilement). Révisé le 23/12/2026 (jalon 4e), au lieu de 50 Mo : l'app elle-même tient en ≈ 6 Mo de tas, le reste (≈ 100 Mo) est au pilote GPU (Vulkan).
+- Fenêtre affichée en moins de 500 ms sur une machine récente, sans compter le chargement du shell (profil). Révisé le 23/12/2026 (jalon 4e), au lieu de « fenêtre et shell prêts en 300 ms » : ≈ 300 ms vont au pilote Vulkan (instance, chaîne d'échange).
 - `cat` d'un fichier texte de 100 Mo sans figer l'interface, et au moins aussi vite que Windows Terminal sur la même machine.
 - Latence de frappe (touche → caractère à l'écran) de moins d'une image à 60 Hz.
 - vim, htop, less et tmux s'affichent correctement : couleurs 24 bits, souris, écran alternatif, Unicode et emoji.

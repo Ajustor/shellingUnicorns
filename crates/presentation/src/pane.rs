@@ -2,8 +2,9 @@
 //! son redimensionnement, la fin de son processus et sa relance.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Instant;
 
@@ -13,10 +14,13 @@ use application::use_cases::open_session::{OpenError, OpenSession, OpenedSession
 use domain::cursor::CursorStyle;
 use domain::grid::GridSize;
 use domain::keys::{Key, NamedKey};
+use domain::profile::Profile;
 use domain::session::{should_close, CloseOnExit, ExitStatus};
 use domain::theme::Theme;
 use domain::view::{Scroll, SelectOp};
 use domain::vt::{KeyInput, MouseInput, TermModes};
+
+use crate::timing::{self, Milestone};
 
 /// Le message d'un fil d'ouverture arrêté sans résultat (panique).
 const OPENING_THREAD_STOPPED: &str = "le fil d'ouverture s'est arrêté";
@@ -28,6 +32,39 @@ struct NotifyOnDrop(Arc<dyn Notify>);
 impl Drop for NotifyOnDrop {
     fn drop(&mut self) {
         self.0.notify();
+    }
+}
+
+/// Le `Notify` donné aux sessions : marque le jalon « premiers octets du
+/// programme » au premier appel, puis transmet.
+struct FirstNotify {
+    inner: Arc<dyn Notify>,
+    /// Le compteur d'octets de la session, une fois ouverte.
+    counter: OnceLock<Arc<AtomicU64>>,
+    seen: AtomicBool,
+}
+
+impl FirstNotify {
+    /// Le jalon, la première fois que le compteur est non nul (pas sur un
+    /// réveil de fin, de défilement ou de sélection).
+    fn check(&self) {
+        if self.seen.load(Ordering::Relaxed) {
+            return;
+        }
+        let received = self
+            .counter
+            .get()
+            .is_some_and(|counter| counter.load(Ordering::Relaxed) > 0);
+        if received && !self.seen.swap(true, Ordering::Relaxed) {
+            timing::milestone(Milestone::FirstBytes, None);
+        }
+    }
+}
+
+impl Notify for FirstNotify {
+    fn notify(&self) {
+        self.check();
+        self.inner.notify();
     }
 }
 
@@ -79,6 +116,9 @@ pub struct Pane {
     sessions: SharedFactory,
     shells: Arc<dyn ShellDetector>,
     preferred: Option<String>,
+    /// Le programme de `-e` : lancé à la place du shell (ni détection, ni
+    /// shell préféré).
+    command: Option<Profile>,
     close_on_exit: CloseOnExit,
     notify: Arc<dyn Notify>,
     /// Gardée après la fin du processus : sa dernière sortie peut arriver
@@ -101,6 +141,9 @@ pub struct Pane {
     scrollback: Option<u32>,
     /// Le curseur réglé, pour les sessions ouvertes ensuite.
     cursor: Option<(CursorStyle, bool)>,
+    /// Les octets reçus des sessions remplacées (relances) : le total du
+    /// panneau ne recule jamais.
+    past_bytes: u64,
 }
 
 impl Pane {
@@ -115,6 +158,7 @@ impl Pane {
             sessions: Arc::new(Mutex::new(sessions)),
             shells: Arc::from(shells),
             preferred,
+            command: None,
             close_on_exit,
             notify,
             session: None,
@@ -128,6 +172,7 @@ impl Pane {
             cell_pixels: None,
             scrollback: None,
             cursor: None,
+            past_bytes: 0,
         }
     }
 
@@ -160,6 +205,12 @@ impl Pane {
         self.preferred = preferred;
     }
 
+    /// Le programme à lancer à la place du shell (`-e`), pour les
+    /// sessions ouvertes ensuite (relances comprises).
+    pub fn set_command(&mut self, command: Option<Profile>) {
+        self.command = command;
+    }
+
     /// L'historique des sessions ouvertes ensuite.
     pub fn set_scrollback(&mut self, lines: u32) {
         self.scrollback = Some(lines);
@@ -175,6 +226,23 @@ impl Pane {
 
     pub fn state(&self) -> &PaneState {
         &self.state
+    }
+
+    /// Les octets reçus des programmes du panneau depuis sa création,
+    /// relances comprises : ne recule jamais.
+    pub fn bytes_received(&self) -> u64 {
+        self.past_bytes
+            + self
+                .session
+                .as_ref()
+                .map_or(0, |session| session.bytes_received())
+    }
+
+    /// Retire la session en cours en gardant ses octets dans le total.
+    fn take_session(&mut self) -> Option<Box<dyn TerminalSession>> {
+        let old = self.session.take()?;
+        self.past_bytes += old.bytes_received();
+        Some(old)
     }
 
     /// Le nom du profil ouvert (le dernier, après une relance).
@@ -217,6 +285,7 @@ impl Pane {
         let sessions = Arc::clone(&self.sessions);
         let shells = Arc::clone(&self.shells);
         let preferred = self.preferred.clone();
+        let command = self.command.clone();
         let scrollback = self.scrollback;
         let cursor = self.cursor;
         // Les réponses de la session neuve partent du thème et de la
@@ -242,12 +311,15 @@ impl Pane {
                 // l'ouverture en cours, et rien ne la réveillerait plus.
                 let sender = sender;
                 let start = Instant::now();
-                // Gardée en cache par l'adaptateur : seule la première coûte.
-                let count = shells.profiles().len();
-                log::debug!(
-                    "détection des shells : {count} profil(s) en {:?}",
-                    start.elapsed()
-                );
+                if command.is_none() {
+                    // Gardée en cache par l'adaptateur : seule la première
+                    // coûte. Rien à détecter pour une commande (`-e`).
+                    let count = shells.profiles().len();
+                    log::debug!(
+                        "détection des shells : {count} profil(s) en {:?}",
+                        start.elapsed()
+                    );
+                }
                 let opened = {
                     let mut factory = sessions.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Some(lines) = scrollback {
@@ -259,13 +331,29 @@ impl Pane {
                     if let Some((theme, cell_pixels)) = &replies {
                         factory.set_replies(theme, *cell_pixels);
                     }
-                    OpenSession {
+                    let mut open = OpenSession {
                         factory: factory.as_mut(),
                         detector: shells.as_ref(),
+                    };
+                    let first = Arc::new(FirstNotify {
+                        inner: Arc::clone(&notify),
+                        counter: OnceLock::new(),
+                        seen: AtomicBool::new(false),
+                    });
+                    let notify = Arc::clone(&first) as Arc<dyn Notify>;
+                    let opened = match command {
+                        Some(command) => open.launch(command, size, notify),
+                        None => open.execute(preferred.as_deref(), size, notify),
+                    };
+                    if let Ok(opened) = &opened {
+                        let _ = first.counter.set(opened.session.bytes_counter());
+                        // Des octets ont pu arriver avant : vus maintenant.
+                        first.check();
                     }
-                    .execute(preferred.as_deref(), size, Arc::clone(&notify))
+                    opened
                 };
                 if let Ok(opened) = &opened {
+                    timing::milestone(Milestone::ProcessSpawned, Some(&opened.profile.name));
                     log::debug!(
                         "session « {} » ouverte en {:?}",
                         opened.profile.name,
@@ -331,6 +419,10 @@ impl Pane {
             if let Err(error) = session.resize(size) {
                 log::debug!("redimensionnement de la session : {error}");
             }
+        }
+        // Une session encore là (ne devrait pas) : ses octets restent comptés.
+        if let Some(mut old) = self.take_session() {
+            old.close();
         }
         self.session = Some(session);
         self.profile = Some(opened.profile.name);
@@ -511,7 +603,7 @@ impl Pane {
 
     /// Ferme l'ancienne session et en lance une nouvelle.
     fn restart(&mut self) {
-        if let Some(mut old) = self.session.take() {
+        if let Some(mut old) = self.take_session() {
             old.close();
         }
         self.open();
@@ -717,6 +809,64 @@ mod tests {
         assert_eq!(s.pane.state(), &PaneState::Running);
         assert_eq!(s.pane.missing_preferred, None);
         assert_eq!(s.pane.profile(), Some("pwsh"));
+    }
+
+    #[test]
+    fn la_commande_l_emporte_sur_le_shell_prefere_et_sert_aux_relances() {
+        let mut s = setup_with(
+            Some("cmd"),
+            CloseOnExit::OnSuccess,
+            FakeSessionFactory::default(),
+        );
+        let mut htop = Profile::new("htop", "/usr/bin/htop");
+        htop.args = vec!["-d".into(), "10".into()];
+        s.pane.set_command(Some(htop.clone()));
+        s.pane.set_size(SIZE);
+        s.settle();
+        assert_eq!(s.opened(), vec![("htop".to_string(), SIZE)]);
+        assert_eq!(s.pane.profile(), Some("htop"));
+        assert_eq!(s.pane.missing_preferred, None);
+
+        // Fin en erreur, Entrée : la même commande est relancée.
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        s.handle().exit(1);
+        assert_eq!(s.pane.refresh(&mut grid), PaneEvent::None);
+        assert_eq!(s.pane.state(), &exited(1));
+        s.pane.key(&enter());
+        s.settle();
+        assert_eq!(
+            s.opened(),
+            vec![("htop".to_string(), SIZE), ("htop".to_string(), SIZE)]
+        );
+        // Le programme et ses arguments, tels quels, aux deux ouvertures.
+        let profiles = s
+            .factory
+            .lock()
+            .expect("fabrique")
+            .opened_profiles()
+            .to_vec();
+        assert_eq!(profiles, vec![htop.clone(), htop]);
+    }
+
+    #[test]
+    fn les_octets_recus_ne_reculent_pas_a_la_relance() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        assert_eq!(s.pane.bytes_received(), 0);
+        s.pane.set_size(SIZE);
+        s.settle();
+        s.handle().print("licorne");
+        assert_eq!(s.pane.bytes_received(), 7);
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        s.handle().exit(1);
+        s.pane.refresh(&mut grid);
+        // Entrée relance : la nouvelle session repart de zéro, pas le total.
+        s.pane.key(&enter());
+        s.settle();
+        assert_eq!(s.opened().len(), 2);
+        assert_eq!(s.handle().exit_status(), None);
+        assert_eq!(s.pane.bytes_received(), 7);
+        s.handle().print("ab");
+        assert_eq!(s.pane.bytes_received(), 9);
     }
 
     #[test]

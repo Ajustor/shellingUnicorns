@@ -5,6 +5,7 @@ pub mod config;
 pub mod cursor;
 pub mod grid;
 pub mod keys;
+pub mod launch;
 pub mod profile;
 pub mod session;
 pub mod theme;

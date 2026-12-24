@@ -5,6 +5,7 @@
 mod atlas;
 mod blink;
 mod chrome;
+mod flow;
 mod font;
 mod fonts_loader;
 mod gpu;
@@ -12,6 +13,7 @@ mod grid_renderer;
 mod ime;
 mod instances;
 mod keymap;
+mod latency;
 #[cfg(target_os = "macos")]
 mod macos;
 mod mouse;
@@ -54,6 +56,9 @@ pub struct Services {
     /// une fois la fenêtre ouverte ; d'ici là, pas de repli.
     pub fonts: FontsLoader,
     pub config: domain::config::Config,
+    /// Le programme de `-e`, lancé à la place du shell de la
+    /// configuration (sans détection des shells).
+    pub command: Option<domain::profile::Profile>,
     /// Les problèmes de la configuration lue au démarrage (bandeau).
     pub config_issues: Vec<domain::config::ConfigIssue>,
     /// config.toml et les thèmes : relus quand ils changent.
@@ -71,6 +76,7 @@ pub struct Services {
 
 /// Ouvre la fenêtre et rend la main quand elle est fermée.
 pub fn run(services: Services) -> Result<(), PresentationError> {
+    timing::set_start(services.started);
     let event_loop = EventLoop::<window::UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = window::App::new(services, event_loop.create_proxy());

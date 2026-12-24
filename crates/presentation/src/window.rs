@@ -13,7 +13,7 @@ use domain::config::{Config, ConfigIssue, FONT_SIZE_RANGE};
 use domain::grid::{CellSize, GridSize};
 use domain::keys::{Action, Key, KeyBindings, Mods, NamedKey, Platform};
 use domain::view::{Scroll, SelectOp};
-use domain::vt::{KeyInput, MouseButton};
+use domain::vt::{encode_key, KeyInput, MouseButton};
 use egui::{ViewportEvent, ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -26,6 +26,7 @@ use winit::window::{Window, WindowId};
 use crate::atlas::{Atlases, GlyphAtlas};
 use crate::blink::{self, BlinkClock, LoopWake};
 use crate::chrome::ChromeState;
+use crate::flow::FlowStats;
 use crate::font::{
     choose_primary, missing_font_text, PrimaryChoice, Rasterizer, Variants, EMBEDDED,
 };
@@ -34,6 +35,7 @@ use crate::grid_renderer::{AtlasFrame, GridRenderer};
 use crate::ime::{ImeOutcome, ImeState};
 use crate::instances::{Frame, Quads};
 use crate::keymap::{self, KeyParts, Route};
+use crate::latency::Latency;
 use crate::mouse::{
     on_resize_edge, route_wheel, Command, GridGeometry, NotchAccumulator, Pointer, PointerSettings,
     WheelAccumulator, WheelDelta, WheelOutcome,
@@ -41,7 +43,7 @@ use crate::mouse::{
 use crate::palette::TermPalette;
 use crate::pane::{Pane, PaneEvent, PaneState};
 use crate::settings::{self, Effect};
-use crate::timing::Steps;
+use crate::timing::{self, Milestone, Steps};
 use crate::wake::Wake;
 use crate::{chrome, fonts_loader, PresentationError, Services};
 
@@ -209,6 +211,14 @@ struct Running {
     title: String,
     /// Les étapes du démarrage (journal `debug`).
     steps: Steps,
+    /// Le flot de sortie (octets, écart entre images), journalisé à la
+    /// fermeture.
+    flow: FlowStats,
+    /// La latence touche → image, journalisée à la fermeture.
+    latency: Latency,
+    /// Les octets reçus de la session à la dernière copie de sa grille :
+    /// ceux que l'image montre (flot et latence).
+    shown_bytes: u64,
     /// Le compteur du tas Rust (feature `memstats` de l'app).
     heap: Option<fn() -> usize>,
     /// Une image avec du texte du shell a été dessinée (fin de la mesure
@@ -295,7 +305,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 window.set_visible(true);
                 if let Some(running) = self.running.as_mut() {
-                    running.steps.mark("fenêtre affichée");
+                    running.steps.milestone(Milestone::WindowShown);
                 }
             }
             Err(error) => {
@@ -326,6 +336,12 @@ impl ApplicationHandler<UserEvent> for App {
         }
         running.session_stale = true;
         let minimized = running.window.is_minimized() == Some(true);
+        // Réduite, la fenêtre ne dessine pas : pas un gel.
+        if minimized {
+            running.flow.suspend();
+        } else {
+            running.flow.woken(Instant::now());
+        }
         if rearm_on_event(
             minimized,
             running.last_frame,
@@ -462,6 +478,19 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    /// Tous les chemins de sortie passent ici (fin du processus, fermeture
+    /// de la fenêtre) : les résumés des mesures.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(running) = self.running.as_ref() {
+            let summary = running.flow.summary(running.pane.bytes_received());
+            log::info!("{}", summary.line());
+            match running.latency.summary() {
+                Some(summary) => log::info!("{}", summary.line()),
+                None => log::info!("latence : touche → image, aucune frappe mesurée"),
+            }
+        }
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // Le clignotement du curseur : un réveil à son prochain
         // basculement, seulement s'il clignote (focus, pas réduite).
@@ -555,6 +584,7 @@ impl Running {
             clipboard,
             fonts: load_fonts,
             config,
+            command,
             config_issues,
             config_store,
             opener,
@@ -589,6 +619,7 @@ impl Running {
                 load_fonts,
                 Arc::clone(&fonts_slot),
                 move || {
+                    timing::milestone(Milestone::SystemFonts, None);
                     // La boucle est fermée : plus personne à prévenir.
                     let _ = proxy.send_event(UserEvent::FontsLoaded);
                 },
@@ -609,6 +640,7 @@ impl Running {
             config.close_on_exit,
             Arc::clone(&wake) as Arc<dyn Notify>,
         );
+        pane.set_command(command);
         let metrics = rasterizer.metrics();
         pane.set_colors(&config.theme);
         pane.set_default_cursor(config.cursor_style, config.cursor_blink);
@@ -719,6 +751,9 @@ impl Running {
             ime_area: None,
             title: String::new(),
             steps,
+            flow: FlowStats::default(),
+            latency: Latency::default(),
+            shown_bytes: 0,
             heap,
             text_shown: false,
             text_pending: false,
@@ -963,10 +998,6 @@ impl Running {
         let Some(fonts) = self.fonts_slot.get().cloned() else {
             return false;
         };
-        log::info!(
-            "polices du système prêtes à {:.0} ms du démarrage",
-            self.steps.total().as_secs_f64() * 1000.0
-        );
         self.rasterizer.set_fonts(Arc::clone(&fonts));
         self.fonts = Some(Arc::clone(&fonts));
         self.atlas.forget_missing();
@@ -1113,6 +1144,13 @@ impl Running {
         // `^` puis Entrée : l'accent en attente part d'abord.
         if let Some(accent) = keymap::pending_accent(&parts) {
             self.pane.text(accent);
+        }
+        // Seulement une touche qui envoie des octets (pas Maj, Ctrl ou
+        // une touche morte seule) : l'écho attendu est le sien.
+        let sends = self.pane.state() == &PaneState::Running
+            && encode_key(&input, self.pane.modes()).is_some_and(|bytes| !bytes.is_empty());
+        if sends {
+            self.latency.key(Instant::now(), self.pane.bytes_received());
         }
         self.pane.key(&input);
         if live {
@@ -1426,18 +1464,24 @@ impl Running {
             self.steps.mark("image 1 : grille");
         }
         let retry = self.paint(output.textures_delta, &primitives, pixels_per_point);
+        if !retry {
+            let (now, bytes) = (Instant::now(), self.shown_bytes);
+            self.flow.frame(now, bytes);
+            if let Some(latency) = self.latency.frame(now, bytes) {
+                log::debug!(
+                    "latence : touche → image {:.1} ms",
+                    latency.as_secs_f64() * 1000.0
+                );
+            }
+        }
         if self.frames == 1 {
-            self.steps.mark("image 1 : présentée");
+            self.steps.milestone(Milestone::FirstFrame);
             self.log_heap("première image");
         }
         if self.text_pending && !retry {
             self.text_pending = false;
             self.text_shown = true;
-            self.steps.mark("première image avec le texte du shell");
-            log::info!(
-                "shell affiché en {:.0} ms",
-                self.steps.total().as_secs_f64() * 1000.0
-            );
+            self.steps.milestone(Milestone::FirstText);
             self.log_heap("invite affichée");
         }
 
@@ -1543,6 +1587,10 @@ impl Running {
         // Avant la lecture : une sortie arrivée pendant la copie redemandera
         // un réveil.
         self.wake.consumed();
+        // Avant la copie : une sortie arrivée pendant la copie sera
+        // comptée à l'image suivante, jamais à une image qui ne la montre
+        // pas.
+        self.shown_bytes = self.pane.bytes_received();
         let event = self.pane.refresh(&mut self.grid);
         self.quads_stale = true;
         // Une sortie rallume le curseur.

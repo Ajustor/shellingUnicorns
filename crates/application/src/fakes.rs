@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use domain::cursor::CursorStyle;
@@ -88,6 +88,8 @@ struct Screen {
     colors: Option<Theme>,
     cell_pixels: Option<(u16, u16)>,
     default_cursor: Option<(CursorStyle, bool)>,
+    /// Les octets écrits à l'écran (écho et `print`).
+    received: Arc<AtomicU64>,
 }
 
 /// Une sélection du faux, en lignes absolues (indices de `lines`) : les
@@ -140,6 +142,8 @@ impl Screen {
     }
 
     fn push_text(&mut self, text: &str) -> usize {
+        self.received
+            .fetch_add(text.len() as u64, Ordering::Relaxed);
         let before = self.lines.len();
         for ch in text.chars() {
             match ch {
@@ -466,6 +470,10 @@ impl TerminalSession for FakeSession {
         lock(&self.screen).title.clone()
     }
 
+    fn bytes_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&lock(&self.screen).received)
+    }
+
     fn set_colors(&mut self, theme: &Theme) {
         lock(&self.screen).colors = Some(theme.clone());
     }
@@ -494,6 +502,8 @@ impl TerminalSession for FakeSession {
 pub struct FakeSessionFactory {
     pub refuse: Option<SessionError>,
     opened: Vec<(String, GridSize)>,
+    /// Les profils ouverts, tels que reçus (programme, arguments…).
+    profiles: Vec<Profile>,
     handles: Vec<FakeSessionHandle>,
     scrollback: Option<u32>,
     replies: Option<(Theme, (u16, u16))>,
@@ -505,6 +515,11 @@ impl FakeSessionFactory {
     /// Le nom du profil et la taille de chaque session ouverte.
     pub fn opened(&self) -> &[(String, GridSize)] {
         &self.opened
+    }
+
+    /// Les profils des sessions ouvertes, en entier.
+    pub fn opened_profiles(&self) -> &[Profile] {
+        &self.profiles
     }
 
     /// La poignée de la dernière session ouverte.
@@ -559,8 +574,10 @@ impl SessionFactory for FakeSessionFactory {
             cell_pixels: None,
             // La session neuve part du curseur réglé de la fabrique.
             default_cursor: self.default_cursor,
+            received: Arc::default(),
         }));
         self.opened.push((profile.name.clone(), size));
+        self.profiles.push(profile.clone());
         self.replies_at_open.push(self.replies.clone());
         self.handles.push(FakeSessionHandle {
             screen: Arc::clone(&screen),

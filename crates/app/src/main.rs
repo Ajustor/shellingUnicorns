@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use application::use_cases::load_config::LoadConfig;
 use domain::keys::Platform;
+use domain::launch::{parse_args, Launch, LaunchError, USAGE};
 use infrastructure::clipboard::SystemClipboard;
 use infrastructure::config::TomlConfigStore;
 use infrastructure::local_session::LocalSessionFactory;
@@ -36,14 +37,56 @@ fn heap_bytes() -> usize {
     HEAP.allocated()
 }
 
+/// Les arguments, sans le nom du binaire ; un argument qui n'est pas de
+/// l'Unicode valide est refusé (il serait déformé en le passant au
+/// programme).
+fn args() -> Result<Vec<String>, LaunchError> {
+    std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|arg| LaunchError::NotUnicode(arg.to_string_lossy().into_owned()))
+        })
+        .collect()
+}
+
 fn main() -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format_timestamp_millis()
         .init();
+    // La ligne de commande, la journalisation prête (une erreur y est
+    // aussi écrite : en release sous Windows, pas de console).
+    let command = match args().and_then(parse_args) {
+        Ok(Launch::Shell) => None,
+        Ok(Launch::Command(mut profile)) => {
+            // Lancé depuis un terminal : le programme part du dossier
+            // courant, pas du dossier personnel.
+            profile.cwd = std::env::current_dir().ok();
+            Some(profile)
+        }
+        Ok(Launch::Help) => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Ok(Launch::Version) => {
+            println!("shellingUnicorns {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Err(error) => {
+            log::error!("ligne de commande : {error}");
+            eprintln!("shelling-unicorns : {error}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
     // Au niveau info : visible avec le filtre par défaut (la cible du
     // binaire est `shelling_unicorns`, pas `app`).
     log::info!("shellingUnicorns {} : démarrage", env!("CARGO_PKG_VERSION"));
+    if let Some(profile) = &command {
+        // Le programme seul en info : les arguments peuvent être privés.
+        log::info!("commande : {}", profile.program);
+        log::debug!("arguments de la commande : {:?}", profile.args);
+    }
     // config.toml (dossier de l'OS, ou SHELLING_UNICORNS_CONFIG_DIR pour
     // les essais) : petits fichiers, lus avant la fenêtre.
     let platform = platform();
@@ -62,6 +105,11 @@ fn main() -> anyhow::Result<()> {
             .map_or_else(|| "pas de dossier".into(), |dir| dir.display().to_string()),
         loaded.issues.len()
     );
+    // Le premier jalon du démarrage (les suivants : `presentation`).
+    log::info!(
+        "démarrage : configuration lue à {:.1} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
     for issue in &loaded.issues {
         log::warn!("configuration : {issue}");
     }
@@ -74,6 +122,7 @@ fn main() -> anyhow::Result<()> {
         // Appelé sur un fil à part, la fenêtre ouverte.
         fonts: Box::new(|| std::sync::Arc::new(FontdbFonts::load())),
         config,
+        command,
         config_issues: loaded.issues,
         config_store,
         opener: Box::new(SystemOpener { platform }),

@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod config;
+pub mod headless;
 pub mod local_session;
 pub mod opener;
 pub mod shell_detector;
