@@ -700,6 +700,8 @@ impl ConfigStore for FakeConfigStore {
 pub struct FakeOpener {
     pub refuse: bool,
     pub log: Log<PathBuf>,
+    /// Les pages demandées.
+    pub urls: Log<String>,
 }
 
 impl FakeOpener {
@@ -714,6 +716,14 @@ impl Opener for FakeOpener {
             return Err(OpenerError("refusé".into()));
         }
         self.log.push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn open_url(&self, url: &str) -> Result<(), OpenerError> {
+        if self.refuse {
+            return Err(OpenerError("refusé".into()));
+        }
+        self.urls.push(url.to_string());
         Ok(())
     }
 }

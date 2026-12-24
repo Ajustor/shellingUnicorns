@@ -27,6 +27,39 @@ fn open_command(platform: Platform, path: &Path) -> (OsString, Vec<OsString>) {
     (OsString::from(program), vec![arg])
 }
 
+/// Le programme et ses arguments pour ouvrir la page `url` : l'URL telle
+/// quelle (aucun `/` changé), jamais par un shell.
+fn open_url_command(platform: Platform, url: &str) -> (OsString, Vec<OsString>) {
+    let program = match platform {
+        Platform::Windows => "explorer.exe",
+        Platform::MacOs => "open",
+        Platform::Linux => "xdg-open",
+    };
+    (OsString::from(program), vec![OsString::from(url)])
+}
+
+/// Lance `program` détaché, sans attendre ce qu'il ouvre.
+fn spawn_detached(program: &OsString, args: &[OsString]) -> Result<(), OpenerError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| OpenerError(format!("{} : {error}", program.to_string_lossy())))?;
+    // Attendu sur un fil à part (pas de processus zombie sous Unix) ; son
+    // code ne dit rien (explorer.exe rend 1 même quand il ouvre).
+    let spawned = std::thread::Builder::new()
+        .name("ouverture".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(error) = spawned {
+        log::warn!("fil d'attente de l'ouverture non lancé : {error}");
+    }
+    Ok(())
+}
+
 /// Ouvre avec la commande du système, sans attendre l'éditeur.
 #[derive(Debug, Clone, Copy)]
 pub struct SystemOpener {
@@ -36,24 +69,12 @@ pub struct SystemOpener {
 impl Opener for SystemOpener {
     fn open(&self, path: &Path) -> Result<(), OpenerError> {
         let (program, args) = open_command(self.platform, path);
-        let mut child = Command::new(&program)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| OpenerError(format!("{} : {error}", program.to_string_lossy())))?;
-        // Attendu sur un fil à part (pas de processus zombie sous Unix) ; son
-        // code ne dit rien (explorer.exe rend 1 même quand il ouvre).
-        let spawned = std::thread::Builder::new()
-            .name("ouverture".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-        if let Err(error) = spawned {
-            log::warn!("fil d'attente de l'ouverture non lancé : {error}");
-        }
-        Ok(())
+        spawn_detached(&program, &args)
+    }
+
+    fn open_url(&self, url: &str) -> Result<(), OpenerError> {
+        let (program, args) = open_url_command(self.platform, url);
+        spawn_detached(&program, &args)
     }
 }
 
@@ -92,5 +113,18 @@ mod tests {
         let path = Path::new("C:\\Users\\a\\config.toml");
         let (_, args) = open_command(Platform::Windows, path);
         assert_eq!(args, vec![OsString::from("C:\\Users\\a\\config.toml")]);
+    }
+
+    #[rstest]
+    #[case(Platform::Windows, "explorer.exe")]
+    #[case(Platform::MacOs, "open")]
+    #[case(Platform::Linux, "xdg-open")]
+    fn une_page_s_ouvre_avec_son_url_telle_quelle(
+        #[case] platform: Platform,
+        #[case] program: &str,
+    ) {
+        let (got, args) = open_url_command(platform, "https://a/b");
+        assert_eq!(got, OsString::from(program));
+        assert_eq!(args, vec![OsString::from("https://a/b")]);
     }
 }

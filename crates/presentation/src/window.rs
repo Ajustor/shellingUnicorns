@@ -44,6 +44,7 @@ use crate::palette::TermPalette;
 use crate::pane::{Pane, PaneEvent, PaneState};
 use crate::settings::{self, Effect};
 use crate::timing::{self, Milestone, Steps};
+use crate::update_news::{restart_flow, BadgeAction, RestartFlow, UpdateNews};
 use crate::wake::Wake;
 use crate::{chrome, fonts_loader, PresentationError, Services};
 
@@ -98,6 +99,8 @@ pub enum UserEvent {
     FontsLoaded,
     /// config.toml ou un thème a changé sur le disque.
     ConfigChanged,
+    /// Une nouvelle du fil des mises à jour.
+    Update,
 }
 
 /// L'application, avant et après la création de la fenêtre.
@@ -111,6 +114,9 @@ pub struct App {
     next_repaint: Option<Instant>,
     /// La première erreur fatale, rendue par `run()` après la boucle.
     pub error: Option<PresentationError>,
+    /// « Redémarrer maintenant » confirmé : la boucle s'est arrêtée pour
+    /// relancer la nouvelle version.
+    restart: bool,
 }
 
 impl App {
@@ -121,8 +127,21 @@ impl App {
             running: None,
             next_repaint: None,
             error: None,
+            restart: false,
         }
     }
+
+    /// La fenêtre s'est fermée pour redémarrer (« Redémarrer maintenant »).
+    pub fn restart_requested(&self) -> bool {
+        self.restart
+    }
+}
+
+/// Ce que la fenêtre garde du fil des mises à jour.
+struct UpdateReceiver {
+    news: std::sync::mpsc::Receiver<UpdateNews>,
+    set_policy: Box<dyn Fn(domain::update::UpdatePolicy) + Send>,
+    site_url: String,
 }
 
 /// La fenêtre ouverte et tout ce qui la dessine.
@@ -237,6 +256,14 @@ struct Running {
     platform: Platform,
     /// La surveillance de la configuration, arrêtée avec la fenêtre.
     _watch: Option<Watch>,
+    /// Le fil des mises à jour, s'il tourne.
+    updates: Option<UpdateReceiver>,
+    /// La dernière nouvelle des mises à jour (pastille).
+    update_news: Option<UpdateNews>,
+    /// Le dialogue « Redémarrer maintenant ? », ouvert pour cette nouvelle.
+    restart_dialog: Option<UpdateNews>,
+    /// Appelé à la première image présentée (fin de l'essai).
+    on_first_frame: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// Les pixels d'une cellule, pour les réponses de la session (CSI 14 t).
@@ -257,6 +284,8 @@ struct FrameOutcome {
     repaint_delay: Duration,
     /// L'image a été sautée et une nouvelle tentative devrait réussir.
     retry: bool,
+    /// « Redémarrer maintenant » : fermer pour relancer.
+    restart: bool,
 }
 
 impl App {
@@ -268,6 +297,11 @@ impl App {
         };
         self.next_repaint = None;
         let outcome = running.frame();
+        if outcome.restart {
+            self.restart = true;
+            event_loop.exit();
+            return;
+        }
         if outcome.close {
             event_loop.exit();
             return;
@@ -325,6 +359,12 @@ impl ApplicationHandler<UserEvent> for App {
             }
             return;
         }
+        if event == UserEvent::Update {
+            if running.poll_updates() {
+                running.request_repaint(&mut self.next_repaint);
+            }
+            return;
+        }
         if event == UserEvent::ConfigChanged {
             running.reload_config();
             if running.pane.poll_exit() == PaneEvent::Close {
@@ -367,6 +407,10 @@ impl ApplicationHandler<UserEvent> for App {
         // navigation au clavier, Tab puis Entrée actionneraient un bouton
         // de la barre de titre (réduire, fermer) pendant qu'on tape.
         match &event {
+            // Le dialogue de redémarrage ouvert : le clavier est à lui
+            // (Échap, Tab, Entrée), rien ne part au shell.
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
+                if running.restart_dialog.is_some() => {}
             WindowEvent::KeyboardInput {
                 event: key,
                 is_synthetic,
@@ -405,17 +449,18 @@ impl ApplicationHandler<UserEvent> for App {
             // titre, bords, bandes), à egui.
             WindowEvent::CursorMoved { position, .. } => {
                 running.cursor_px = Some([position.x as f32, position.y as f32]);
-                if running.pointer_moved() {
+                if running.restart_dialog.is_none() && running.pointer_moved() {
                     return;
                 }
             }
+            // Le dialogue ouvert : la souris est à lui, pas à la grille.
             WindowEvent::MouseInput { state, button, .. } => {
-                if running.mouse_button(*state, *button) {
+                if running.restart_dialog.is_none() && running.mouse_button(*state, *button) {
                     return;
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if running.mouse_wheel(*delta) {
+                if running.restart_dialog.is_none() && running.mouse_wheel(*delta) {
                     return;
                 }
             }
@@ -591,6 +636,8 @@ impl Running {
             opener,
             platform,
             heap,
+            updates,
+            on_first_frame,
             ..
         } = services;
         #[cfg(target_os = "macos")]
@@ -611,6 +658,23 @@ impl Running {
             }
         };
         steps.mark("surveillance de la configuration");
+        // Le fil des mises à jour réveille la boucle à chaque nouvelle.
+        let updates = updates.map(|link| {
+            let proxy = Mutex::new(proxy.clone());
+            let wake: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+                let proxy = proxy.lock().unwrap_or_else(PoisonError::into_inner);
+                // La boucle est fermée : plus personne à prévenir.
+                let _ = proxy.send_event(UserEvent::Update);
+            });
+            if link.waker.set(wake).is_err() {
+                log::warn!("mises à jour : réveil déjà posé");
+            }
+            UpdateReceiver {
+                news: link.news,
+                set_policy: link.set_policy,
+                site_url: link.site_url,
+            }
+        });
         // Les polices du système sur un fil à part : la première image
         // n'attend pas (le repli vient après, à l'arrivée).
         let fonts_slot: Arc<OnceLock<Arc<dyn SystemFonts>>> = Arc::new(OnceLock::new());
@@ -766,6 +830,10 @@ impl Running {
             opener,
             platform,
             _watch: watch,
+            updates,
+            update_news: None,
+            restart_dialog: None,
+            on_first_frame,
         })
     }
 
@@ -897,6 +965,12 @@ impl Running {
                     self.pane.set_preferred(new.shell.clone());
                     self.pane.set_scrollback(new.scrollback);
                 }
+                Effect::Updates => {
+                    log::info!("réglage : updates {:?} → {:?}", old.updates, new.updates);
+                    if let Some(updates) = &self.updates {
+                        (updates.set_policy)(new.updates);
+                    }
+                }
             }
         }
         if !rescale {
@@ -923,6 +997,54 @@ impl Running {
             // même fichier réessaiera.
             self.config.font_family = old.font_family;
             self.config.font_size = old.font_size;
+        }
+    }
+
+    /// Vide les nouvelles du fil des mises à jour et garde la dernière.
+    /// Rend `true` si elle a changé.
+    fn poll_updates(&mut self) -> bool {
+        let Some(updates) = &self.updates else {
+            return false;
+        };
+        let latest = updates.news.try_iter().last();
+        match latest {
+            Some(news) if Some(news) != self.update_news => {
+                log::info!("mises à jour : {}", news.text());
+                self.update_news = Some(news);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Un clic sur la pastille : le site, ou le redémarrage (demandé s'il
+    /// tuerait le shell). Rend `true` s'il faut redémarrer tout de suite.
+    fn update_clicked(&mut self) -> bool {
+        let Some(news) = self.update_news else {
+            return false;
+        };
+        match news.action() {
+            BadgeAction::OpenSite => {
+                if let Some(updates) = &self.updates {
+                    if let Err(error) = self.opener.open_url(&updates.site_url) {
+                        log::warn!("mises à jour : site non ouvert : {error}");
+                    }
+                }
+                false
+            }
+            BadgeAction::Restart => {
+                let live = usize::from(matches!(
+                    self.pane.state(),
+                    PaneState::Running | PaneState::Opening
+                ));
+                match restart_flow(live) {
+                    RestartFlow::Now => true,
+                    RestartFlow::Ask => {
+                        self.restart_dialog = Some(news);
+                        false
+                    }
+                }
+            }
         }
     }
 
@@ -1389,6 +1511,7 @@ impl Running {
         // image montrent son état à jour (fin du processus, titre).
         let mut close = self.refresh_session() == PaneEvent::Close;
         let state_before = self.pane.state().clone();
+        self.poll_updates();
         let ctx = self.egui.egui_ctx().clone();
         egui_winit::update_viewport_info(&mut self.viewport, &ctx, &self.window, false);
         let mut input = self.egui.take_egui_input(&self.window);
@@ -1407,20 +1530,43 @@ impl Running {
         .with_config(settings::banner(
             &self.config_issues,
             self.settings_error.as_deref(),
-        ));
+        ))
+        .with_update(self.update_news, self.restart_dialog);
         if chrome_state.window_title() != self.title {
             self.title = chrome_state.window_title().to_string();
             self.window.set_title(&self.title);
         }
         let mut grid_area = egui::Rect::NOTHING;
         let mut open_settings = false;
+        let mut update_clicked = false;
+        let mut restart_choice = None;
         let output = ctx.run_ui(input, |ui| {
             let chrome = chrome::ui(ui, &chrome_state);
             grid_area = chrome.grid;
             open_settings = chrome.open_settings;
+            update_clicked = chrome.update_clicked;
+            restart_choice = chrome.restart;
         });
         if open_settings {
             self.open_settings();
+        }
+        let mut restart = false;
+        let mut repaint_now = false;
+        if update_clicked {
+            restart = self.update_clicked();
+            repaint_now = true;
+        }
+        match restart_choice {
+            Some(true) => {
+                log::info!("mises à jour : redémarrage confirmé");
+                self.restart_dialog = None;
+                restart = true;
+            }
+            Some(false) => {
+                self.restart_dialog = None;
+                repaint_now = true;
+            }
+            None => {}
         }
         if self.frames == 1 {
             self.steps.mark("image 1 : egui");
@@ -1459,7 +1605,7 @@ impl Running {
         // L'état a changé après la mise en page (relu après un
         // redimensionnement) : l'interface de cette image est en retard.
         let mut repaint_delay = repaint_delay;
-        if *self.pane.state() != state_before {
+        if *self.pane.state() != state_before || repaint_now {
             repaint_delay = Duration::ZERO;
         }
         if self.frames == 1 {
@@ -1480,6 +1626,13 @@ impl Running {
             self.steps.milestone(Milestone::FirstFrame);
             self.log_heap("première image");
         }
+        // La première image vraiment présentée valide l'essai d'une
+        // nouvelle version (une seule fois).
+        if !retry {
+            if let Some(on_first_frame) = self.on_first_frame.take() {
+                on_first_frame();
+            }
+        }
         if self.text_pending && !retry {
             self.text_pending = false;
             self.text_shown = true;
@@ -1491,6 +1644,7 @@ impl Running {
             close,
             repaint_delay,
             retry,
+            restart,
         }
     }
 

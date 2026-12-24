@@ -30,6 +30,8 @@ pub enum Effect {
     Padding,
     /// Le shell et l'historique : pour les sessions ouvertes ensuite.
     NextSession,
+    /// La politique des mises à jour : au fil des mises à jour.
+    Updates,
 }
 
 /// Les effets du passage de `old` à `new`, dans l'ordre ci-dessus, chacun
@@ -57,6 +59,7 @@ pub fn apply(old: &Config, new: &Config) -> Vec<Effect> {
             old.shell != new.shell || old.scrollback != new.scrollback,
             Effect::NextSession,
         ),
+        (old.updates != new.updates, Effect::Updates),
     ];
     changes
         .into_iter()
@@ -127,6 +130,7 @@ mod tests {
     use domain::keys::{KeyBindings, OptionAsAlt, Platform};
     use domain::session::CloseOnExit;
     use domain::theme::Theme;
+    use domain::update::UpdatePolicy;
     use rstest::rstest;
 
     fn base() -> Config {
@@ -153,6 +157,7 @@ mod tests {
     #[case::marge(Config { padding: 12, ..base() }, vec![Effect::Padding])]
     #[case::shell(Config { shell: Some("cmd".into()), ..base() }, vec![Effect::NextSession])]
     #[case::historique(Config { scrollback: 0, ..base() }, vec![Effect::NextSession])]
+    #[case::mises_a_jour(Config { updates: UpdatePolicy::Off, ..base() }, vec![Effect::Updates])]
     fn chaque_changement_a_son_effet(#[case] new: Config, #[case] expected: Vec<Effect>) {
         assert_eq!(apply(&base(), &new), expected);
     }

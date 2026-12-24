@@ -150,6 +150,8 @@ fn main() -> anyhow::Result<()> {
         heap: Some(heap_bytes),
         #[cfg(not(feature = "memstats"))]
         heap: None,
+        updates: None,
+        on_first_frame: None,
     };
     presentation::run(services)?;
     Ok(())

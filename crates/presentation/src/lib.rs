@@ -22,6 +22,7 @@ mod pane;
 mod procedural;
 mod settings;
 mod timing;
+pub mod update_news;
 mod wake;
 mod window;
 
@@ -46,6 +47,30 @@ pub enum PresentationError {
 /// Le chargement des polices du système.
 pub type FontsLoader =
     Box<dyn FnOnce() -> std::sync::Arc<dyn application::ports::SystemFonts> + Send>;
+
+/// Le réveil de la boucle, posé par la fenêtre dès qu'elle existe.
+pub type Waker = std::sync::Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>;
+
+/// Le lien avec le fil des mises à jour (créé par l'app).
+pub struct UpdateLink {
+    /// Les nouvelles du fil.
+    pub news: std::sync::mpsc::Receiver<update_news::UpdateNews>,
+    /// Rempli par la fenêtre dès que la boucle existe : réveille la boucle
+    /// quand une nouvelle arrive.
+    pub waker: Waker,
+    /// La politique relue dans config.toml (effet `Updates`).
+    pub set_policy: Box<dyn Fn(domain::update::UpdatePolicy) + Send>,
+    /// La page du site (nouvelle version seulement annoncée).
+    pub site_url: String,
+}
+
+/// Comment la fenêtre s'est fermée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Closed,
+    /// « Redémarrer maintenant » confirmé : l'app relance la nouvelle version.
+    Restart,
+}
 
 /// Ce que la composition donne à la fenêtre : les ports et la configuration.
 pub struct Services {
@@ -75,14 +100,25 @@ pub struct Services {
     /// Les octets du tas Rust en cours, si l'app les compte (feature
     /// `memstats`) : journalisés après la première image et l'invite.
     pub heap: Option<fn() -> usize>,
+    /// Le fil des mises à jour, s'il tourne.
+    pub updates: Option<UpdateLink>,
+    /// Appelé une fois, à la première image présentée (fin de l'essai
+    /// d'une nouvelle version).
+    pub on_first_frame: Option<Box<dyn FnOnce() + Send>>,
 }
 
-/// Ouvre la fenêtre et rend la main quand elle est fermée.
-pub fn run(services: Services) -> Result<(), PresentationError> {
+/// Ouvre la fenêtre et rend la main quand elle est fermée, en disant
+/// comment.
+pub fn run(services: Services) -> Result<Exit, PresentationError> {
     timing::set_start(services.started);
     let event_loop = EventLoop::<window::UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = window::App::new(services, event_loop.create_proxy());
     event_loop.run_app(&mut app)?;
-    app.error.map_or(Ok(()), Err)
+    let exit = if app.restart_requested() {
+        Exit::Restart
+    } else {
+        Exit::Closed
+    };
+    app.error.map_or(Ok(exit), Err)
 }
