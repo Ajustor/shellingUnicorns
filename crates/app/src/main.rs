@@ -159,12 +159,15 @@ fn main() -> anyhow::Result<()> {
     // qui ouvre une fenêtre (pas pour --help, --version, ni une erreur
     // d'usage, sortis plus haut).
     let trial = exe.clone().zip(current);
+    // Tenu jusqu'à la sortie : l'essai de cette version vit.
+    let mut _trial_lock = None;
     if let Some((exe, current)) = &trial {
-        if guard::launch_guard(exe, *current, now(), &restore_previous) == guard::Guarded::Relaunch
-        {
+        let (next, lock) = guard::launch_guard(exe, *current, now(), &restore_previous);
+        if next == guard::Guarded::Relaunch {
             relaunch(exe);
             return Ok(());
         }
+        _trial_lock = lock;
     }
     if let Some(profile) = &command {
         // Le programme seul en info : les arguments peuvent être privés.

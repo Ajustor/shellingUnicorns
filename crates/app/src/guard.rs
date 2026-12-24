@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use application::errors::UpdateError;
 use domain::update::{first_frame_ends_trial, on_launch, LaunchStep, Trial, Version};
-use infrastructure::update::install::old_path;
-use infrastructure::update::state::UpdateState;
+use infrastructure::update::install::{lock_path, old_path, take_lock, FileLock};
+use infrastructure::update::state::{hold_trial, trial_alive, UpdateState};
 
 /// Ce que `main` fait après la garde.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +26,15 @@ pub enum Guarded {
 pub type Restore<'a> = &'a dyn Fn(&Path, &Path) -> Result<(), UpdateError>;
 
 /// La garde, pour `exe` en version `current`, à l'heure `now` (secondes
-/// Unix).
-pub fn launch_guard(exe: &Path, current: Version, now: u64, restore: Restore<'_>) -> Guarded {
+/// Unix). Rend aussi le verrou de l'essai quand ce lancement en commence
+/// un : à garder jusqu'à la sortie du processus (il dit aux autres
+/// lancements que l'essai vit).
+pub fn launch_guard(
+    exe: &Path,
+    current: Version,
+    now: u64,
+    restore: Restore<'_>,
+) -> (Guarded, Option<FileLock>) {
     let state = UpdateState::for_exe(exe);
     let old = old_path(exe);
     let trial = state.read();
@@ -36,33 +43,62 @@ pub fn launch_guard(exe: &Path, current: Version, now: u64, restore: Restore<'_>
         // lancement.
         state.clear();
     }
-    match on_launch(trial, current, old.is_file(), now) {
-        LaunchStep::Nothing => Guarded::Continue,
+    match on_launch(trial, current, old.is_file(), trial_alive(exe), now) {
+        LaunchStep::Nothing => (Guarded::Continue, None),
         LaunchStep::MarkStarted(v) => {
+            // Le verrou d'abord : dès que `started` est écrit, un autre
+            // lancement doit voir l'essai vivant.
+            let lock = match hold_trial(exe) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    log::warn!("mises à jour : verrou de l'essai non pris : {e}");
+                    None
+                }
+            };
             if let Err(e) = state.write(Trial::Started(v, now)) {
                 log::warn!("mises à jour : essai de {v} non noté : {e}");
             }
-            Guarded::Continue
+            (Guarded::Continue, lock)
         }
         LaunchStep::Forget => {
             state.clear();
-            Guarded::Continue
+            (Guarded::Continue, None)
         }
-        LaunchStep::RollBack(v) => {
-            log::error!("la version {v} a planté avant sa première image : retour à la précédente");
-            match restore(&old, exe) {
-                Ok(()) => {
-                    if let Err(e) = state.write(Trial::RolledBack(v)) {
-                        log::warn!("mises à jour : retour non noté : {e}");
-                    }
-                    Guarded::Relaunch
-                }
-                Err(e) => {
-                    log::error!("mises à jour : retour impossible : {e}");
-                    state.clear();
-                    Guarded::Continue
-                }
+        LaunchStep::RollBack(v) => (roll_back(exe, &state, &old, v, restore), None),
+    }
+}
+
+/// Le retour à `.old`, sous le verrou du remplacement (jamais pendant
+/// qu'une autre fenêtre installe). Raté : l'état reste, le prochain
+/// lancement réessaiera.
+fn roll_back(
+    exe: &Path,
+    state: &UpdateState,
+    old: &Path,
+    v: Version,
+    restore: Restore<'_>,
+) -> Guarded {
+    let _lock = match take_lock(&lock_path(exe)) {
+        Ok(lock) => lock,
+        Err(e) => {
+            log::warn!("mises à jour : retour remis à plus tard : {e}");
+            return Guarded::Continue;
+        }
+    };
+    log::error!("la version {v} a planté avant sa première image : retour à la précédente");
+    match restore(old, exe) {
+        Ok(()) => {
+            if let Err(e) = state.write(Trial::RolledBack(v)) {
+                // Sans `rolled-back`, au moins plus de `started` : la
+                // version remise ne se croira pas plantée.
+                log::error!("mises à jour : retour non noté ({e}) : état effacé");
+                state.clear();
             }
+            Guarded::Relaunch
+        }
+        Err(e) => {
+            log::error!("mises à jour : retour impossible : {e}");
+            Guarded::Continue
         }
     }
 }
@@ -128,7 +164,7 @@ mod tests {
     #[test]
     fn premier_lancement_d_une_version_installee() {
         let c = copy(Some("pending 0.1.1\n"), true);
-        assert_eq!(launch_guard(&c.exe, V, T, &never), Guarded::Continue);
+        assert_eq!(launch_guard(&c.exe, V, T, &never).0, Guarded::Continue);
         assert_eq!(
             state_of(&c.exe).as_deref(),
             Some("started 0.1.1 1767000000\n")
@@ -148,26 +184,73 @@ mod tests {
             Ok(())
         };
         let later = T + STARTUP_GRACE_SECS + 1;
-        assert_eq!(launch_guard(&c.exe, V, later, &restore), Guarded::Relaunch);
+        assert_eq!(
+            launch_guard(&c.exe, V, later, &restore).0,
+            Guarded::Relaunch
+        );
         assert!(restored.get());
         assert_eq!(std::fs::read(&c.exe).expect("exe"), b"ancienne");
         assert_eq!(state_of(&c.exe).as_deref(), Some("rolled-back 0.1.1\n"));
     }
 
     #[test]
-    fn un_retour_rate_oublie_l_etat_et_continue() {
+    fn un_retour_rate_garde_l_etat_et_continue() {
         let c = copy(Some("started 0.1.1 1767000000"), true);
         let restore = |_: &Path, _: &Path| Err(UpdateError::Install("refusé".into()));
         let later = T + STARTUP_GRACE_SECS + 1;
-        assert_eq!(launch_guard(&c.exe, V, later, &restore), Guarded::Continue);
-        assert_eq!(state_of(&c.exe), None);
+        assert_eq!(
+            launch_guard(&c.exe, V, later, &restore).0,
+            Guarded::Continue
+        );
+        // Le prochain lancement réessaiera.
+        assert_eq!(
+            state_of(&c.exe).as_deref(),
+            Some("started 0.1.1 1767000000")
+        );
         assert_eq!(std::fs::read(&c.exe).expect("exe"), b"nouvelle");
+        assert!(old_path(&c.exe).exists());
+    }
+
+    #[test]
+    fn le_premier_lancement_tient_le_verrou_de_l_essai() {
+        let c = copy(Some("pending 0.1.1\n"), true);
+        let (next, lock) = launch_guard(&c.exe, V, T, &never);
+        assert_eq!(next, Guarded::Continue);
+        assert!(lock.is_some());
+        assert!(trial_alive(&c.exe));
+        // Ce processus vit : même longtemps après, sans image, pas de retour.
+        let later = T + STARTUP_GRACE_SECS + 100;
+        assert_eq!(launch_guard(&c.exe, V, later, &never).0, Guarded::Continue);
+        assert!(old_path(&c.exe).exists());
+        drop(lock);
+        // Mort sans image : le lancement suivant revient en arrière.
+        let restore = |old: &Path, exe: &Path| {
+            std::fs::rename(old, exe).expect("remis");
+            Ok(())
+        };
+        assert_eq!(
+            launch_guard(&c.exe, V, later, &restore).0,
+            Guarded::Relaunch
+        );
+    }
+
+    #[test]
+    fn pas_de_retour_pendant_qu_une_autre_fenetre_installe() {
+        let c = copy(Some("started 0.1.1 1767000000"), true);
+        let held = take_lock(&lock_path(&c.exe)).expect("verrou");
+        let later = T + STARTUP_GRACE_SECS + 1;
+        assert_eq!(launch_guard(&c.exe, V, later, &never).0, Guarded::Continue);
+        assert_eq!(
+            state_of(&c.exe).as_deref(),
+            Some("started 0.1.1 1767000000")
+        );
+        drop(held);
     }
 
     #[test]
     fn une_autre_fenetre_qui_demarre_n_est_pas_un_plantage() {
         let c = copy(Some("started 0.1.1 1767000000"), true);
-        assert_eq!(launch_guard(&c.exe, V, T + 5, &never), Guarded::Continue);
+        assert_eq!(launch_guard(&c.exe, V, T + 5, &never).0, Guarded::Continue);
         assert_eq!(
             state_of(&c.exe).as_deref(),
             Some("started 0.1.1 1767000000")
@@ -178,14 +261,14 @@ mod tests {
     #[test]
     fn sans_old_un_plantage_oublie_l_etat() {
         let c = copy(Some("started 0.1.1 1"), false);
-        assert_eq!(launch_guard(&c.exe, V, T, &never), Guarded::Continue);
+        assert_eq!(launch_guard(&c.exe, V, T, &never).0, Guarded::Continue);
         assert_eq!(state_of(&c.exe), None);
     }
 
     #[test]
     fn apres_un_retour_l_etat_reste_pour_l_ancienne() {
         let c = copy(Some("rolled-back 0.2.0"), false);
-        assert_eq!(launch_guard(&c.exe, V, T, &never), Guarded::Continue);
+        assert_eq!(launch_guard(&c.exe, V, T, &never).0, Guarded::Continue);
         assert_eq!(state_of(&c.exe).as_deref(), Some("rolled-back 0.2.0"));
         // La première image d'une version qui n'est pas en essai ne
         // touche à rien.
@@ -196,7 +279,7 @@ mod tests {
     #[test]
     fn un_etat_illisible_est_oublie() {
         let c = copy(Some(""), true);
-        assert_eq!(launch_guard(&c.exe, V, T, &never), Guarded::Continue);
+        assert_eq!(launch_guard(&c.exe, V, T, &never).0, Guarded::Continue);
         assert_eq!(state_of(&c.exe), None);
         assert!(old_path(&c.exe).exists());
     }
@@ -204,7 +287,7 @@ mod tests {
     #[test]
     fn sans_etat_rien_ne_change() {
         let c = copy(None, true);
-        assert_eq!(launch_guard(&c.exe, V, T, &never), Guarded::Continue);
+        assert_eq!(launch_guard(&c.exe, V, T, &never).0, Guarded::Continue);
         first_frame(&c.exe, V);
         assert_eq!(state_of(&c.exe), None);
         assert!(

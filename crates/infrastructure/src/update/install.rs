@@ -4,12 +4,14 @@
 //! fois toutes les fenêtres fermées. Repris de dictatingUnicorns.
 //!
 //! Le chemin de l'exécutable est toujours passé en paramètre (capturé une
-//! fois au lancement) ; le dernier geste, l'échange des fichiers, passe par
-//! une fonction [`Swap`] : `self_replace` dans l'app, un simple renommage
-//! dans les tests (qui ne remplacent jamais leur propre exécutable).
+//! fois au lancement). Avant tout geste, une vérification [`Preflight`]
+//! (dans l'app : `exe` est bien l'exécutable en cours, que `self_replace`
+//! remplace) ; le dernier geste, l'échange des fichiers, passe par une
+//! fonction [`Swap`] : `self_replace` dans l'app, un simple renommage dans
+//! les tests (qui ne remplacent jamais leur propre exécutable).
 
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -22,8 +24,8 @@ use super::manifest::InstallKind;
 /// Le préfixe des fichiers et dossiers de transit.
 pub const STAGING_PREFIX: &str = "shellingUnicorns-update";
 
-/// Un verrou plus vieux (plantage pendant une installation) est repris.
-const STALE_LOCK_SECS: u64 = 60 * 60;
+/// Les `.msi` posés il y a plus longtemps sont effacés (au mieux).
+const STAGING_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(crate) fn install_error(e: impl std::fmt::Display) -> UpdateError {
     UpdateError::Install(e.to_string())
@@ -32,11 +34,33 @@ pub(crate) fn install_error(e: impl std::fmt::Display) -> UpdateError {
 /// Met le fichier `staged` à la place de l'exécutable `exe`.
 pub type Swap = fn(staged: &Path, exe: &Path) -> Result<(), UpdateError>;
 
+/// Vérifie, avant tout geste, que l'on peut remplacer `exe`.
+pub type Preflight = fn(exe: &Path) -> Result<(), UpdateError>;
+
 /// L'échange de l'app : `self_replace`, qui remplace l'exécutable **en
-/// cours** (il relit `current_exe()` lui-même ; `exe` en est la copie
-/// capturée au lancement). Jamais appelé par un test.
+/// cours** (il relit `current_exe()` lui-même et ignore `exe` : d'où
+/// [`is_running_exe`] avant). Jamais appelé par un test.
 pub fn self_replace_swap(staged: &Path, _exe: &Path) -> Result<(), UpdateError> {
     self_replace::self_replace(staged).map_err(install_error)
+}
+
+/// `exe` est-il l'exécutable en cours ? Refusé sinon, et quand
+/// `current_exe()` ne se résout plus (sous Linux, `/proc/self/exe` finit
+/// par « (deleted) » une fois le fichier remplacé).
+pub fn is_running_exe(exe: &Path) -> Result<(), UpdateError> {
+    let running = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| install_error(format!("exécutable en cours introuvable : {e}")))?;
+    let target = std::fs::canonicalize(exe).map_err(install_error)?;
+    if running == target {
+        Ok(())
+    } else {
+        Err(install_error(format!(
+            "{} n'est pas l'exécutable en cours ({})",
+            target.display(),
+            running.display()
+        )))
+    }
 }
 
 /// `<chemin complet>` suivi de `suffix` (`a.exe` → `a.exe.old`).
@@ -61,63 +85,59 @@ pub fn lock_path(exe: &Path) -> PathBuf {
     beside(exe, ".update-lock")
 }
 
-/// Un verrou de cet âge (secondes) est-il celui d'une installation morte ?
-pub fn lock_is_stale(age_secs: u64) -> bool {
-    age_secs > STALE_LOCK_SECS
+/// Le verrou tenu par le processus d'un essai, toute sa vie : un autre
+/// lancement sait ainsi qu'il n'a pas planté.
+pub fn trial_path(exe: &Path) -> PathBuf {
+    beside(exe, ".update-trial")
 }
 
-/// Le verrou tenu : effacé en sortant de portée, quoi qu'il arrive.
+/// Un verrou du système sur un fichier, rendu par le système à la
+/// fermeture (sortie ou plantage du processus) : jamais périmé. Le fichier
+/// reste (l'effacer pendant qu'un autre le verrouille ferait deux verrous).
 #[derive(Debug)]
-pub struct LockGuard(PathBuf);
+pub struct FileLock(#[allow(dead_code)] File);
 
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_file(&self.0) {
-            log::warn!(
-                "mises à jour : verrou {} non effacé : {e}",
-                self.0.display()
-            );
-        }
+/// Verrouille `path` (créé s'il manque) ; `None` s'il est déjà tenu.
+pub fn try_lock_file(path: &Path) -> std::io::Result<Option<FileLock>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLock(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
     }
 }
 
-fn create_lock(path: &Path) -> std::io::Result<LockGuard> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map(|_| LockGuard(path.to_path_buf()))
-}
-
-/// Prend le verrou par création exclusive. Déjà pris : une autre fenêtre
-/// installe (erreur), sauf s'il est périmé (repris une fois).
-pub fn take_lock(path: &Path) -> Result<LockGuard, UpdateError> {
-    match create_lock(path) {
-        Ok(guard) => Ok(guard),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            let age = std::fs::metadata(path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|at| SystemTime::now().duration_since(at).ok())
-                .map_or(0, |d: Duration| d.as_secs());
-            if !lock_is_stale(age) {
-                return Err(UpdateError::Install(
-                    "une autre fenêtre installe déjà".into(),
-                ));
-            }
-            log::warn!("mises à jour : verrou périmé ({age} s), repris");
-            std::fs::remove_file(path).map_err(install_error)?;
-            create_lock(path).map_err(install_error)
-        }
+/// Prend le verrou du remplacement ; déjà tenu : une autre fenêtre
+/// installe (ou revient en arrière).
+pub fn take_lock(path: &Path) -> Result<FileLock, UpdateError> {
+    match try_lock_file(path) {
+        Ok(Some(lock)) => Ok(lock),
+        Ok(None) => Err(UpdateError::Install(
+            "une autre fenêtre installe déjà".into(),
+        )),
         Err(e) => Err(install_error(e)),
     }
 }
 
+/// Le chemin comparé sans la casse (Windows), résolu s'il existe.
+fn normalized(path: &Path) -> PathBuf {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
 /// Les installations MSI vivent dans Program Files : l'installeur doit
-/// faire la mise à jour.
+/// faire la mise à jour. Comparaison sans la casse, chemins résolus.
 pub fn kind_for_location(exe: Option<&Path>, program_files: Option<OsString>) -> InstallKind {
     let in_program_files = exe
-        .and_then(|exe| Some(exe.starts_with(program_files?)))
+        .and_then(|exe| {
+            let program_files = PathBuf::from(program_files?);
+            Some(normalized(exe).starts_with(normalized(&program_files)))
+        })
         .unwrap_or(false);
     if in_program_files {
         InstallKind::Msi
@@ -153,15 +173,51 @@ pub fn verify_digest(bytes: &[u8], expected: &str) -> Result<(), UpdateError> {
     }
 }
 
+/// Efface (au mieux) les fichiers et dossiers de transit de `dir` plus
+/// vieux que `max_age` : les `.msi` des mises à jour passées.
+pub fn clean_old_staging(dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(STAGING_PREFIX) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| SystemTime::now().duration_since(at).ok())
+            .is_some_and(|age| age >= max_age);
+        if !old {
+            continue;
+        }
+        let path = entry.path();
+        let removed = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(e) = removed {
+            log::debug!("mises à jour : {} non effacé : {e}", path.display());
+        }
+    }
+}
+
 /// Écrit le `.msi` dans un nouveau dossier privé qui survit à l'app, pour
 /// que `msiexec` le lise après sa fermeture. `parent` : le dossier
-/// temporaire du système si `None`. `name` est un nom fixe de l'app.
+/// temporaire du système si `None` (les anciens y sont effacés). `name`
+/// est un nom fixe de l'app.
 pub fn stage_msi(name: &str, bytes: &[u8], parent: Option<&Path>) -> Result<PathBuf, UpdateError> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(STAGING_PREFIX);
     let dir = match parent {
         Some(parent) => builder.tempdir_in(parent),
-        None => builder.tempdir(),
+        None => {
+            clean_old_staging(&std::env::temp_dir(), STAGING_MAX_AGE);
+            builder.tempdir()
+        }
     }
     .map_err(install_error)?;
     let path = dir.path().join(name);
@@ -170,14 +226,25 @@ pub fn stage_msi(name: &str, bytes: &[u8], parent: Option<&Path>) -> Result<Path
     Ok(path)
 }
 
-/// Remplace `exe` par `bytes` : écrits d'abord à côté (même disque), puis
-/// `exe` copié en `<exe>.old`, puis l'échange. Si l'échange échoue, la
-/// copie `.old` est retirée (rien n'a changé) ; si l'échange a laissé
-/// `exe` absent (sous Windows, `self_replace` déplace l'exécutable avant
-/// de copier le nouveau), `.old` est remis à sa place.
-pub fn replace_binary_with(bytes: &[u8], exe: &Path, swap: Swap) -> Result<(), UpdateError> {
+/// Remplace `exe` par `bytes`, après `preflight` (refusé : rien n'est
+/// touché). Les octets sont écrits à côté (même disque), `exe` est copié
+/// de côté, puis l'échange :
+/// - réussi : la copie devient `<exe>.old`, sauf si `keep_old` (un essai
+///   est en cours : `.old` est la dernière version qui a marché, et le
+///   reste) ;
+/// - raté : `.old` n'est jamais touché ; si l'échange a laissé `exe`
+///   absent (sous Windows, `self_replace` déplace l'exécutable avant de
+///   copier le nouveau), la copie est remise à sa place.
+pub fn replace_binary_with(
+    bytes: &[u8],
+    exe: &Path,
+    keep_old: bool,
+    swap: Swap,
+    preflight: Preflight,
+) -> Result<(), UpdateError> {
     use std::io::Write;
 
+    preflight(exe)?;
     let dir = exe
         .parent()
         .ok_or_else(|| install_error("dossier de l'application introuvable"))?;
@@ -195,34 +262,67 @@ pub fn replace_binary_with(bytes: &[u8], exe: &Path, swap: Swap) -> Result<(), U
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
             .map_err(install_error)?;
     }
-    let old = old_path(exe);
+    let backup = tempfile::Builder::new()
+        .prefix(STAGING_PREFIX)
+        .tempfile_in(dir)
+        .map_err(install_error)?
+        .into_temp_path();
     // Permissions comprises sous Unix.
-    std::fs::copy(exe, &old).map_err(install_error)?;
+    std::fs::copy(exe, &backup).map_err(install_error)?;
     if let Err(e) = swap(&staged, exe) {
-        if exe.exists() {
-            if let Err(removed) = std::fs::remove_file(&old) {
-                log::warn!("mises à jour : {} non retiré : {removed}", old.display());
+        if !exe.exists() {
+            if let Err(restored) = backup.persist(exe) {
+                log::error!(
+                    "mises à jour : {} absent et non remis : {}",
+                    exe.display(),
+                    restored.error
+                );
             }
-        } else if let Err(restored) = std::fs::rename(&old, exe) {
-            log::error!(
-                "mises à jour : {} absent et {} non remis : {restored}",
-                exe.display(),
-                old.display()
-            );
         }
         return Err(e);
+    }
+    if keep_old {
+        log::info!(
+            "mises à jour : essai en cours, {} gardé",
+            old_path(exe).display()
+        );
+    } else if let Err(e) = backup.persist(old_path(exe)) {
+        // La mise à jour est faite ; seul le retour en arrière manquera.
+        log::error!(
+            "mises à jour : {} non écrit : {}",
+            old_path(exe).display(),
+            e.error
+        );
     }
     Ok(())
 }
 
 /// Remplace l'exécutable en cours (`exe`, capturé au lancement).
-pub fn replace_binary(bytes: &[u8], exe: &Path) -> Result<(), UpdateError> {
-    replace_binary_with(bytes, exe, self_replace_swap)
+pub fn replace_binary(bytes: &[u8], exe: &Path, keep_old: bool) -> Result<(), UpdateError> {
+    replace_binary_with(bytes, exe, keep_old, self_replace_swap, is_running_exe)
 }
 
-/// Remet `old` à la place de `exe`, puis le retire.
-pub fn restore_previous_with(old: &Path, exe: &Path, swap: Swap) -> Result<(), UpdateError> {
-    swap(old, exe)?;
+/// Remet `old` à la place de `exe`, puis le retire. Si l'échange échoue
+/// en laissant `exe` absent, `old` y est copié (et gardé) : il y a
+/// toujours un exécutable.
+pub fn restore_previous_with(
+    old: &Path,
+    exe: &Path,
+    swap: Swap,
+    preflight: Preflight,
+) -> Result<(), UpdateError> {
+    preflight(exe)?;
+    if let Err(e) = swap(old, exe) {
+        if !exe.exists() {
+            if let Err(copied) = std::fs::copy(old, exe) {
+                log::error!(
+                    "mises à jour : {} absent et non remis : {copied}",
+                    exe.display()
+                );
+            }
+        }
+        return Err(e);
+    }
     match std::fs::remove_file(old) {
         Err(e) if e.kind() != ErrorKind::NotFound => {
             log::warn!("mises à jour : {} non retiré : {e}", old.display());
@@ -234,17 +334,28 @@ pub fn restore_previous_with(old: &Path, exe: &Path, swap: Swap) -> Result<(), U
 
 /// Le retour à la version d'avant, dans l'app (`self_replace`).
 pub fn restore_previous(old: &Path, exe: &Path) -> Result<(), UpdateError> {
-    restore_previous_with(old, exe, self_replace_swap)
+    restore_previous_with(old, exe, self_replace_swap, is_running_exe)
+}
+
+/// Ce que le script du `.msi` doit savoir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MsiJob<'a> {
+    pub msi: &'a Path,
+    /// Le SHA-256 du manifeste signé : revérifié juste avant `msiexec`.
+    pub sha256: &'a str,
+    pub exe: &'a Path,
+    pub version: &'a str,
+    /// Rouvrir l'app après (« Redémarrer maintenant »), quelle que soit
+    /// l'issue de l'installation.
+    pub relaunch: bool,
 }
 
 /// Lance le script du `.msi` (voir [`msi_script`]), détaché.
-pub fn run_msi(msi: &Path, exe: &Path, version: &str, relaunch: bool) -> std::io::Result<()> {
+pub fn run_msi(job: &MsiJob<'_>) -> std::io::Result<()> {
     let mut cmd = std::process::Command::new(powershell_exe());
     cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden"])
         .arg("-EncodedCommand")
-        .arg(encode_powershell_command(&msi_script(
-            msi, exe, version, relaunch,
-        )));
+        .arg(encode_powershell_command(&msi_script(job)));
     detached(&mut cmd);
     cmd.spawn().map(|_| ())
 }
@@ -274,37 +385,58 @@ pub(crate) fn detached(cmd: &mut std::process::Command) {
     }
 }
 
-/// Le PowerShell qui installe `msi` : il attend que toutes les fenêtres
-/// de l'app soient fermées (sinon le MSI remplacerait un exe ouvert, et le
-/// Restart Manager pourrait fermer les autres fenêtres et leurs shells),
-/// n'installe pas si une autre fenêtre l'a déjà fait (`exe` est déjà en
-/// `version`), puis relance `exe` seulement si `relaunch`. `/passive`
-/// montre une barre de progression et demande les droits
-/// d'administrateur ; `MajorUpgrade` retire l'ancienne version.
-pub fn msi_script(msi: &Path, exe: &Path, version: &str, relaunch: bool) -> String {
+/// Le PowerShell qui installe le `.msi` :
+/// 1. il attend que toutes les fenêtres de l'app (même chemin, même
+///    session) soient fermées : sinon le MSI remplacerait un exe ouvert, et
+///    le Restart Manager pourrait fermer les autres fenêtres et leurs
+///    shells ;
+/// 2. un seul script à la fois par version (mutex de la session), et pas
+///    de second `msiexec` (ni de seconde demande UAC) dans les 10 minutes
+///    qui suivent une tentative : plusieurs fenêtres posent chacune leur
+///    `.msi`, un seul s'installe ;
+/// 3. le SHA-256 du `.msi` est revérifié juste avant `msiexec` (le fichier
+///    a attendu dans un dossier où l'utilisateur écrit) : faux, rien ne
+///    s'installe ;
+/// 4. `msiexec` par son chemin complet, `/passive` (barre de progression,
+///    demande UAC ; `/quiet` échouerait sans élévation) ;
+/// 5. le dossier du `.msi` est effacé, puis l'app est relancée si
+///    `relaunch`, quelle que soit l'issue (UAC refusé : 1602).
+pub fn msi_script(job: &MsiJob<'_>) -> String {
     let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
     let literal = |p: &Path| quote(&p.display().to_string());
-    let arg = |p: &Path| format!("'\"{}\"'", p.display().to_string().replace('\'', "''"));
-    let process = exe
+    let process = job
+        .exe
         .file_stem()
         .map_or_else(|| "shelling-unicorns".into(), |s| s.to_string_lossy());
-    let start = if relaunch {
-        format!("Start-Process -FilePath {}", literal(exe))
+    let relaunch = if job.relaunch {
+        "Start-Process -FilePath $exe\n"
     } else {
-        String::new()
+        ""
     };
     format!(
-        "while (Get-Process -Name {process} -ErrorAction SilentlyContinue) {{ Start-Sleep -Seconds 2 }}\n\
-         $installed = (Get-Item -LiteralPath {exe}).VersionInfo.ProductVersion -eq {version}\n\
-         if ($installed) {{ {start} }} else {{\n\
-         $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i',{msi},'/passive' -Wait -PassThru\n\
-         # 3010 : réussi, redémarrage de Windows demandé\n\
-         if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) {{ {start} }}\n\
-         }}\n",
+        "$exe = {exe}\n\
+         $msi = {msi}\n\
+         $session = (Get-Process -Id $PID).SessionId\n\
+         while (Get-Process -Name {process} -ErrorAction SilentlyContinue | Where-Object {{ $_.SessionId -eq $session -and $_.Path -eq $exe }}) {{ Start-Sleep -Seconds 2 }}\n\
+         $mutex = New-Object System.Threading.Mutex($false, {mutex})\n\
+         [void]$mutex.WaitOne()\n\
+         try {{\n\
+         $tried = Join-Path $env:TEMP {tried}\n\
+         $recent = (Test-Path -LiteralPath $tried) -and ((Get-Item -LiteralPath $tried).LastWriteTime -gt (Get-Date).AddMinutes(-10))\n\
+         $hash = (Get-FileHash -LiteralPath $msi -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash\n\
+         if (-not $recent -and $hash -eq {sha256}) {{\n\
+         New-Item -ItemType File -Force -Path $tried | Out-Null\n\
+         $p = Start-Process -FilePath \"$env:SystemRoot\\System32\\msiexec.exe\" -ArgumentList '/i',('\"' + $msi + '\"'),'/passive' -Wait -PassThru\n\
+         }}\n\
+         }} finally {{ $mutex.ReleaseMutex() }}\n\
+         Remove-Item -LiteralPath (Split-Path -LiteralPath $msi) -Recurse -Force -ErrorAction SilentlyContinue\n\
+         {relaunch}",
+        exe = literal(job.exe),
+        msi = literal(job.msi),
         process = quote(&process),
-        exe = literal(exe),
-        version = quote(version),
-        msi = arg(msi),
+        mutex = quote(&format!("Local\\{STAGING_PREFIX}-{}", job.version)),
+        tried = quote(&format!("{STAGING_PREFIX}-{}.tried", job.version)),
+        sha256 = quote(job.sha256.trim()),
     )
 }
 
@@ -332,11 +464,19 @@ pub fn encode_powershell_command(script: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use rstest::rstest;
 
     /// L'échange des tests : un renommage, jamais `self_replace`.
     pub(crate) fn rename_swap(staged: &Path, exe: &Path) -> Result<(), UpdateError> {
         std::fs::rename(staged, exe).map_err(install_error)
+    }
+
+    /// La vérification des tests : tout faux exe est accepté.
+    pub(crate) fn any_exe(_: &Path) -> Result<(), UpdateError> {
+        Ok(())
+    }
+
+    fn refused_exe(_: &Path) -> Result<(), UpdateError> {
+        Err(UpdateError::Install("pas l'exécutable en cours".into()))
     }
 
     fn failing_swap(_: &Path, _: &Path) -> Result<(), UpdateError> {
@@ -362,10 +502,26 @@ pub(crate) mod tests {
             InstallKind::Msi
         );
         assert_eq!(
-            kind_for_location(Some(Path::new("/home/x/a.exe")), pf),
+            kind_for_location(Some(Path::new("/home/x/a.exe")), pf.clone()),
+            InstallKind::ReplaceBinary
+        );
+        // Un dossier qui commence pareil n'est pas dedans.
+        assert_eq!(
+            kind_for_location(Some(Path::new("/programs2/a.exe")), pf),
             InstallKind::ReplaceBinary
         );
         assert_eq!(kind_for_location(None, None), InstallKind::ReplaceBinary);
+    }
+
+    #[test]
+    fn program_files_se_compare_sans_la_casse() {
+        assert_eq!(
+            kind_for_location(
+                Some(Path::new("/PROGRAMS/ShellingUnicorns/a.exe")),
+                Some(OsString::from("/Programs"))
+            ),
+            InstallKind::Msi
+        );
     }
 
     #[test]
@@ -398,18 +554,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn les_anciens_fichiers_de_transit_sont_effaces() {
+        let parent = tempfile::tempdir().expect("dossier");
+        let staged = stage_msi("x.msi", b"msi", Some(parent.path())).expect("posé");
+        std::fs::write(
+            parent.path().join(format!("{STAGING_PREFIX}-0.1.1.tried")),
+            b"",
+        )
+        .expect("marque");
+        std::fs::write(parent.path().join("autre.txt"), b"").expect("autre");
+        // Récents : gardés.
+        clean_old_staging(parent.path(), Duration::from_secs(3_600));
+        assert!(staged.exists());
+        // Tous assez vieux : effacés, sauf ce qui n'est pas à nous.
+        clean_old_staging(parent.path(), Duration::ZERO);
+        let left: Vec<_> = std::fs::read_dir(parent.path())
+            .expect("liste")
+            .map(|e| e.expect("entrée").file_name())
+            .collect();
+        assert_eq!(left, vec![OsString::from("autre.txt")]);
+    }
+
+    const EXE: &str = r"C:\Program Files\shellingUnicorns\shelling-unicorns.exe";
+    const SHA: &str = "ab12cd";
+
+    fn job(relaunch: bool) -> String {
+        msi_script(&MsiJob {
+            msi: Path::new(r"C:\Temp\it's\a.msi"),
+            sha256: SHA,
+            exe: Path::new(EXE),
+            version: "0.1.1",
+            relaunch,
+        })
+    }
+
+    #[test]
     fn le_script_met_les_chemins_entre_guillemets() {
-        let script = msi_script(
-            Path::new(r"C:\Temp\it's\a.msi"),
-            Path::new(r"C:\Program Files\d\shelling-unicorns.exe"),
-            "0.1.1",
-            true,
-        );
-        assert!(script.contains(r#"'"C:\Temp\it''s\a.msi"'"#), "{script}");
-        assert!(
-            script.contains(r"'C:\Program Files\d\shelling-unicorns.exe'"),
-            "{script}"
-        );
+        let script = job(true);
+        assert!(script.contains(r"$msi = 'C:\Temp\it''s\a.msi'"), "{script}");
+        assert!(script.contains(&format!("$exe = '{EXE}'")), "{script}");
     }
 
     #[test]
@@ -431,51 +614,67 @@ pub(crate) mod tests {
         );
     }
 
-    const EXE: &str = r"C:\Program Files\shellingUnicorns\shelling-unicorns.exe";
-
     #[test]
-    fn le_script_attend_les_autres_fenetres_et_ne_reinstalle_pas() {
-        let script = msi_script(Path::new(r"C:\Temp\a.msi"), Path::new(EXE), "0.1.1", false);
+    fn le_script_attend_les_fenetres_de_ce_chemin_et_de_cette_session() {
+        let script = job(false);
         assert!(
             script.contains("Get-Process -Name 'shelling-unicorns'"),
             "{script}"
         );
         assert!(
-            script.contains("VersionInfo.ProductVersion -eq '0.1.1'"),
+            script.contains("$_.SessionId -eq $session -and $_.Path -eq $exe"),
             "{script}"
         );
-        assert!(script.contains("/passive"), "{script}");
+    }
+
+    #[test]
+    fn le_script_reverifie_le_sha256_juste_avant_msiexec() {
+        let script = job(false);
+        let hash = script.find("Get-FileHash -LiteralPath $msi -Algorithm SHA256");
+        let check = script.find("$hash -eq 'ab12cd'");
+        let msiexec = script.find(r#""$env:SystemRoot\System32\msiexec.exe""#);
+        assert!(
+            hash.is_some() && check.is_some() && msiexec.is_some(),
+            "{script}"
+        );
+        assert!(hash < check && check < msiexec, "{script}");
+        assert!(script.contains("'/passive'"), "{script}");
+    }
+
+    #[test]
+    fn un_seul_script_par_version_lance_msiexec() {
+        let script = job(false);
+        assert!(
+            script.contains(
+                r"New-Object System.Threading.Mutex($false, 'Local\shellingUnicorns-update-0.1.1')"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains("'shellingUnicorns-update-0.1.1.tried'"),
+            "{script}"
+        );
+        assert!(script.contains("-not $recent -and"), "{script}");
     }
 
     #[test]
     fn sans_relance_le_script_ne_rouvre_rien() {
-        let script = msi_script(Path::new(r"C:\Temp\a.msi"), Path::new(EXE), "0.1.1", false);
-        assert!(!script.contains("Start-Process -FilePath 'C:"), "{script}");
+        assert!(!job(false).contains("Start-Process -FilePath $exe"));
     }
 
     #[test]
-    fn avec_relance_le_script_relance_apres_succes() {
-        let script = msi_script(Path::new(r"C:\Temp\a.msi"), Path::new(EXE), "0.1.1", true);
+    fn avec_relance_le_script_relance_quelle_que_soit_l_issue() {
+        let script = job(true);
+        // En dernier, hors de toute condition sur le code de msiexec.
         assert!(
-            script.contains("-eq 0 -or $p.ExitCode -eq 3010"),
+            script.trim_end().ends_with("Start-Process -FilePath $exe"),
             "{script}"
         );
-        assert!(
-            script.contains(&format!("Start-Process -FilePath '{EXE}'")),
-            "{script}"
-        );
-    }
-
-    #[rstest]
-    #[case(0, false)]
-    #[case(3_600, false)]
-    #[case(3_601, true)]
-    fn un_verrou_d_une_heure_est_perime(#[case] age: u64, #[case] expected: bool) {
-        assert_eq!(lock_is_stale(age), expected);
+        assert!(!script.contains("ExitCode"), "{script}");
     }
 
     #[test]
-    fn l_etat_et_le_verrou_sont_a_cote_de_l_exe() {
+    fn l_etat_et_les_verrous_sont_a_cote_de_l_exe() {
         let exe = Path::new("/opt/su/shelling-unicorns");
         assert_eq!(
             state_path(exe),
@@ -485,6 +684,10 @@ pub(crate) mod tests {
             lock_path(exe),
             PathBuf::from("/opt/su/shelling-unicorns.update-lock")
         );
+        assert_eq!(
+            trial_path(exe),
+            PathBuf::from("/opt/su/shelling-unicorns.update-trial")
+        );
     }
 
     fn fake_exe(dir: &Path) -> PathBuf {
@@ -493,49 +696,132 @@ pub(crate) mod tests {
         exe
     }
 
+    fn names(dir: &Path) -> Vec<OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .expect("liste")
+            .map(|e| e.expect("entrée").file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn le_remplacement_garde_l_ancien_en_old() {
         let dir = tempfile::tempdir().expect("dossier");
         let exe = fake_exe(dir.path());
-        replace_binary_with(b"nouvelle", &exe, rename_swap).expect("remplacé");
+        replace_binary_with(b"nouvelle", &exe, false, rename_swap, any_exe).expect("remplacé");
         assert_eq!(std::fs::read(&exe).expect("exe"), b"nouvelle");
         assert_eq!(std::fs::read(old_path(&exe)).expect("old"), b"ancienne");
+        assert_eq!(names(dir.path()).len(), 2, "pas de fichier de transit");
+    }
+
+    /// Correctif pendant un essai : `.old` est la dernière version qui a
+    /// marché (0.1.0) ; installer 0.2.1 par-dessus la 0.2.0 en essai ne
+    /// l'écrase pas.
+    #[test]
+    fn pendant_un_essai_old_reste_la_derniere_version_qui_a_marche() {
+        let dir = tempfile::tempdir().expect("dossier");
+        let exe = dir.path().join("shelling-unicorns.exe");
+        std::fs::write(&exe, b"0.2.0").expect("exe");
+        std::fs::write(old_path(&exe), b"0.1.0").expect("old");
+        replace_binary_with(b"0.2.1", &exe, true, rename_swap, any_exe).expect("remplacé");
+        assert_eq!(std::fs::read(&exe).expect("exe"), b"0.2.1");
+        assert_eq!(std::fs::read(old_path(&exe)).expect("old"), b"0.1.0");
+        assert_eq!(names(dir.path()).len(), 2, "pas de fichier de transit");
     }
 
     #[test]
     fn un_echange_rate_ne_laisse_ni_old_ni_fichier_de_transit() {
         let dir = tempfile::tempdir().expect("dossier");
         let exe = fake_exe(dir.path());
-        assert!(replace_binary_with(b"nouvelle", &exe, failing_swap).is_err());
+        assert!(replace_binary_with(b"nouvelle", &exe, false, failing_swap, any_exe).is_err());
         assert_eq!(std::fs::read(&exe).expect("exe"), b"ancienne");
-        let names: Vec<_> = std::fs::read_dir(dir.path())
-            .expect("liste")
-            .map(|e| e.expect("entrée").file_name())
-            .collect();
-        assert_eq!(names, vec![OsString::from("shelling-unicorns.exe")]);
+        assert_eq!(
+            names(dir.path()),
+            vec![OsString::from("shelling-unicorns.exe")]
+        );
+    }
+
+    #[test]
+    fn un_echange_rate_ne_touche_pas_a_un_old_existant() {
+        let dir = tempfile::tempdir().expect("dossier");
+        let exe = fake_exe(dir.path());
+        std::fs::write(old_path(&exe), b"bonne").expect("old");
+        assert!(replace_binary_with(b"nouvelle", &exe, false, failing_swap, any_exe).is_err());
+        assert_eq!(std::fs::read(old_path(&exe)).expect("old"), b"bonne");
     }
 
     #[test]
     fn un_echange_qui_laisse_l_exe_absent_le_remet() {
         let dir = tempfile::tempdir().expect("dossier");
         let exe = fake_exe(dir.path());
-        assert!(replace_binary_with(b"nouvelle", &exe, swap_failing_after_moving).is_err());
+        std::fs::write(old_path(&exe), b"bonne").expect("old");
+        assert!(
+            replace_binary_with(b"nouvelle", &exe, false, swap_failing_after_moving, any_exe)
+                .is_err()
+        );
         assert_eq!(std::fs::read(&exe).expect("exe remis"), b"ancienne");
-        assert!(!old_path(&exe).exists());
+        assert_eq!(std::fs::read(old_path(&exe)).expect("old"), b"bonne");
+    }
+
+    #[test]
+    fn un_exe_qui_n_est_pas_celui_en_cours_n_est_pas_touche() {
+        let dir = tempfile::tempdir().expect("dossier");
+        let exe = fake_exe(dir.path());
+        std::fs::write(old_path(&exe), b"bonne").expect("old");
+        assert_eq!(
+            replace_binary_with(b"nouvelle", &exe, false, rename_swap, refused_exe),
+            Err(UpdateError::Install("pas l'exécutable en cours".into()))
+        );
+        assert_eq!(std::fs::read(&exe).expect("exe"), b"ancienne");
+        assert_eq!(std::fs::read(old_path(&exe)).expect("old"), b"bonne");
+        assert_eq!(names(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn l_exe_de_test_n_est_pas_un_faux_exe() {
+        let dir = tempfile::tempdir().expect("dossier");
+        let exe = fake_exe(dir.path());
+        assert!(is_running_exe(&exe).is_err());
+        assert!(is_running_exe(&dir.path().join("absent")).is_err());
     }
 
     #[test]
     fn le_retour_remet_l_ancien_et_retire_old() {
         let dir = tempfile::tempdir().expect("dossier");
         let exe = fake_exe(dir.path());
-        replace_binary_with(b"nouvelle", &exe, rename_swap).expect("remplacé");
-        restore_previous_with(&old_path(&exe), &exe, rename_swap).expect("remis");
+        replace_binary_with(b"nouvelle", &exe, false, rename_swap, any_exe).expect("remplacé");
+        restore_previous_with(&old_path(&exe), &exe, rename_swap, any_exe).expect("remis");
         assert_eq!(std::fs::read(&exe).expect("exe"), b"ancienne");
         assert!(!old_path(&exe).exists());
     }
 
     #[test]
-    fn le_verrou_est_exclusif_puis_rendu() {
+    fn un_retour_qui_laisse_l_exe_absent_remet_old_et_le_garde() {
+        let dir = tempfile::tempdir().expect("dossier");
+        let exe = dir.path().join("shelling-unicorns.exe");
+        std::fs::write(&exe, b"plantee").expect("exe");
+        std::fs::write(old_path(&exe), b"bonne").expect("old");
+        assert!(
+            restore_previous_with(&old_path(&exe), &exe, swap_failing_after_moving, any_exe)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&exe).expect("exe"), b"bonne");
+        assert_eq!(std::fs::read(old_path(&exe)).expect("old gardé"), b"bonne");
+    }
+
+    #[test]
+    fn un_retour_refuse_ne_touche_a_rien() {
+        let dir = tempfile::tempdir().expect("dossier");
+        let exe = fake_exe(dir.path());
+        std::fs::write(old_path(&exe), b"bonne").expect("old");
+        assert!(restore_previous_with(&old_path(&exe), &exe, rename_swap, refused_exe).is_err());
+        assert_eq!(std::fs::read(&exe).expect("exe"), b"ancienne");
+        assert_eq!(std::fs::read(old_path(&exe)).expect("old"), b"bonne");
+    }
+
+    #[test]
+    fn le_verrou_du_systeme_est_exclusif_puis_rendu() {
         let dir = tempfile::tempdir().expect("dossier");
         let lock = lock_path(&dir.path().join("shelling-unicorns.exe"));
         let held = take_lock(&lock).expect("pris");
@@ -546,20 +832,8 @@ pub(crate) mod tests {
             ))
         );
         drop(held);
-        assert!(!lock.exists());
+        // Rendu à la fermeture du fichier (comme à la mort du processus) :
+        // aucun verrou périmé à reprendre.
         assert!(take_lock(&lock).is_ok());
-    }
-
-    #[test]
-    fn un_verrou_perime_est_repris() {
-        let dir = tempfile::tempdir().expect("dossier");
-        let lock = lock_path(&dir.path().join("shelling-unicorns.exe"));
-        let file = std::fs::File::create(&lock).expect("verrou");
-        file.set_modified(SystemTime::now() - Duration::from_secs(2 * 3_600))
-            .expect("date");
-        drop(file);
-        let guard = take_lock(&lock).expect("repris");
-        drop(guard);
-        assert!(!lock.exists());
     }
 }

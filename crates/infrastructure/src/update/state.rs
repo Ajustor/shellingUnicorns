@@ -8,7 +8,31 @@ use std::path::{Path, PathBuf};
 
 use domain::update::Trial;
 
-use super::install::state_path;
+use super::install::{state_path, trial_path, try_lock_file, FileLock};
+
+/// Tient le verrou de l'essai de la copie `exe` pour la vie du processus
+/// (le garder jusqu'à la sortie) : un autre lancement voit ainsi que
+/// l'essai vit. `None` s'il est déjà tenu (une autre fenêtre en essai).
+pub fn hold_trial(exe: &Path) -> std::io::Result<Option<FileLock>> {
+    try_lock_file(&trial_path(exe))
+}
+
+/// Un processus tient-il le verrou de l'essai de `exe` ? Dans le doute
+/// (erreur), oui : on ne revient pas en arrière sans savoir.
+pub fn trial_alive(exe: &Path) -> bool {
+    let path = trial_path(exe);
+    if !path.exists() {
+        return false;
+    }
+    match try_lock_file(&path) {
+        Ok(Some(_free)) => false,
+        Ok(None) => true,
+        Err(e) => {
+            log::warn!("mises à jour : verrou de l'essai illisible : {e}");
+            true
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateState {
@@ -101,6 +125,19 @@ mod tests {
         state.clear();
         assert_eq!(state.read(), None);
         state.clear();
+    }
+
+    #[test]
+    fn un_essai_vit_tant_que_son_processus_tient_le_verrou() {
+        let dir = tempfile::tempdir().expect("dossier");
+        let exe = dir.path().join("shelling-unicorns.exe");
+        assert!(!trial_alive(&exe), "jamais lancé");
+        let held = hold_trial(&exe).expect("verrou").expect("libre");
+        assert!(trial_alive(&exe));
+        assert!(hold_trial(&exe).expect("verrou").is_none(), "déjà tenu");
+        // Le système le rend à la fermeture du fichier (sortie ou plantage).
+        drop(held);
+        assert!(!trial_alive(&exe));
     }
 
     #[test]

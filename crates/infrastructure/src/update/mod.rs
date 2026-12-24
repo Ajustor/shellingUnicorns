@@ -20,7 +20,7 @@ use application::errors::UpdateError;
 use application::ports::{Applied, Downloaded, Release, Updates};
 use domain::update::{may_replace, Trial, Version};
 
-use install::{install_kind, stage_msi, take_lock, verify_digest, Swap};
+use install::{install_kind, stage_msi, take_lock, verify_digest, MsiJob, Preflight, Swap};
 use manifest::{Asset, InstallKind, UPDATE_PUBLIC_KEY};
 use state::UpdateState;
 
@@ -88,20 +88,29 @@ fn read_capped(mut reader: impl Read, max: u64, what: &str) -> Result<Vec<u8>, U
     Ok(bytes)
 }
 
-/// Tenu pendant le remplacement de l'exécutable ; l'app l'attend avant de
-/// sortir, pour ne jamais couper un remplacement en cours (sous Windows,
-/// l'exécutable est absent un instant).
+/// Tenu pendant une installation ; l'app le ferme en sortant : elle
+/// attend la fin d'un remplacement en cours (sous Windows, l'exécutable
+/// est absent un instant), et aucun ne commence ensuite.
 #[derive(Debug, Clone, Default)]
-pub struct InstallGate(Arc<Mutex<()>>);
+pub struct InstallGate(Arc<Mutex<bool>>);
 
 impl InstallGate {
-    fn hold(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Le passage, s'il est encore ouvert (tenu jusqu'à la fin de
+    /// l'installation).
+    fn enter(&self) -> Result<std::sync::MutexGuard<'_, bool>, UpdateError> {
+        let closing = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if *closing {
+            return Err(UpdateError::Install(
+                "l'app se ferme : rien n'est installé".into(),
+            ));
+        }
+        Ok(closing)
     }
 
-    /// Attend la fin d'un remplacement en cours (à la sortie de l'app).
+    /// Attend la fin d'une installation en cours puis ferme le passage pour
+    /// la vie du processus (à la sortie de l'app).
     pub fn wait(&self) {
-        drop(self.hold());
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
     }
 }
 
@@ -112,6 +121,7 @@ pub struct PendingMsi(Arc<Mutex<Option<StagedMsi>>>);
 #[derive(Debug, Clone)]
 struct StagedMsi {
     msi: PathBuf,
+    sha256: String,
     exe: PathBuf,
     version: Version,
 }
@@ -136,7 +146,15 @@ impl PendingMsi {
         let staged = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(s) = staged {
             log::info!("mise à jour : {}", s.msi.display());
-            if let Err(e) = install::run_msi(&s.msi, &s.exe, &s.version.to_string(), relaunch) {
+            let version = s.version.to_string();
+            let job = MsiJob {
+                msi: &s.msi,
+                sha256: &s.sha256,
+                exe: &s.exe,
+                version: &version,
+                relaunch,
+            };
+            if let Err(e) = install::run_msi(&job) {
                 log::error!("l'installeur n'a pas démarré : {e}");
             }
         }
@@ -156,10 +174,11 @@ pub struct PagesUpdates {
     max_asset_bytes: u64,
     fetch: Box<dyn Fetch>,
     swap: Swap,
+    preflight: Preflight,
     /// Le fichier de la version trouvée par `latest`.
     asset: Option<(Version, Asset)>,
-    /// Les octets vérifiés par `download`, et leur version.
-    downloaded: Option<(Version, Vec<u8>)>,
+    /// Les octets vérifiés par `download`, leur version et leur SHA-256.
+    downloaded: Option<(Version, Vec<u8>, String)>,
 }
 
 impl PagesUpdates {
@@ -180,6 +199,7 @@ impl PagesUpdates {
             install::self_replace_swap,
         );
         updates.gate = gate;
+        updates.preflight = install::is_running_exe;
         updates
     }
 
@@ -205,6 +225,7 @@ impl PagesUpdates {
             max_asset_bytes: MAX_ASSET_BYTES,
             fetch,
             swap,
+            preflight: |_| Ok(()),
             asset: None,
             downloaded: None,
         }
@@ -216,17 +237,21 @@ impl PagesUpdates {
 
     fn replace(&self, version: Version, bytes: &[u8]) -> Result<Applied, UpdateError> {
         // La sortie de l'app attend la fin du remplacement et de l'état.
-        let _gate = self.gate.hold();
+        let _gate = self.gate.enter()?;
         let _lock = take_lock(&install::lock_path(&self.exe))?;
-        if !may_replace(self.state.read(), version) {
-            log::info!("mises à jour : {version} déjà installée par une autre fenêtre");
+        let trial = self.state.read();
+        if !may_replace(trial, version) {
+            log::info!("mises à jour : {version} non installée (état : {trial:?})");
             return Ok(Applied::NextLaunch);
         }
-        install::replace_binary_with(bytes, &self.exe, self.swap)?;
-        // La mise à jour est faite : un état non écrit n'y change rien
-        // (seul le retour au `.old` en dépend).
+        // Un essai en cours : `.old` est la dernière version qui a marché.
+        let keep_old = matches!(trial, Some(Trial::Pending(_) | Trial::Started(..)))
+            && install::old_path(&self.exe).is_file();
+        install::replace_binary_with(bytes, &self.exe, keep_old, self.swap, self.preflight)?;
+        // La mise à jour est faite ; sans l'état, pas de retour au `.old`
+        // si elle plante.
         if let Err(e) = self.state.write(Trial::Pending(version)) {
-            log::warn!("mises à jour : état non écrit : {e}");
+            log::error!("mises à jour : {version} installée mais état non écrit : {e}");
         }
         Ok(Applied::NextLaunch)
     }
@@ -262,14 +287,14 @@ impl Updates for PagesUpdates {
         let reader = self.fetch.get(&asset.url, Duration::from_secs(10 * 60))?;
         let bytes = read_capped(reader, self.max_asset_bytes, &asset.name)?;
         verify_digest(&bytes, &asset.sha256)?;
-        self.downloaded = Some((release.version, bytes));
+        self.downloaded = Some((release.version, bytes, asset.sha256.trim().to_string()));
         Ok(Downloaded::new(release.clone()))
     }
 
     fn install(&mut self, downloaded: Downloaded) -> Result<Applied, UpdateError> {
         let version = downloaded.release().version;
-        let bytes = match self.downloaded.take() {
-            Some((v, bytes)) if v == version => bytes,
+        let (bytes, sha256) = match self.downloaded.take() {
+            Some((v, bytes, sha256)) if v == version => (bytes, sha256),
             _ => {
                 return Err(UpdateError::Install(format!(
                     "{version} : rien de téléchargé"
@@ -279,10 +304,12 @@ impl Updates for PagesUpdates {
         match self.kind {
             InstallKind::ReplaceBinary => self.replace(version, &bytes),
             InstallKind::Msi => {
+                let _gate = self.gate.enter()?;
                 let name = manifest::asset_name(InstallKind::Msi).unwrap_or("setup.msi");
                 let msi = stage_msi(name, &bytes, None)?;
                 self.pending.set(StagedMsi {
                     msi,
+                    sha256,
                     exe: self.exe.clone(),
                     version,
                 });
@@ -394,12 +421,17 @@ mod tests {
         .execute()
     }
 
-    /// Rien n'a bougé : l'exe intact, ni `.old`, ni état, ni verrou.
+    /// Le verrou du remplacement est libre (rendu, ou jamais pris).
+    fn lock_free(exe: &Path) -> bool {
+        take_lock(&lock_path(exe)).is_ok()
+    }
+
+    /// Rien n'a bougé : l'exe intact, ni `.old`, ni état, verrou libre.
     fn untouched(exe: &Path) {
         assert_eq!(std::fs::read(exe).expect("exe"), OLD_EXE);
         assert!(!old_path(exe).exists(), ".old");
         assert!(!state_path(exe).exists(), "état");
-        assert!(!lock_path(exe).exists(), "verrou");
+        assert!(lock_free(exe), "verrou");
     }
 
     #[test]
@@ -427,7 +459,7 @@ mod tests {
             std::fs::read_to_string(state_path(&s.exe)).expect("état"),
             "pending 0.2.0\n"
         );
-        assert!(!lock_path(&s.exe).exists(), "verrou rendu");
+        assert!(lock_free(&s.exe), "verrou rendu");
     }
 
     #[test]
@@ -514,7 +546,8 @@ mod tests {
         let Some(mut s) = setup(text, &test_public_key_hex(), NEW_EXE) else {
             return;
         };
-        std::fs::write(lock_path(&s.exe), b"").expect("verrou");
+        // L'autre fenêtre tient le verrou du système.
+        let held = take_lock(&lock_path(&s.exe)).expect("verrou");
         assert_eq!(
             check(&mut s.updates),
             Err(UpdateError::Install(
@@ -523,8 +556,66 @@ mod tests {
         );
         assert_eq!(std::fs::read(&s.exe).expect("exe"), OLD_EXE);
         assert!(!old_path(&s.exe).exists());
-        // Le verrou est celui de l'autre fenêtre : il reste.
-        assert!(lock_path(&s.exe).exists());
+        drop(held);
+    }
+
+    #[test]
+    fn l_app_qui_se_ferme_n_installe_plus_rien() {
+        let Some(text) = signed("0.2.0", &sha(NEW_EXE)) else {
+            return;
+        };
+        let Some(mut s) = setup(text, &test_public_key_hex(), NEW_EXE) else {
+            return;
+        };
+        s.updates.gate.wait();
+        assert_eq!(
+            check(&mut s.updates),
+            Err(UpdateError::Install(
+                "l'app se ferme : rien n'est installé".into()
+            ))
+        );
+        untouched(&s.exe);
+    }
+
+    /// Une 0.1.5 attend son premier lancement (autre fenêtre) ; `.old` est
+    /// la dernière version qui a marché et le reste après la 0.2.0.
+    #[test]
+    fn un_correctif_pendant_un_essai_garde_le_bon_old() {
+        let Some(text) = signed("0.2.0", &sha(NEW_EXE)) else {
+            return;
+        };
+        let Some(mut s) = setup(text, &test_public_key_hex(), NEW_EXE) else {
+            return;
+        };
+        std::fs::write(old_path(&s.exe), b"derniere qui a marche").expect("old");
+        std::fs::write(state_path(&s.exe), "pending 0.1.5\n").expect("état");
+        assert!(matches!(
+            check(&mut s.updates),
+            Ok(UpdateOutcome::Installed(_, Applied::NextLaunch))
+        ));
+        assert_eq!(std::fs::read(&s.exe).expect("exe"), NEW_EXE);
+        assert_eq!(
+            std::fs::read(old_path(&s.exe)).expect("old"),
+            b"derniere qui a marche"
+        );
+        assert_eq!(
+            std::fs::read_to_string(state_path(&s.exe)).expect("état"),
+            "pending 0.2.0\n"
+        );
+    }
+
+    #[test]
+    fn la_version_qui_a_plante_n_est_pas_reinstallee() {
+        let Some(text) = signed("0.2.0", &sha(NEW_EXE)) else {
+            return;
+        };
+        let Some(mut s) = setup(text, &test_public_key_hex(), NEW_EXE) else {
+            return;
+        };
+        std::fs::write(state_path(&s.exe), "rolled-back 0.2.0\n").expect("état");
+        assert!(check(&mut s.updates).is_ok());
+        assert_eq!(std::fs::read(&s.exe).expect("exe"), OLD_EXE);
+        assert!(!old_path(&s.exe).exists());
     }
 
     #[test]
@@ -548,7 +639,7 @@ mod tests {
             std::fs::read(old_path(&s.exe)).expect("old"),
             b"vraie ancienne"
         );
-        assert!(!lock_path(&s.exe).exists(), "verrou rendu");
+        assert!(lock_free(&s.exe), "verrou rendu");
     }
 
     #[test]

@@ -171,15 +171,22 @@ pub enum LaunchStep {
 }
 
 /// Ce que fait un lancement de `current` qui trouve `trial`, sachant si
-/// `<exe>.old` existe, à l'heure `now` (secondes Unix). Un `started` de
-/// moins de [`STARTUP_GRACE_SECS`] est une autre fenêtre qui démarre ; plus
-/// vieux, ou dans le futur (horloge qui recule), un plantage.
-pub fn on_launch(trial: Option<Trial>, current: Version, old_exists: bool, now: u64) -> LaunchStep {
+/// `<exe>.old` existe, si le processus de l'essai vit encore (`alive` : il
+/// tient le verrou `<exe>.update-trial`), à l'heure `now` (secondes Unix).
+/// Un essai vivant, ou lancé à moins de [`STARTUP_GRACE_SECS`] (avant ou
+/// après `now` : deux horloges), n'a pas planté ; sinon, c'est un plantage.
+pub fn on_launch(
+    trial: Option<Trial>,
+    current: Version,
+    old_exists: bool,
+    alive: bool,
+    now: u64,
+) -> LaunchStep {
     match trial {
         None => LaunchStep::Nothing,
         Some(Trial::Pending(v)) if v == current => LaunchStep::MarkStarted(v),
         Some(Trial::Started(v, at)) if v == current => {
-            let starting = at <= now && now - at <= STARTUP_GRACE_SECS;
+            let starting = alive || now.abs_diff(at) <= STARTUP_GRACE_SECS;
             match (starting, old_exists) {
                 (true, _) => LaunchStep::Nothing,
                 (false, true) => LaunchStep::RollBack(v),
@@ -196,10 +203,11 @@ pub fn on_launch(trial: Option<Trial>, current: Version, old_exists: bool, now: 
 
 /// Le fil peut-il remplacer l'exécutable par `release` ? Non si une autre
 /// fenêtre l'a déjà fait pour cette version ou une plus récente.
+/// Jamais la version qui a planté (ni une plus ancienne) après un retour.
 pub fn may_replace(trial: Option<Trial>, release: Version) -> bool {
     match trial {
-        Some(Trial::Pending(v) | Trial::Started(v, _)) => v < release,
-        _ => true,
+        Some(Trial::Pending(v) | Trial::Started(v, _) | Trial::RolledBack(v)) => v < release,
+        None => true,
     }
 }
 
@@ -428,7 +436,45 @@ mod tests {
         #[case] now: u64,
         #[case] expected: LaunchStep,
     ) {
-        assert_eq!(on_launch(trial, current, old_exists, now), expected);
+        assert_eq!(on_launch(trial, current, old_exists, false, now), expected);
+    }
+
+    /// Un essai dont le processus vit encore (il tient `<exe>.update-trial`)
+    /// n'a pas planté, même sans image depuis longtemps (lancé réduit, GPU
+    /// qui réessaie).
+    #[rstest]
+    #[case::vivant_longtemps_apres(LATER, LaunchStep::Nothing)]
+    #[case::vivant_horloge_qui_recule(T - 100, LaunchStep::Nothing)]
+    fn un_essai_vivant_n_est_pas_un_plantage(#[case] now: u64, #[case] expected: LaunchStep) {
+        assert_eq!(
+            on_launch(
+                Some(Trial::Started(v(0, 1, 1), T)),
+                v(0, 1, 1),
+                OLD,
+                true,
+                now
+            ),
+            expected
+        );
+    }
+
+    /// Une heure de lancement un peu dans le futur (horloges de deux
+    /// processus, réglage de l'heure) n'est pas un plantage.
+    #[rstest]
+    #[case::futur_proche(T - 5, LaunchStep::Nothing)]
+    #[case::futur_a_la_limite(T - STARTUP_GRACE_SECS, LaunchStep::Nothing)]
+    #[case::futur_lointain(T - STARTUP_GRACE_SECS - 1, LaunchStep::RollBack(v(0, 1, 1)))]
+    fn un_lancement_un_peu_dans_le_futur(#[case] now: u64, #[case] expected: LaunchStep) {
+        assert_eq!(
+            on_launch(
+                Some(Trial::Started(v(0, 1, 1), T)),
+                v(0, 1, 1),
+                OLD,
+                false,
+                now
+            ),
+            expected
+        );
     }
 
     #[rstest]
@@ -442,6 +488,12 @@ mod tests {
     #[case::en_essai(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 1), false)]
     #[case::une_plus_ancienne_attendait(Some(Trial::Pending(v(0, 1, 1))), v(0, 1, 2), true)]
     #[case::apres_retour(Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 2), true)]
+    #[case::pas_la_version_qui_a_plante(Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 1), false)]
+    #[case::pas_plus_ancienne_que_celle_qui_a_plante(
+        Some(Trial::RolledBack(v(0, 1, 1))),
+        v(0, 1, 0),
+        false
+    )]
     fn remplacer_l_exe_seulement_si_personne_ne_l_a_fait(
         #[case] trial: Option<Trial>,
         #[case] release: Version,
