@@ -19,7 +19,7 @@ case "$(uname -s)-$(uname -m)" in
 esac
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp" "$DIR/.shelling-unicorns.new"' EXIT
 
 curl -fsSL "$BASE/SHA256SUMS" -o "$tmp/SHA256SUMS"
 line=$(grep "/$ASSET\$" "$tmp/SHA256SUMS" || true)
@@ -44,7 +44,10 @@ if [ "$actual" != "$expected" ]; then
 fi
 
 mkdir -p "$DIR"
-install -m 755 "$tmp/$ASSET" "$DIR/shelling-unicorns"
+# Copied beside it, then renamed over it: a running shelling-unicorns keeps
+# its (now unlinked) file and goes on; the next launch is the new one.
+install -m 755 "$tmp/$ASSET" "$DIR/.shelling-unicorns.new"
+mv -f "$DIR/.shelling-unicorns.new" "$DIR/shelling-unicorns"
 echo "shellingUnicorns installé dans $DIR/shelling-unicorns"
 
 # Linux: an entry in the applications menu, with the icon.
@@ -60,6 +63,7 @@ Comment=Terminal rapide et léger
 Exec=$DIR/shelling-unicorns
 Icon=shellingUnicorns
 Categories=System;TerminalEmulator;
+StartupWMClass=shellingUnicorns
 EOF
   echo "Ajouté au menu des applications."
 fi
