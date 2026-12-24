@@ -63,12 +63,10 @@ where
             "-h" | "--help" => return Ok(Launch::Help),
             "-V" | "--version" => return Ok(Launch::Version),
             "-d" | "--working-directory" => {
-                let dir = args
-                    .next()
-                    .filter(|dir| !dir.trim().is_empty())
-                    .ok_or(LaunchError::MissingDirectory)?;
-                // Le dernier `-d` l'emporte.
-                cwd = Some(PathBuf::from(repair_quoted_dir(&dir)));
+                let dir = args.next().ok_or(LaunchError::MissingDirectory)?;
+                // Le dernier `-d` l'emporte. Blanc (`%V` de l'explorateur
+                // est vide pour un dossier virtuel) : le dossier par défaut.
+                cwd = (!dir.trim().is_empty()).then(|| PathBuf::from(repair_quoted_dir(&dir)));
             }
             "-e" | "--command" => {
                 let program = args
@@ -87,11 +85,15 @@ where
 }
 
 /// `"C:\"` passé par l'explorateur arrive en `C:"` (le `\` a échappé le
-/// guillemet) : un `"` final redevient `\`. Aucun chemin Windows n'en contient.
+/// guillemet) : cette forme exacte, une lettre de lecteur puis `:"`,
+/// redevient `X:\`. Tout autre chemin reste tel quel (sous Unix, un
+/// dossier peut finir par `"`).
 fn repair_quoted_dir(dir: &str) -> String {
-    match dir.strip_suffix('"') {
-        Some(head) => format!("{head}\\"),
-        None => dir.to_string(),
+    match dir.as_bytes() {
+        [letter, b':', b'"'] if letter.is_ascii_alphabetic() => {
+            format!("{}:\\", char::from(*letter))
+        }
+        _ => dir.to_string(),
     }
 }
 
@@ -165,15 +167,35 @@ mod tests {
     #[rstest]
     #[case::seul(&["-d"])]
     #[case::long_seul(&["--working-directory"])]
-    #[case::vide(&["-d", ""])]
-    #[case::blanc(&["-d", "  "])]
     fn d_sans_dossier_est_une_erreur(#[case] args: &[&str]) {
         assert_eq!(parse(args), Err(LaunchError::MissingDirectory));
     }
 
+    /// `%V` de l'explorateur est vide pour un dossier virtuel : le shell
+    /// part alors du dossier par défaut, au lieu de ne rien ouvrir.
+    #[rstest]
+    #[case::vide(&["-d", ""], Launch::Shell { cwd: None })]
+    #[case::blanc(&["-d", "  "], Launch::Shell { cwd: None })]
+    #[case::blanc_apres_un_dossier(&["-d", "/a", "-d", " "], Launch::Shell { cwd: None })]
+    fn d_blanc_laisse_le_dossier_par_defaut(#[case] args: &[&str], #[case] expected: Launch) {
+        assert_eq!(parse(args), Ok(expected));
+    }
+
+    #[test]
+    fn d_blanc_puis_e_laisse_le_dossier_a_l_app() {
+        let Ok(Launch::Command(p)) = parse(&["-d", "", "-e", "htop"]) else {
+            panic!("commande attendue")
+        };
+        assert_eq!(p.cwd, None);
+    }
+
     #[rstest]
     #[case::racine("C:\"", r"C:\")]
+    #[case::racine_minuscule("d:\"", r"d:\")]
     #[case::sous_dossier_normal(r"C:\src", r"C:\src")]
+    #[case::guillemet_unix("/tmp/a\"", "/tmp/a\"")]
+    #[case::guillemet_sous_dossier("C:\\src\"", "C:\\src\"")]
+    #[case::lettre_non_ascii("é:\"", "é:\"")]
     fn la_racine_venue_de_l_explorateur_est_reparee(#[case] raw: &str, #[case] dir: &str) {
         assert_eq!(
             parse(&["-d", raw]),

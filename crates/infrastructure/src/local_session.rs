@@ -277,8 +277,13 @@ impl SessionFactory for LocalSessionFactory {
         // lancerait quand même).
         if let Some(cwd) = &profile.cwd {
             if !cwd.is_dir() {
+                let what = if cwd.exists() {
+                    "n'est pas un dossier"
+                } else {
+                    "n'existe pas"
+                };
                 return Err(spawn_error(format!(
-                    "le dossier de départ « {} » n'existe pas",
+                    "le dossier de départ « {} » {what}",
                     cwd.display()
                 )));
             }
