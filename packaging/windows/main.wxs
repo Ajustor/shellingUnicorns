@@ -27,7 +27,12 @@
            UpgradeCode="{58837B91-E4A6-4172-B42B-E5A261326124}"
            Scope="perMachine">
 
-    <MajorUpgrade DowngradeErrorMessage="Une version plus récente de shellingUnicorns est déjà installée." />
+    <!-- AllowSameVersionUpgrades: the dry run's MSI and the release's MSI are
+         both 0.1.0, with different product codes. Without it, the second
+         would install beside the first (two entries, two copies). WiX warns
+         ICE61 for it: expected. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="Une version plus récente de shellingUnicorns est déjà installée." />
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="AppIcon" SourceFile="assets\icon.ico" />
@@ -49,6 +54,15 @@
       </Component>
       <Component Directory="INSTALLFOLDER">
         <File Source="$(var.Crt)\vcruntime140.dll" KeyPath="yes" />
+      </Component>
+      <!-- The install folder at the end of the system PATH: `shelling-unicorns`
+           from any terminal. Removed on uninstall (Permanent="no"). -->
+      <Component Directory="INSTALLFOLDER" Id="SystemPath">
+        <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]"
+                     Action="set" Part="last" System="yes" Permanent="no" />
+        <!-- A key path, so WiX can derive the component's GUID. -->
+        <RegistryValue Root="HKLM" Key="Software\shellingUnicorns" Name="SystemPath"
+                       Type="integer" Value="1" KeyPath="yes" />
       </Component>
 
       <!-- No Icon on the shortcut: the exe carries its own. An Icon is kept
