@@ -269,11 +269,28 @@ fichiers vides qui restent). Le `.msi` d'une mise à jour attend dans
   des tâches (et épinglée), barre de titre, Ajout/Suppression de
   programmes. Propriétés de l'exe → Détails : version 0.1.0, nom
   « shellingUnicorns ». Gestionnaire des tâches : « shellingUnicorns ».
-- [ ] Depuis un terminal : `shelling-unicorns -d .. -e cmd` → cmd dans le
-  dossier parent.
+- [ ] PATH : le MSI ajoute `C:\Program Files\shellingUnicorns\` à la fin
+  du PATH du système. Dans un **nouveau** terminal,
+  `shelling-unicorns -d .. -e cmd` ouvre cmd dans le dossier parent.
+  Après désinstallation, l'entrée a disparu du PATH.
+- [ ] Version sans console : `(Get-Item "C:\Program Files\shellingUnicorns\shelling-unicorns.exe").VersionInfo.ProductVersion`
+  → `0.1.0` (`--version` n'écrit rien dans une console en release sous
+  Windows).
+- [ ] Deux MSI de même version (celui du dry run puis celui de la
+  release, tous deux 0.1.0) : le second **remplace** le premier ; une
+  seule entrée dans Ajout/Suppression de programmes.
 - [ ] `install.ps1` (`irm https://ajustor.github.io/shellingUnicorns/install.ps1 | iex`) :
   copie dans `%LOCALAPPDATA%\Programs\shellingUnicorns\shelling-unicorns.exe`,
-  raccourci du menu Démarrer, runtime Visual C++ installé s'il manque.
+  raccourci du menu Démarrer, runtime Visual C++ installé s'il manque,
+  dossier ajouté **une fois** au PATH de l'utilisateur (relancer le
+  script ne le double pas ; les `%VARIABLES%` du PATH restent telles
+  quelles). Les accents des messages s'affichent bien (Windows
+  PowerShell 5.1 et pwsh 7).
+- [ ] `install.ps1` **pendant que shellingUnicorns tourne** (copie
+  portable ouverte) : le script réussit ; la fenêtre ouverte continue ;
+  le prochain lancement est la nouvelle version ; un
+  `shelling-unicorns.exe.replaced-…` reste à côté tant que la fenêtre
+  est ouverte, et disparaît au passage suivant du script.
 
 ### Mises à jour (tâche 15 du plan, étape 6)
 
@@ -285,8 +302,9 @@ lancement ; compter une trentaine de secondes avec le téléchargement.
   prête » ; `<exe>.old` est là ; `<exe>.update-state` contient
   `pending 0.1.1`. **Rien ne redémarre** : les shells continuent.
   Clic sur la pastille → le dialogue demande confirmation ; « Annuler »
-  ne fait rien ; « Redémarrer » relance en 0.1.1 (`--version`, ou
-  l'info-bulle), avec les mêmes `-e` / `-d`. Après la première image,
+  ne fait rien ; « Redémarrer » relance en 0.1.1
+  (`(Get-Item $exe).VersionInfo.ProductVersion`, ou l'info-bulle : en
+  release, `--version` n'écrit rien dans une console sous Windows), avec les mêmes `-e` / `-d`. Après la première image,
   `.update-state` et `.old` disparaissent (journal : « la version 0.1.1
   a démarré, essai réussi »).
 - [ ] **Copie portable, vrai retour en arrière** (tâche 15, étape 6 g) :
@@ -352,12 +370,21 @@ lancement ; compter une trentaine de secondes avec le téléchargement.
 
 - [ ] `curl -fsSL https://ajustor.github.io/shellingUnicorns/install.sh | sh` :
   binaire dans `~/.local/bin/shelling-unicorns` (ou
-  `SHELLINGUNICORNS_INSTALL_DIR`), empreinte vérifiée.
+  `SHELLINGUNICORNS_INSTALL_DIR`), empreinte vérifiée. Relancé pendant
+  que l'app tourne : il réussit, l'app ouverte continue.
 - [ ] Linux : entrée « shellingUnicorns » dans le menu des applications
   (`.desktop`, catégorie Terminal), avec l'icône.
 - [ ] Icône de la fenêtre sous X11 (barre des tâches, Alt+Tab). Sous
   Wayland, l'icône vient du `.desktop` (pas de la fenêtre).
+- [ ] Identité de la fenêtre : `xprop WM_CLASS` (X11) donne
+  `"shellingUnicorns", "shellingUnicorns"` ; sous Wayland (GNOME, KDE) la
+  fenêtre est rattachée à l'entrée « shellingUnicorns » du dock, pas à
+  une icône générique (`app_id`, `StartupWMClass` du `.desktop`).
 - [ ] macOS : noter ce que dit Gatekeeper ; la commande `xattr` donnée
   par le script débloque le binaire.
 - [ ] Mise à jour de la copie (comme la copie portable Windows) : `.old`,
   `.update-state`, relance par « Redémarrer maintenant ».
+- [ ] **Avant le tag** (tâche 13) : Settings → Environments →
+  `github-pages` a la règle de tag `v*` (sinon le job `pages` échoue sur
+  le tag ; reprise : ajouter la règle puis « Re-run failed jobs », ou
+  lancer `pages.yml` à la main).

@@ -29,7 +29,7 @@ de sécurité.
   plus ancienne) n'est jamais réinstallée (`may_replace`). `config.toml`
   n'est jamais réécrit.
 - **Essai d'une version** : le processus qui commence un essai tient un
-  verrou du système sur `<exe>.update-trial` toute sa vie. Un autre
+  verrou du système sur `<exe>.update-trial-<version>` toute sa vie. Un autre
   lancement ne revient en arrière que si l'état dit `started`, que personne
   ne tient ce verrou **et** que le lancement date de plus de 20 s (dans un
   sens ou dans l'autre : deux horloges). L'essai est validé à la première
@@ -38,7 +38,7 @@ de sécurité.
 - **Verrou du remplacement** `<exe>.update-lock` : verrou du système
   (`File::try_lock`), rendu par le système si le processus meurt ; plus de
   logique de verrou périmé. Le retour en arrière le prend aussi. Le fichier
-  reste sur le disque (vide), comme `<exe>.update-trial`.
+  reste sur le disque (vide), comme `<exe>.update-trial-<version>`.
 - **`.old`** n'est jamais remplacé par une version pas encore validée :
   pendant un essai (`pending`/`started`), un correctif remplace seulement
   l'exécutable et `.old` reste la dernière version qui a marché.
@@ -94,6 +94,34 @@ plan (tâche 14) : le jalon 5 a son propre fichier.
   build-essential pkg-config file cmake clang perl`, sans paquet `-dev` :
   `wayland-sys` est en `dlopen`, `xkbcommon-dl` et `x11-dl` chargent à
   l'exécution. Seul le dry run le confirme.
+- **PATH** : le MSI ajoute `INSTALLFOLDER` à la fin du PATH du système
+  (`Environment`, retiré à la désinstallation) ; `install.ps1` ajoute son
+  dossier au PATH de l'utilisateur s'il n'y est pas (lu et écrit en
+  `REG_EXPAND_SZ`, puis annonce du changement par une variable
+  d'utilisateur posée puis retirée).
+- **`install.ps1` pendant que l'app tourne** : l'exe en cours est renommé
+  (`shelling-unicorns.exe.replaced-<guid>`) avant que le nouveau prenne
+  son nom ; essayé sur un faux exe en cours (copie de `PING.EXE`) dans le
+  scratchpad, pas sur le vrai script. `install.sh` copie à côté puis
+  renomme par-dessus (`mv -f`).
+- **`install.ps1` sans BOM** (comme dictatingUnicorns) : essayé ici,
+  `iex` d'un texte qui commence par U+FEFF (ou par `ï»¿`, le BOM lu en
+  Latin-1) échoue sur la première ligne, dans pwsh 7 (erreur qui arrête
+  tout le script) comme dans Windows PowerShell 5.1. Garder le BOM
+  dépendrait de `irm` qui le retire, ce qu'on ne peut pas vérifier sans
+  le site. Risque restant : si GitHub Pages sert le `.ps1` sans
+  `charset`, Windows PowerShell 5.1 peut afficher les accents des
+  messages de travers ; le script marche quand même. À regarder à la
+  tâche 15.
+- **MSI de même version** : `AllowSameVersionUpgrades="yes"` (le MSI du
+  dry run et celui de la release sont tous deux 0.1.0) ; `wix msi
+  validate` donne l'avertissement ICE61 attendu.
+- **Identité Linux** : `WM_CLASS` / `app_id` = `shellingUnicorns`
+  (`with_name` de winit, X11 et Wayland lisent le même champ), et
+  `StartupWMClass=shellingUnicorns` dans le `.desktop` d'`install.sh`.
+- **`build.rs`** : en CI (`CI` défini), un échec du compilateur de
+  ressources fait échouer la compilation (pas d'exe de release sans
+  icône ni version) ; en local, un avertissement.
 - **Job `site` de la CI** : construit le site sans secret, avec la clé
   d'essai, et vérifie que la signature refuse la clé d'essai pour la clé
   du dépôt (bouche-trou ou vraie clé).
