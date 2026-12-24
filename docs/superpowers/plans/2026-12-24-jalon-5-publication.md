@@ -24,23 +24,28 @@
 1. **Clé de réglage** : la demande parlait d'une table `[updates] policy = …`, mais `config.toml` a **déjà** la clé `updates = "automatic" | "notify" | "off"`, au premier niveau. Elle est lue (`parse.rs`), validée (`Config::from_raw`), commentée dans le modèle et testée depuis le jalon 4c. **Choix du plan : garder la clé existante**, sans rien casser. Pour passer à `[updates] policy`, il suffirait de changer `parse.rs` et `template.rs`, rien n'étant encore publié. À dire avant la tâche 7.
 2. **Vérifier maintenant / version affichée** : le brief place la version et le bouton « vérifier » en bas d'une fenêtre de réglages, qui n'existe pas en v0.1 (Ctrl+, ouvre `config.toml`). **Choix du plan** : en v0.1, pas de vérification à la demande. La version reste lisible par `--version` et dans l'info-bulle de la pastille. La vérification à la demande viendra avec la fenêtre de réglages.
 3. **Erreur de mise à jour** : le brief veut l'erreur « dans la carte Mises à jour ». Cette carte n'existe pas, et dictatingUnicorns se contente de journaliser (`log::warn!`) puis réessaie le lendemain. **Choix du plan : comme dictatingUnicorns.** Une pastille d'erreur serait facile à ajouter si l'utilisateur la veut.
+4. **macOS Intel** : le brief demande macOS arm64 **et x64** ; dictatingUnicorns ne construit que l'arm64. **Choix du plan : comme dictatingUnicorns (arm64 seul).** Ajouter x64 coûte une ligne de matrice (`macos-latest`, `--target x86_64-apple-darwin`, chemin `target/x86_64-apple-darwin/release/`), un cas dans `asset_name` (`shellingUnicorns-macos-x64`), un dans `build-pages.py` et un dans `install.sh` (`Darwin-x86_64`). À dire avant la tâche 12.
+5. **Runtime Visual C++** : dictatingUnicorns livre les DLL du CRT dans le MSI et installe `vc_redist` dans `install.ps1`, à cause de whisper.cpp. **Choix du plan : comme dictatingUnicorns.** Proposition : shellingUnicorns n'a pas de C++, et lier le CRT statiquement (`.cargo/config.toml`, `[target.x86_64-pc-windows-msvc] rustflags = ["-C", "target-feature=+crt-static"]`) supprimerait les DLL du MSI et le bloc du runtime d'`install.ps1`. À dire avant la tâche 10.
+6. **Politique `off` puis réactivée** : dictatingUnicorns note la dernière vérification même quand la politique est `off`. Repasser à `automatic` attend alors jusqu'à 24 h. **Choix du plan : comme dictatingUnicorns.** Pour vérifier dans la minute, il suffirait de ne noter `last` qu'après une vraie vérification.
 
 ## Écarts relevés entre le brief et dictatingUnicorns (et choix faits)
 
 | Sujet | Brief | dictatingUnicorns | Choix du plan |
 | --- | --- | --- | --- |
-| Retour au `.old` si plantage avant la première image (étape 6) | demandé | **absent** (aucun `.old` ni marqueur ; `self-replace` 1.5.1 ne garde pas l'ancien binaire : il le déplace puis l'efface à la sortie, voir `self-replace-1.5.1/src/windows.rs`) | **Code neuf** : copie `<exe>.old` avant le remplacement, fichier d'état `update-state` dans le dossier de configuration, règles pures dans le domaine (tâches 4, 6, 8). Remplacement de l'exécutable seulement ; une installation MSI ne revient pas en arrière ainsi (MajorUpgrade a déjà retiré l'ancienne). |
+| Retour au `.old` si plantage avant la première image (étape 6) | demandé | **absent** (aucun `.old` ni marqueur ; `self-replace` 1.5.1 ne garde pas l'ancien binaire : il le déplace puis l'efface à la sortie, voir `self-replace-1.5.1/src/windows.rs`) | **Code neuf** : copie `<exe>.old` avant le remplacement, fichier d'état `<exe>.update-state` **à côté de l'exécutable** (propre à chaque copie installée, hors `%APPDATA%`), règles pures dans le domaine (tâches 4, 6, 8). Remplacement de l'exécutable seulement ; une installation MSI ne revient pas en arrière ainsi (MajorUpgrade a déjà retiré l'ancienne). |
+| Plusieurs instances | — | **une seule instance** (`single_instance.rs`) | Un terminal en a plusieurs, et « Ouvrir ici » en crée sans cesse. Chaque processus a son fil et sa garde. Règles (tâches 4, 6, 8) : un verrou `<exe>.update-lock` (création exclusive) pendant le remplacement ; pas de remplacement si l'état dit déjà `pending`/`started` pour cette version ou une plus récente (on annonce alors seulement « prête ») ; un `started` de moins de 20 s ne vaut pas plantage (une autre fenêtre démarre) ; le MSI attend que toutes les fenêtres soient fermées et ne s'installe pas deux fois. |
 | Passage à `NotifyOnly` après ce retour | « passe la politique à NotifyOnly » | — | `config.toml` n'est jamais réécrit (c'est le fichier de l'utilisateur) : l'état `rolled-back X` force `NotifyOnly` tant que la version lancée est plus ancienne que X (`effective_policy`). |
 | MSI | `msiexec /quiet` à la fermeture | `msiexec /passive` lancé à la fermeture, puis relance de l'app | `/passive`, comme dictatingUnicorns : `/quiet` échouerait sans élévation sur une installation par machine, alors que `/passive` affiche la demande UAC et une barre de progression. **Relance seulement après « Redémarrer maintenant »**, jamais après une simple fermeture (le terminal ne se rouvre pas tout seul). |
 | Attente avant installation | — | attend la fin d'une dictée (`idle`, `wait`) | inutile ici : installer ne tue rien (effet au prochain lancement). `CheckForUpdate` de shellingUnicorns est déjà sans attente. |
 | Port `Updates` | — | `download(&Release) -> ()`, `install() -> Applied` | celui de shellingUnicorns (`download -> Downloaded`, `install(Downloaded)`) : l'adaptateur s'y plie, pas l'inverse. |
 | Dossier WiX | `wix/` | `packaging/windows/main.wxs` | `packaging/windows/`, comme dictatingUnicorns (le brief dit « repris de »). |
-| Cibles | macOS arm64 **et x64** | macOS arm64 seulement | arm64 et x64 : x64 compilé en croisé sur `macos-latest` (`--target x86_64-apple-darwin`). Les exécuteurs macOS Intel de GitHub ne sont plus garantis. |
-| Runtime Visual C++ | — | DLL du CRT livrées dans le MSI, `install.ps1` installe `vc_redist` (requis par whisper.cpp) | CRT lié **statiquement** (`+crt-static`, `.cargo/config.toml`). Plus de DLL à livrer ni de runtime à installer ; vérifié par les imports de l'exe (tâche 10). |
+| Cibles | macOS arm64 **et x64** | macOS arm64 seulement | comme dictatingUnicorns (question 4). |
+| Runtime Visual C++ | — | DLL du CRT livrées dans le MSI, `install.ps1` installe `vc_redist` | comme dictatingUnicorns (question 5 : CRT statique proposé). |
 | Nom de l'exe installé | — | le MSI renomme en `dictatingUnicorns.exe` | **`shelling-unicorns.exe` partout** : MSI, `install.ps1`, `install.sh`, `.desktop`, menu contextuel, script de relance. C'est le nom que l'on tape dans un terminal. |
 | Clé publique | — | le test de la fixture vérifie avec la clé **intégrée** | La fixture est signée par une **clé d'essai** versionnée. Aucun test ne dépend du contenu de `update-signing-key.pub`, et la vraie clé s'y pose sans toucher au code. |
-| Premier contrôle | « au démarrage » | 20 s après le lancement (le modèle de dictée charge) | 10 s après le lancement, pour ne pas concurrencer le démarrage. Ensuite, chaque minute, on regarde si 24 h sont passées (`should_check`). |
-| Politique `off` puis réactivée | — | `last` est noté même quand la politique est `off` : réactiver attend 24 h | `last` n'est noté que si une vérification a vraiment eu lieu : passer d'`off` à `automatic` vérifie dans la minute. |
+| Premier contrôle | « au démarrage » | 20 s après le lancement, puis toutes les minutes on regarde si 24 h sont passées | comme dictatingUnicorns (20 s, 60 s). |
+| Politique `off` puis réactivée | — | `last` noté même en `off` | comme dictatingUnicorns (question 6). |
+| Chemin de l'exécutable | — | `current_exe()` à chaque usage | Capturé **une fois** au lancement et passé partout (`old_path`, état, relance) : sous Linux, `current_exe()` lit `/proc/self/exe`, qui finit par ` (deleted)` une fois le fichier remplacé. `self_replace` relit `current_exe()` lui-même, ce qui reste juste tant qu'il n'est appelé qu'une fois par processus (le fil s'arrête après une installation). |
 | ConPTY récente | « Essayer d'abord » | — | Essayée au 4e : aucun gain. **Non livrée** (notes, 23/12/2026). Rien à ajouter au MSI. |
 
 ---
@@ -52,7 +57,7 @@
 - TDD (rouge d'abord) sur le domaine, l'application et les fonctions pures de l'infrastructure et de la présentation. Pas d'`unwrap()` hors tests, `unsafe` interdit (pas d'`unsafe` non plus pour le menu contextuel ni pour l'icône).
 - **Aucun appel réseau dans les tests.** `PagesUpdates::latest/download` ne sont pas testés en direct : seules les fonctions pures (`manifest::select`, `verify_digest`…) le sont.
 - **Aucun test n'appelle `replace_binary` ni `restore_previous`** : ils remplaceraient l'exécutable de test. On teste les chemins (`old_path`) et les décisions (domaine).
-- **Ne jamais écrire dans `%APPDATA%\shellingUnicorns`** : tests avec `tempfile`, essais de l'app avec `SHELLING_UNICORNS_CONFIG_DIR` dans le scratchpad. L'état de l'essai (`update-state`) suit ce dossier.
+- **Ne jamais écrire dans `%APPDATA%\shellingUnicorns`** : tests avec `tempfile`, essais de l'app avec `SHELLING_UNICORNS_CONFIG_DIR` dans le scratchpad. L'état de l'essai (`<exe>.update-state`) et le verrou sont à côté de l'exécutable : les essais de la garde se font sur une **copie** de l'exe dans le scratchpad, jamais sur `target/release`.
 - Pas de frappe ni de clic simulés, pas de mise au premier plan de fenêtres. N'arrêter que ses propres PID. Ne rien installer sur la machine (MSI, `irm | iex`) : c'est une étape de l'utilisateur.
 - Portes à la fin de chaque tâche :
 
@@ -287,24 +292,29 @@ fn repair_quoted_dir(dir: &str) -> String {
 
 ### Tâche 4 : l'essai d'une nouvelle version (domaine, TDD)
 
-Règles pures de l'étape 6 du brief : retour au `.old` si la nouvelle version plante avant sa première image, puis `NotifyOnly` pour cette version.
+Règles pures de l'étape 6 du brief : retour au `.old` si la nouvelle version plante avant sa première image, puis `NotifyOnly` pour cette version. Elles tiennent compte de **plusieurs instances** (chaque fenêtre est un processus, avec son fil et sa garde).
 
 **Fichiers :**
 - Modifier : `crates/domain/src/update.rs` (ajouts ; ne pas toucher à l'existant : `UpdatePolicy`, `Version`, `should_check`, `restart_needs_confirmation`)
 
-**Cycle de l'état** (fichier `update-state` du dossier de configuration, une ligne) :
-1. Le fil des mises à jour remplace l'exécutable (après avoir copié `<exe>.old`) puis écrit `pending 0.1.1`.
-2. Au lancement suivant, la 0.1.1 lit `pending 0.1.1` et écrit `started 0.1.1` **avant** d'ouvrir la fenêtre.
+**Cycle de l'état** (fichier `<exe>.update-state`, à côté de l'exécutable, une ligne ; les heures sont en secondes Unix) :
+1. Le fil des mises à jour, sous le verrou `<exe>.update-lock`, copie l'exe en `<exe>.old`, le remplace, puis écrit `pending 0.1.1`.
+2. Au lancement suivant, la 0.1.1 lit `pending 0.1.1` et écrit `started 0.1.1 <heure>` **avant** d'ouvrir la fenêtre.
 3. Première image présentée : l'état est effacé et `.old` supprimé.
-4. Si un lancement trouve `started 0.1.1` alors qu'il **est** la 0.1.1, le précédent a planté avant sa première image. Il remet `.old` en place, écrit `rolled-back 0.1.1` et relance l'ancienne version.
+4. Un lancement de la 0.1.1 trouve `started 0.1.1 <heure>` :
+   - plus de 20 s après : le lancement précédent a planté avant sa première image. Il remet `.old`, écrit `rolled-back 0.1.1` et relance l'ancienne version ;
+   - moins de 20 s après : une autre fenêtre est en train de démarrer. Ne rien faire. Contrepartie : un plantage suivi d'une relance dans les 20 s replante une fois, et c'est la relance suivante qui revient en arrière.
 5. Tant que l'app lancée est plus ancienne que la version notée `rolled-back`, `automatic` devient `notify`. Une version au moins aussi récente, installée à la main, efface l'état.
+6. Une autre fenêtre (encore en 0.1.0) qui trouve une 0.1.1 ne remplace rien si l'état dit déjà `pending` ou `started` pour la 0.1.1 ou une plus récente : elle annonce seulement « prête » (sinon elle écraserait `.old` avec la 0.1.1).
 
 - [ ] **Étape 1 : tests (rouges)**, à ajouter au module `tests` de `update.rs` :
 
 ```rust
+    const T: u64 = 1_767_000_000;
+
     #[rstest]
     #[case("pending 0.1.1", Trial::Pending(v(0, 1, 1)))]
-    #[case("started 0.1.1\n", Trial::Started(v(0, 1, 1)))]
+    #[case("started 0.1.1 1767000000\n", Trial::Started(v(0, 1, 1), T))]
     #[case(" rolled-back 1.2.3 ", Trial::RolledBack(v(1, 2, 3)))]
     fn l_etat_de_l_essai_se_lit(#[case] text: &str, #[case] expected: Trial) {
         assert_eq!(text.parse::<Trial>(), Ok(expected));
@@ -312,7 +322,7 @@ Règles pures de l'étape 6 du brief : retour au `.old` si la nouvelle version p
 
     #[rstest]
     #[case(Trial::Pending(v(0, 1, 1)), "pending 0.1.1")]
-    #[case(Trial::Started(v(0, 1, 1)), "started 0.1.1")]
+    #[case(Trial::Started(v(0, 1, 1), T), "started 0.1.1 1767000000")]
     #[case(Trial::RolledBack(v(0, 1, 1)), "rolled-back 0.1.1")]
     fn l_etat_de_l_essai_s_ecrit(#[case] trial: Trial, #[case] expected: &str) {
         assert_eq!(trial.to_string(), expected);
@@ -323,6 +333,8 @@ Règles pures de l'étape 6 du brief : retour au `.old` si la nouvelle version p
     #[case("")]
     #[case("pending")]
     #[case("pending x.y.z")]
+    #[case("started 0.1.1")]
+    #[case("started 0.1.1 hier")]
     #[case("launched 0.1.1")]
     #[case("pending 0.1.1 de trop")]
     fn un_etat_illisible_est_refuse(#[case] text: &str) {
@@ -331,29 +343,49 @@ Règles pures de l'étape 6 du brief : retour au `.old` si la nouvelle version p
 
     const OLD: bool = true;
     const NO_OLD: bool = false;
+    const LATER: u64 = T + STARTUP_GRACE_SECS + 1;
 
     #[rstest]
-    #[case::rien(None, v(0, 1, 1), OLD, LaunchStep::Nothing)]
-    #[case::premier_lancement(Some(Trial::Pending(v(0, 1, 1))), v(0, 1, 1), OLD, LaunchStep::MarkStarted(v(0, 1, 1)))]
-    #[case::pending_d_une_autre(Some(Trial::Pending(v(0, 1, 1))), v(0, 1, 0), OLD, LaunchStep::Forget)]
-    #[case::plantage(Some(Trial::Started(v(0, 1, 1))), v(0, 1, 1), OLD, LaunchStep::RollBack(v(0, 1, 1)))]
-    #[case::plantage_sans_old(Some(Trial::Started(v(0, 1, 1))), v(0, 1, 1), NO_OLD, LaunchStep::Forget)]
-    #[case::started_d_une_autre(Some(Trial::Started(v(0, 1, 1))), v(0, 1, 2), OLD, LaunchStep::Forget)]
-    #[case::apres_retour(Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 0), NO_OLD, LaunchStep::Nothing)]
-    #[case::reinstallee_a_la_main(Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 1), NO_OLD, LaunchStep::Forget)]
-    #[case::plus_recente(Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 2), NO_OLD, LaunchStep::Forget)]
+    #[case::rien(None, v(0, 1, 1), OLD, LATER, LaunchStep::Nothing)]
+    #[case::premier_lancement(Some(Trial::Pending(v(0, 1, 1))), v(0, 1, 1), OLD, T, LaunchStep::MarkStarted(v(0, 1, 1)))]
+    #[case::pending_d_une_autre(Some(Trial::Pending(v(0, 1, 1))), v(0, 1, 0), OLD, T, LaunchStep::Nothing)]
+    #[case::plantage(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 1), OLD, LATER, LaunchStep::RollBack(v(0, 1, 1)))]
+    #[case::autre_fenetre_qui_demarre(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 1), OLD, T + 5, LaunchStep::Nothing)]
+    #[case::horloge_qui_recule(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 1), OLD, T - 100, LaunchStep::RollBack(v(0, 1, 1)))]
+    #[case::plantage_sans_old(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 1), NO_OLD, LATER, LaunchStep::Forget)]
+    #[case::started_d_une_plus_recente(Some(Trial::Started(v(0, 1, 2), T)), v(0, 1, 1), OLD, LATER, LaunchStep::Nothing)]
+    #[case::started_d_une_plus_ancienne(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 2), OLD, LATER, LaunchStep::Forget)]
+    #[case::apres_retour(Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 0), NO_OLD, LATER, LaunchStep::Nothing)]
+    #[case::reinstallee_a_la_main(Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 1), NO_OLD, LATER, LaunchStep::Forget)]
+    #[case::plus_recente(Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 2), NO_OLD, LATER, LaunchStep::Forget)]
     fn ce_que_fait_un_lancement(
         #[case] trial: Option<Trial>,
         #[case] current: Version,
         #[case] old_exists: bool,
+        #[case] now: u64,
         #[case] expected: LaunchStep,
     ) {
-        assert_eq!(on_launch(trial, current, old_exists), expected);
+        assert_eq!(on_launch(trial, current, old_exists, now), expected);
     }
 
     #[rstest]
-    #[case(Some(Trial::Started(v(0, 1, 1))), v(0, 1, 1), true)]
-    #[case(Some(Trial::Started(v(0, 1, 1))), v(0, 1, 0), false)]
+    #[case::rien(None, v(0, 1, 1), true)]
+    #[case::deja_installee_par_une_autre_fenetre(Some(Trial::Pending(v(0, 1, 1))), v(0, 1, 1), false)]
+    #[case::une_plus_recente_attend(Some(Trial::Pending(v(0, 1, 2))), v(0, 1, 1), false)]
+    #[case::en_essai(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 1), false)]
+    #[case::une_plus_ancienne_attendait(Some(Trial::Pending(v(0, 1, 1))), v(0, 1, 2), true)]
+    #[case::apres_retour(Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 2), true)]
+    fn remplacer_l_exe_seulement_si_personne_ne_l_a_fait(
+        #[case] trial: Option<Trial>,
+        #[case] release: Version,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(may_replace(trial, release), expected);
+    }
+
+    #[rstest]
+    #[case(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 1), true)]
+    #[case(Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 0), false)]
     #[case(Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 0), false)]
     #[case(Some(Trial::Pending(v(0, 1, 1))), v(0, 1, 1), false)]
     #[case(None, v(0, 1, 1), false)]
@@ -371,7 +403,7 @@ Règles pures de l'étape 6 du brief : retour au `.old` si la nouvelle version p
     #[case::off_reste_off(UpdatePolicy::Off, Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 0), UpdatePolicy::Off)]
     #[case::notify_reste(UpdatePolicy::NotifyOnly, Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 0), UpdatePolicy::NotifyOnly)]
     #[case::deja_plus_recente(UpdatePolicy::Automatic, Some(Trial::RolledBack(v(0, 1, 1))), v(0, 1, 1), UpdatePolicy::Automatic)]
-    #[case::essai_en_cours(UpdatePolicy::Automatic, Some(Trial::Started(v(0, 1, 1))), v(0, 1, 1), UpdatePolicy::Automatic)]
+    #[case::essai_en_cours(UpdatePolicy::Automatic, Some(Trial::Started(v(0, 1, 1), T)), v(0, 1, 1), UpdatePolicy::Automatic)]
     fn la_politique_apres_un_retour(
         #[case] configured: UpdatePolicy,
         #[case] trial: Option<Trial>,
@@ -387,14 +419,18 @@ Règles pures de l'étape 6 du brief : retour au `.old` si la nouvelle version p
 - [ ] **Étape 2 : code** (std seulement) :
 
 ```rust
+/// Le temps qu'un lancement a pour présenter sa première image avant
+/// qu'un autre lancement de la même version le croie planté.
+pub const STARTUP_GRACE_SECS: u64 = 20;
+
 /// Où en est une version installée par remplacement de l'exécutable
-/// (une ligne du fichier `update-state`).
+/// (une ligne du fichier `<exe>.update-state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trial {
     /// Installée, pas encore lancée.
     Pending(Version),
-    /// Lancée, première image pas encore présentée.
-    Started(Version),
+    /// Lancée à cette heure (secondes Unix), première image pas encore présentée.
+    Started(Version, u64),
     /// A planté avant sa première image : l'ancienne version a été remise.
     RolledBack(Version),
 }
@@ -408,26 +444,45 @@ pub struct BadTrial(pub String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchStep {
     Nothing,
-    /// Écrire `Started(v)`.
+    /// Écrire `Started(v, maintenant)`.
     MarkStarted(Version),
     /// Remettre `.old`, écrire `RolledBack(v)`, relancer.
     RollBack(Version),
-    /// L'état ne concerne pas cette version : l'effacer.
+    /// L'état ne concerne plus aucune version à venir : l'effacer.
     Forget,
 }
 
-pub fn on_launch(trial: Option<Trial>, current: Version, old_exists: bool) -> LaunchStep {
+pub fn on_launch(trial: Option<Trial>, current: Version, old_exists: bool, now: u64) -> LaunchStep {
     match trial {
         None => LaunchStep::Nothing,
         Some(Trial::Pending(v)) if v == current => LaunchStep::MarkStarted(v),
-        Some(Trial::Started(v)) if v == current && old_exists => LaunchStep::RollBack(v),
+        Some(Trial::Started(v, at)) if v == current => {
+            let starting = at <= now && now - at <= STARTUP_GRACE_SECS;
+            match (starting, old_exists) {
+                (true, _) => LaunchStep::Nothing,
+                (false, true) => LaunchStep::RollBack(v),
+                (false, false) => LaunchStep::Forget,
+            }
+        }
+        // Une version plus récente attend ou s'essaie (autre fenêtre encore
+        // ancienne) : ne pas y toucher.
+        Some(Trial::Pending(v) | Trial::Started(v, _)) if current < v => LaunchStep::Nothing,
         Some(Trial::RolledBack(bad)) if current < bad => LaunchStep::Nothing,
         Some(_) => LaunchStep::Forget,
     }
 }
 
+/// Le fil peut-il remplacer l'exécutable par `release` ? Non si une autre
+/// fenêtre l'a déjà fait pour cette version ou une plus récente.
+pub fn may_replace(trial: Option<Trial>, release: Version) -> bool {
+    match trial {
+        Some(Trial::Pending(v) | Trial::Started(v, _)) => v < release,
+        _ => true,
+    }
+}
+
 pub fn first_frame_ends_trial(trial: Option<Trial>, current: Version) -> bool {
-    trial == Some(Trial::Started(current))
+    matches!(trial, Some(Trial::Started(v, _)) if v == current)
 }
 
 pub fn effective_policy(configured: UpdatePolicy, trial: Option<Trial>, current: Version) -> UpdatePolicy {
@@ -440,9 +495,9 @@ pub fn effective_policy(configured: UpdatePolicy, trial: Option<Trial>, current:
 }
 ```
 
-Plus `Display` et `FromStr` de `Trial` (mot-clé, espace, `Version` ; rien après). Vert. La couverture du domaine reste au-dessus de 90 % (`cargo llvm-cov -p domain --fail-under-lines 90`, job `coverage` de la CI).
+Plus `Display` et `FromStr` de `Trial` : mot-clé, espace, `Version`, et l'heure pour `started` ; rien après. Vert. La couverture du domaine reste au-dessus de 90 % (`cargo llvm-cov -p domain --fail-under-lines 90`, job `coverage` de la CI).
 
-- [ ] **Étape 3 : portes, commit** `feat(domain): essai d'une nouvelle version, retour et politique forcée`.
+- [ ] **Étape 3 : portes, commit** `feat(domain): essai d'une nouvelle version, retour, plusieurs instances, politique forcée`.
 
 ---
 
@@ -477,7 +532,7 @@ cat test-signing-key.pub   # ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421
 (Vérifié le 24/12/2026 avec OpenSSL 3.5.5 de Git Bash : la clé publique attendue est celle ci-dessus. Remplacer `/tmp` par le scratchpad si besoin.) En tête de `test-signing-key.pem`, impossible de commenter : la dire jetable dans `tests/fixtures/README.md` (deux lignes).
 
 - [ ] **Étape 4 : tests (rouges)** — porter `manifest.rs` de dictatingUnicorns avec ces changements :
-  - `asset_name` : `shellingUnicorns-setup.msi`, `shellingUnicorns-windows-x64.exe`, `shellingUnicorns-linux-x64`, `shellingUnicorns-macos-arm64` et **`shellingUnicorns-macos-x64`** (`cfg!(all(target_os = "macos", target_arch = "x86_64"))`) ;
+  - `asset_name` : `shellingUnicorns-setup.msi`, `shellingUnicorns-windows-x64.exe`, `shellingUnicorns-linux-x64`, `shellingUnicorns-macos-arm64` (les cibles de dictatingUnicorns ; macOS x64 : question 4) ;
   - `pub const PLACEHOLDER_KEY: &str = "CLE-PUBLIQUE-A-FOURNIR";` et `pub fn has_release_key() -> bool` (vrai si `UPDATE_PUBLIC_KEY` décode en 32 octets) ;
   - les tests en français ; le test de la clé intégrée et celui de la fixture remplacés par :
 
@@ -519,19 +574,19 @@ cat test-signing-key.pub   # ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421
     }
 
     #[test]
-    fn une_copie_portable_prend_son_binaire_et_macos_x64_existe() {
-        // Chaque cible compilée en release a son fichier (sinon : pas de mise à jour).
+    fn chaque_cible_publiee_a_son_fichier() {
+        // Chaque cible construite par release.yml a son fichier (sinon : pas de mise à jour).
         if cfg!(any(
             all(windows, target_arch = "x86_64"),
             all(target_os = "linux", target_arch = "x86_64"),
-            target_os = "macos"
+            all(target_os = "macos", target_arch = "aarch64")
         )) {
             assert!(asset_name(InstallKind::ReplaceBinary).is_some());
         }
     }
 ```
 
-  Les autres tests de dictatingUnicorns sont repris tels quels, traduits et renommés en shellingUnicorns : plus récente signée → le MSI ; copie portable → son binaire ; plus ancienne ou égale → `None` ; non signé → refusé ; modifié → « signature fausse » ; autre clé → « signature fausse » ; sans le fichier → refusé ; charge identique au script. Le `manifest_json` des tests liste les cinq assets.
+  Les autres tests de dictatingUnicorns sont repris tels quels, traduits et renommés en shellingUnicorns : plus récente signée → le MSI ; copie portable → son binaire ; plus ancienne ou égale → `None` ; non signé → refusé ; modifié → « signature fausse » ; autre clé → « signature fausse » ; sans le fichier → refusé ; charge identique au script. Le `manifest_json` des tests liste les quatre assets.
 
 - [ ] **Étape 5 : la fixture.** Écrire `signed-latest.json` sans signature (même contenu que celui de dictatingUnicorns : version `0.1.1`, notes `Essai é`, un asset `a`), puis le signer **avec la clé d'essai** par le script de la tâche 11. En attendant, prendre celui de dictatingUnicorns, dont seul le nom change :
 
@@ -557,11 +612,18 @@ UPDATE_SIGNING_KEY="$(cat $F/test-signing-key.pem)" \
 **Changements par rapport à dictatingUnicorns :**
 - `STAGING_PREFIX = "shellingUnicorns-update"` ; `MANIFEST_URL = "https://ajustor.github.io/shellingUnicorns/latest.json"` ; `pub const SITE_URL: &str = "https://ajustor.github.io/shellingUnicorns/"` ; variable de remplacement `SHELLING_UNICORNS_UPDATE_URL` (la signature est vérifiée quand même) ; User-Agent `shellingUnicorns/<version>`. `MAX_ASSET_BYTES` reste à 256 Mio.
 - `PagesUpdates` implémente **le port de shellingUnicorns**. `download(&Release) -> Result<Downloaded, _>` garde les octets vérifiés dans `self.downloaded` et rend `Downloaded::new(release.clone())`. `install(Downloaded)` refuse un jeton dont la version n'est pas celle téléchargée (`UpdateError::Install`).
-- `replace_binary(bytes, old: &Path)` copie d'abord l'exécutable courant vers `old` (`std::fs::copy`, permissions comprises sous Unix), puis appelle `self_replace`. `pub fn old_path(exe: &Path) -> PathBuf` ajoute `.old` au nom complet (`shelling-unicorns.exe` → `shelling-unicorns.exe.old`).
+- `PagesUpdates::new(current, exe: PathBuf, pending, state: Option<UpdateState>)` : `exe` est le chemin capturé **une fois** au lancement (voir les écarts : `current_exe()` après remplacement), et `old_path`, l'état et le verrou en dérivent.
+- `replace_binary(bytes, exe: &Path)` copie d'abord `exe` vers `old_path(exe)` (`std::fs::copy`, permissions comprises sous Unix), puis appelle `self_replace`. `pub fn old_path(exe: &Path) -> PathBuf` ajoute `.old` au nom complet (`shelling-unicorns.exe` → `shelling-unicorns.exe.old`), de même `state_path` (`.update-state`) et `lock_path` (`.update-lock`).
+- **Plusieurs instances** : en `ReplaceBinary`, `install` prend le verrou `lock_path(exe)` par création exclusive (`OpenOptions::new().write(true).create_new(true)`). Sous le verrou, il relit l'état : si `!may_replace(state.read(), version)`, il rend `Applied::NextLaunch` **sans rien remplacer** (une autre fenêtre l'a fait) ; sinon il copie `.old`, remplace et écrit `Trial::Pending(version)`. Le verrou est rendu dans tous les cas (garde qui l'efface à la sortie de portée). Verrou déjà pris : `UpdateError::Install("une autre fenêtre installe déjà")`, journalisé et réessayé le lendemain. Un verrou de plus d'une heure (plantage pendant l'installation) est périmé et repris (`fn lock_is_stale(age_secs: u64) -> bool`, testée).
 - `pub fn restore_previous(old: &Path) -> Result<(), UpdateError>` : `self_replace(old)` puis suppression de `old`. Ne sert qu'au retour, à la tâche 8.
-- Script du MSI : `msi_script(msi, relaunch: Option<&Path>)`. Avec `Some(exe)`, comme `msi_relaunch_script` de dictatingUnicorns ; avec `None`, l'installation seule. `PendingMsi::run_on_quit(relaunch: bool)`.
-- `PagesUpdates::new(current, pending, state: Option<UpdateState>)` : après un `install` en `ReplaceBinary` réussi, écrit `Trial::Pending(version)` dans l'état (une erreur d'écriture est journalisée, pas remontée : la mise à jour est faite).
-- `state.rs` : `UpdateState { path }`, `UpdateState::in_dir(config_dir)` (fichier `update-state`), `read() -> Option<Trial>` (absent ou illisible → `None`, illisible journalisé), `write(Trial)` (écriture dans un fichier temporaire puis renommage), `clear()`.
+- Script du MSI : `msi_script(msi, exe: &Path, version: &str, relaunch: bool)`. Par rapport à `msi_relaunch_script` de dictatingUnicorns :
+  1. il **attend que toutes les fenêtres soient fermées** : `while (Get-Process -Name 'shelling-unicorns' -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 2 }`. Sinon `msiexec /passive` remplacerait un exe ouvert ailleurs, et le Restart Manager pourrait fermer les autres fenêtres et leurs shells. Le script tourne après la sortie de ce processus, donc il n'attend que les autres ;
+  2. il **ne réinstalle pas** si une autre fenêtre l'a déjà fait : `if ((Get-Item $exe).VersionInfo.ProductVersion -eq '<version>') { … pas de msiexec … }`. `winresource` écrit la version du paquet dans la ressource de l'exe (à vérifier à la tâche 9) ;
+  3. il ne relance `exe` (après un code 0 ou 3010) que si `relaunch`.
+  
+  `PendingMsi::run_on_quit(relaunch: bool)`.
+- Une écriture ratée de l'état après un remplacement réussi est journalisée, pas remontée : la mise à jour est faite.
+- `state.rs` : `UpdateState { path }`, `UpdateState::for_exe(exe)` (fichier `<exe>.update-state`, à côté de l'exécutable : propre à chaque copie, jamais dans `%APPDATA%`), `read() -> Option<Trial>` (absent ou illisible → `None`, illisible journalisé), `write(Trial)` (écriture dans un fichier temporaire du même dossier puis renommage), `clear()`. Une installation MSI (Program Files, non inscriptible) n'en écrit jamais : `pending` n'est écrit qu'en `ReplaceBinary`.
 
 - [ ] **Étape 1 : tests (rouges)** — ceux de dictatingUnicorns (`kind_for_location`, `verify_digest`, `stage_msi`, guillemets du script, base64), traduits et renommés en shellingUnicorns, plus :
 
@@ -579,37 +641,56 @@ UPDATE_SIGNING_KEY="$(cat $F/test-signing-key.pem)" \
         );
     }
 
+    const EXE: &str = r"C:\Program Files\shellingUnicorns\shelling-unicorns.exe";
+
     #[test]
-    fn sans_relance_le_script_installe_seulement() {
-        let script = msi_script(Path::new(r"C:\Temp\a.msi"), None);
+    fn le_script_attend_les_autres_fenetres_et_ne_reinstalle_pas() {
+        let script = msi_script(Path::new(r"C:\Temp\a.msi"), Path::new(EXE), "0.1.1", false);
+        assert!(script.contains("Get-Process -Name 'shelling-unicorns'"), "{script}");
+        assert!(script.contains("VersionInfo.ProductVersion -eq '0.1.1'"), "{script}");
         assert!(script.contains("/passive"), "{script}");
-        assert!(!script.contains("ExitCode"), "{script}");
+    }
+
+    #[test]
+    fn sans_relance_le_script_ne_rouvre_rien() {
+        let script = msi_script(Path::new(r"C:\Temp\a.msi"), Path::new(EXE), "0.1.1", false);
+        assert!(!script.contains("Start-Process -FilePath 'C:"), "{script}");
     }
 
     #[test]
     fn avec_relance_le_script_relance_apres_succes() {
-        let script = msi_script(
-            Path::new(r"C:\Temp\a.msi"),
-            Some(Path::new(r"C:\Program Files\shellingUnicorns\shelling-unicorns.exe")),
-        );
+        let script = msi_script(Path::new(r"C:\Temp\a.msi"), Path::new(EXE), "0.1.1", true);
         assert!(script.contains("-eq 0 -or $p.ExitCode -eq 3010"), "{script}");
-        assert!(
-            script.contains(r"'C:\Program Files\shellingUnicorns\shelling-unicorns.exe'"),
-            "{script}"
-        );
+        assert!(script.contains(&format!("'{EXE}'")), "{script}");
+    }
+
+    #[rstest]
+    #[case(0, false)]
+    #[case(3_600, false)]
+    #[case(3_601, true)]
+    fn un_verrou_d_une_heure_est_perime(#[case] age: u64, #[case] expected: bool) {
+        assert_eq!(lock_is_stale(age), expected);
+    }
+
+    #[test]
+    fn l_etat_et_le_verrou_sont_a_cote_de_l_exe() {
+        let exe = Path::new("/opt/su/shelling-unicorns");
+        assert_eq!(state_path(exe), PathBuf::from("/opt/su/shelling-unicorns.update-state"));
+        assert_eq!(lock_path(exe), PathBuf::from("/opt/su/shelling-unicorns.update-lock"));
     }
 
     // state.rs
     #[test]
     fn l_etat_s_ecrit_se_relit_et_s_efface() {
         let dir = tempfile::tempdir().expect("dossier");
-        let state = UpdateState::in_dir(dir.path());
+        let exe = dir.path().join("shelling-unicorns.exe");
+        let state = UpdateState::for_exe(&exe);
         assert_eq!(state.read(), None);
         let v011 = Version { major: 0, minor: 1, patch: 1 };
         state.write(Trial::Pending(v011)).expect("écrit");
         assert_eq!(state.read(), Some(Trial::Pending(v011)));
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("update-state")).expect("lu"),
+            std::fs::read_to_string(dir.path().join("shelling-unicorns.exe.update-state")).expect("lu"),
             "pending 0.1.1\n"
         );
         state.clear();
@@ -619,8 +700,9 @@ UPDATE_SIGNING_KEY="$(cat $F/test-signing-key.pem)" \
     #[test]
     fn un_etat_illisible_compte_comme_aucun() {
         let dir = tempfile::tempdir().expect("dossier");
-        std::fs::write(dir.path().join("update-state"), "n'importe quoi").expect("écrit");
-        assert_eq!(UpdateState::in_dir(dir.path()).read(), None);
+        let exe = dir.path().join("shelling-unicorns");
+        std::fs::write(state_path(&exe), "n'importe quoi").expect("écrit");
+        assert_eq!(UpdateState::for_exe(&exe).read(), None);
     }
 ```
 
@@ -673,7 +755,7 @@ pub enum Exit {
 - `OpenSite` → `opener.open_url(site_url)` ;
 - `Restart` → `restart_flow(live)` : si `restart_needs_confirmation(live)` (domaine), le dialogue s'ouvre ; sinon `Exit::Restart` tout de suite. `live` = 1 si le panneau est `Running` ou `Opening`, sinon 0.
 
-Le dialogue utilise `unicorns_ui::dialog::Dialog` + `buttons`, pas `confirm` qui écrit « Cancel » en anglais. Titre « Redémarrer maintenant ? » ; texte « La version {v} est prête. Redémarrer arrête les programmes en cours dans ce terminal. » ; boutons `kit::danger_button("Redémarrer")` et « Annuler ». Échap annule.
+Le dialogue utilise `unicorns_ui::dialog::Dialog` + `buttons`, pas `confirm` qui écrit « Cancel » en anglais. Titre « Redémarrer maintenant ? » ; texte « La version {v} est prête. Redémarrer arrête les programmes en cours dans ce terminal. » ; pour `OnQuit` (MSI), une phrase de plus : « L'installation attendra que toutes les fenêtres de shellingUnicorns soient fermées. » ; boutons `kit::danger_button("Redémarrer")` et « Annuler ». Échap annule.
 
 - [ ] **Étape 1 : tests (rouges)**, `update_news.rs` :
 
@@ -743,20 +825,20 @@ Le dialogue utilise `unicorns_ui::dialog::Dialog` + `buttons`, pas `confirm` qui
 - Créer : `crates/app/src/updates.rs` (repris de dictatingUnicorns `crates/app/src/updates.rs`)
 - Modifier : `crates/app/src/main.rs`
 
-**Le fil** (`updates::start(config_policy, state, current) -> (UpdateControl, UpdateLink)`) :
+**Le fil** (`updates::start(config_policy, exe, state, current) -> (UpdateControl, UpdateLink)`) :
 - `UpdateControl { policy: Arc<Mutex<UpdatePolicy>>, pending: PendingMsi }`. `set_policy` (le `UpdateLink::set_policy`) range `effective_policy(nouvelle, state.read(), current)` (domaine).
 - Pas de `idle` ni de `wait` : `CheckForUpdate { updates, policy, current }` de shellingUnicorns.
-- `FIRST_CHECK_DELAY = 10 s`, `NAP = 60 s`. `last` n'est noté que si la politique n'est pas `Off` au moment du contrôle (voir les écarts).
+- `FIRST_CHECK_DELAY = 20 s`, `NAP = 60 s`, `last` noté à chaque tour comme dans dictatingUnicorns (question 6).
 - Les issues comme dans dictatingUnicorns : `Available` → `UpdateNews::Available` (le fil continue, pour annoncer une version plus récente le lendemain) ; `Installed(_, NextLaunch | OnQuit)` → la nouvelle, puis le fil s'arrête ; erreur → `log::warn!`, nouvel essai le lendemain.
 - Après chaque nouvelle envoyée (`std::sync::mpsc::Sender`), appeler le réveil s'il est déjà rempli (`waker.get()`).
 - Si `!manifest::has_release_key()` (bouche-trou) : `log::warn!("mises à jour : pas de clé publique dans ce binaire, aucune mise à jour possible")` et **pas de fil** (aucune requête).
 
 **La garde du lancement** (dans `main`, après la lecture de la configuration, avant `presentation::run`) :
-- dossier de configuration = `config_store.dir()`. Sans dossier, pas de garde ni d'état : le fil travaille avec `state = None`, ce qui fait qu'aucun essai n'est noté.
-- `exe = current_exe()`, `old = install::old_path(&exe)`, `trial = state.read()`.
-- `on_launch(trial, current, old.is_file())` :
+- `exe = current_exe()` **une seule fois**, tout au début de `main`, puis passé partout : garde, fil (`PagesUpdates`), `on_first_frame`, relance. Sans `exe` (erreur), pas de garde et pas de fil.
+- `state = UpdateState::for_exe(&exe)` (à côté de l'exe, propre à cette copie), `old = install::old_path(&exe)`, `trial = state.read()`.
+- `on_launch(trial, current, old.is_file(), maintenant)` :
   - `Nothing` : rien ;
-  - `MarkStarted(v)` : `state.write(Started(v))` ;
+  - `MarkStarted(v)` : `state.write(Started(v, maintenant))` ;
   - `Forget` : `state.clear()` ;
   - `RollBack(v)` : `log::error!("la version {v} a planté avant sa première image : retour à la précédente")`, puis `install::restore_previous(&old)`, `state.write(RolledBack(v))` et relance de `exe` avec les mêmes arguments (`std::env::args_os().skip(1)`, processus détaché). Code 0. Si le retour échoue : journaliser, effacer l'état, continuer le lancement.
 - `on_first_frame` (vers `Services`) : si `first_frame_ends_trial(state.read(), current)`, effacer l'état et supprimer `old` (erreur journalisée).
@@ -772,9 +854,10 @@ Les arguments relancés sont ceux d'origine : `-e` et `-d` sont gardés. Le doss
 - [ ] **Étape 2 : code** de `main.rs` et `updates.rs`.
 
 - [ ] **Étape 3 : essai sans réseau ni remplacement**, en release. `SHELLING_UNICORNS_CONFIG_DIR` pointe vers un dossier du scratchpad, `SHELLING_UNICORNS_UPDATE_URL=http://127.0.0.1:9/latest.json` (port fermé), `RUST_LOG=info`. Le binaire porte encore la clé bouche-trou : le journal doit dire « pas de clé publique… » et aucun fil ne démarre. Puis, avec un **binaire copié dans le scratchpad**, jamais `target/release` lui-même :
-  1. écrire `started 0.1.0` dans `update-state` **sans** `.old` à côté de la copie, lancer la copie : l'état est effacé (`Forget`), la fenêtre s'ouvre ;
+  1. écrire `started 0.1.0 1` dans `<copie>.update-state` **sans** `.old` à côté de la copie, lancer la copie : l'état est effacé (`Forget`), la fenêtre s'ouvre ;
   2. écrire `pending 0.1.0`, lancer : après la première image, plus d'état ;
-  3. écrire `rolled-back 0.2.0`, lancer : l'état reste.
+  3. écrire `rolled-back 0.2.0`, lancer : l'état reste ;
+  4. écrire `started 0.1.0 <maintenant>` (heure Unix du moment, `date +%s`) avec un `.old` à côté, lancer aussitôt : rien n'est remis (une autre fenêtre démarre, moins de 20 s), et l'état est effacé après la première image. Puis supprimer le `.old`.
   
   Arrêter chaque PID lancé. Le vrai retour (`RollBack`) remplace un exécutable : il est laissé à la procédure de l'utilisateur (tâche 15).
 
@@ -816,28 +899,19 @@ Usage en tête : `python scripts/make_icon.py ../browsingUnicorns/assets/icon.pn
 
 ---
 
-### Tâche 10 : CRT statique et MSI avec « Ouvrir shellingUnicorns ici »
+### Tâche 10 : MSI avec « Ouvrir shellingUnicorns ici »
 
 **Fichiers :**
-- Créer : `.cargo/config.toml`, `scripts/build-msi.ps1` (repris de dictatingUnicorns), `packaging/windows/main.wxs` (repris), `packaging/windows/licence.rtf`
+- Créer : `scripts/build-msi.ps1` (repris de dictatingUnicorns), `packaging/windows/main.wxs` (repris), `packaging/windows/licence.rtf`
 - Modifier : `docs/verifications-v0.1.md` (section Publication, tâche 14)
 
-- [ ] **Étape 1 : CRT statique.** `.cargo/config.toml` :
-
-```toml
-# Le runtime C de Microsoft lié dans l'exe : rien à installer à côté
-# (pas de vcruntime140.dll), ni dans le MSI ni par install.ps1.
-[target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
-```
-
-Construire en release, puis vérifier que l'exe n'importe plus `VCRUNTIME140*.dll` ni `MSVCP140*.dll` (avec `objdump -p target/release/shelling-unicorns.exe | grep "DLL Name"` si `objdump` est là, sinon `dumpbin /dependents` dans l'invite développeur de Visual Studio). Tests et clippy restent verts. Si aws-lc-sys refuse le CRT statique, s'arrêter et le dire (repli : DLL du CRT dans le MSI, comme dictatingUnicorns).
+- [ ] **Étape 1 : runtime Visual C++, comme dictatingUnicorns** (question 5). Le MSI garde les composants du CRT (`msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` depuis `$(var.Crt)`), et `build-msi.ps1` garde la recherche par `vswhere`. Vérifier les DLL que l'exe importe vraiment (`objdump -p target/release/shelling-unicorns.exe | grep "DLL Name"`, ou `dumpbin /dependents` dans l'invite développeur de Visual Studio). Ne livrer que celles qui sont importées, et noter la liste. Si l'utilisateur choisit le CRT statique (question 5), ce sera `.cargo/config.toml` à la place, sans composants CRT ni bloc du runtime dans `install.ps1`.
 
 - [ ] **Étape 2 : `main.wxs`.** Repris de dictatingUnicorns, avec :
   - `Name="shellingUnicorns"`, `Manufacturer="Ajustor"`, `ARPHELPLINK` = `https://ajustor.github.io/shellingUnicorns/` ;
   - **un `UpgradeCode` neuf**, généré par `[guid]::NewGuid()` et jamais celui de dictatingUnicorns : MajorUpgrade désinstallerait l'autre app ;
   - `INSTALLFOLDER` `shellingUnicorns`, fichier `shelling-unicorns.exe` (`Source="$(var.Exe)"`) ;
-  - **plus de composants CRT** (étape 1) ;
+  - composants CRT de l'étape 1 ;
   - raccourci du menu Démarrer `shellingUnicorns`, description « Terminal rapide et léger » ;
   - interface `WixUI_FeatureTree` (espace de noms `xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"`, `<ui:WixUI Id="WixUI_FeatureTree" />`) et licence MIT en RTF (`<WixVariable Id="WixUILicenseRtf" Value="packaging\windows\licence.rtf" />`). Sans elle, WixUI montre un texte de licence d'exemple ;
   - deux fonctionnalités :
@@ -869,11 +943,11 @@ Construire en release, puis vérifier que l'exe n'importe plus `VCRUNTIME140*.dl
 
   Cochée par défaut (`Level="1"`) ; décochable dans l'arbre des fonctionnalités. Vérifier les noms d'attributs WiX 5 (`AllowAbsent`, `Display`) dans la documentation de WiX 5 ou par `wix build` ; corriger si l'outil les refuse. Lors d'une mise à jour `/passive`, MajorUpgrade migre l'état des fonctionnalités (`MigrateFeatures`, vrai par défaut) : le choix de l'utilisateur est gardé. C'est vérifié par l'utilisateur à la tâche 15.
 
-- [ ] **Étape 3 : `build-msi.ps1`.** Repris sans la recherche du CRT : `-Exe` vaut par défaut `target\release\shelling-unicorns.exe`, `-Out` `shellingUnicorns-setup.msi`. Il appelle `wix build -arch x64 -ext WixToolset.UI.wixext -d ProductVersion=$Version -d Exe=$Exe -out $Out packaging\windows\main.wxs`. En tête, les prérequis : `dotnet tool install --global wix --version 5.0.2` puis `wix extension add -g WixToolset.UI.wixext/5.0.2`.
+- [ ] **Étape 3 : `build-msi.ps1`.** Repris tel quel (recherche du CRT comprise) : `-Exe` vaut par défaut `target\release\shelling-unicorns.exe`, `-Out` `shellingUnicorns-setup.msi`. Il appelle `wix build -arch x64 -ext WixToolset.UI.wixext -d ProductVersion=$Version -d Exe=$Exe -d Crt=$($crt.FullName) -out $Out packaging\windows\main.wxs`. En tête, les prérequis : `dotnet tool install --global wix --version 5.0.2` puis `wix extension add -g WixToolset.UI.wixext/5.0.2`.
 
 - [ ] **Étape 4 : construction locale du MSI**, si `wix` est déjà installé (`wix --version`). **Ne pas installer d'outil global sans accord** : si `wix` manque, le dire et laisser la construction à `release.yml` (dry run, tâche 15). Le MSI construit n'est **pas installé** ici : c'est à l'utilisateur.
 
-- [ ] **Étape 5 : portes, commit** `feat(packaging): CRT statique, MSI avec « Ouvrir shellingUnicorns ici » (option cochée)`.
+- [ ] **Étape 5 : portes, commit** `feat(packaging): MSI avec « Ouvrir shellingUnicorns ici » (option cochée)`.
 
 ---
 
@@ -883,9 +957,9 @@ Construire en release, puis vérifier que l'exe n'importe plus `VCRUNTIME140*.dl
 - Créer : `scripts/changelog.py` (tel quel)
 - Créer : `scripts/sign-manifest.py`. La charge signée est inchangée. La docstring pointe vers `crates/infrastructure/src/update/manifest.rs` et la tâche 13. Ajout : si la clé publique attendue n'est pas 64 caractères hexadécimaux (le bouche-trou), arrêt avec `::error::crates/infrastructure/update-signing-key.pub n'a pas la clé publique de release (bouche-trou) : voir le plan du jalon 5, tâche 13`.
 - Créer : `scripts/build-site.sh`. La clé publique se lit dans `"${UPDATE_PUBLIC_KEY_FILE:-crates/infrastructure/update-signing-key.pub}"`, pour l'essai local et la CI avec la clé d'essai ; `cp scripts/install.sh scripts/install.ps1 site/` ; `cp assets/icon.png site/icon.png`.
-- Créer : `scripts/build-pages.py`. `KINDS` vaut `(".msi", "windows", "Windows", "Installateur .msi — recommandé, Windows 10 et 11")`, `("windows", "windows", "Windows", "Exécutable .exe, sans installation")`, `("linux-x64", "linux", "Linux", "Binaire x86_64, X11 et Wayland")`, `("macos-arm64", "macos", "macOS", "Binaire, Apple Silicon")`, `("macos-x64", "macos", "macOS", "Binaire, Mac Intel")`. Le reste tel quel.
-- Créer : `scripts/install.ps1`. Base `https://ajustor.github.io/shellingUnicorns`, asset `shellingUnicorns-windows-x64.exe`, dossier `%LOCALAPPDATA%\Programs\shellingUnicorns`, exe `shelling-unicorns.exe`, raccourci `shellingUnicorns.lnk`. **Sans** le bloc du runtime Visual C++ (CRT statique) ni la phrase sur le modèle de 490 Mo. Dernière ligne : « shellingUnicorns v… installé. Lancez-le depuis le menu Démarrer. »
-- Créer : `scripts/install.sh`. Base de même, `SHELLINGUNICORNS_INSTALL_DIR` (défaut `~/.local/bin`), cas `Linux-x86_64`, `Darwin-arm64` et **`Darwin-x86_64`** (`shellingUnicorns-macos-x64`), installé en `$DIR/shelling-unicorns`. `.desktop` : `Name=shellingUnicorns`, `Comment=Terminal rapide et léger`, `Exec=$DIR/shelling-unicorns`, `Icon=shellingUnicorns`, `Categories=System;TerminalEmulator;`. Sous macOS, une ligne sur la quarantaine (`xattr -d com.apple.quarantine`) si Gatekeeper bloque. Sans la phrase du modèle.
+- Créer : `scripts/build-pages.py`. `KINDS` vaut `(".msi", "windows", "Windows", "Installateur .msi — recommandé, Windows 10 et 11")`, `("windows", "windows", "Windows", "Exécutable .exe, sans installation")`, `("linux-x64", "linux", "Linux", "Binaire x86_64, X11 et Wayland")` et `("macos-arm64", "macos", "macOS", "Binaire, Apple Silicon")`. Le reste tel quel.
+- Créer : `scripts/install.ps1`. Base `https://ajustor.github.io/shellingUnicorns`, asset `shellingUnicorns-windows-x64.exe`, dossier `%LOCALAPPDATA%\Programs\shellingUnicorns`, exe `shelling-unicorns.exe`, raccourci `shellingUnicorns.lnk`. Avec le bloc du runtime Visual C++ de dictatingUnicorns (question 5), commentaire adapté (le runtime C de Rust sous Windows) ; sans la phrase sur le modèle de 490 Mo. Dernière ligne : « shellingUnicorns v… installé. Lancez-le depuis le menu Démarrer. »
+- Créer : `scripts/install.sh`. Base de même, `SHELLINGUNICORNS_INSTALL_DIR` (défaut `~/.local/bin`), cas `Linux-x86_64` et `Darwin-arm64`, installé en `$DIR/shelling-unicorns`. `.desktop` : `Name=shellingUnicorns`, `Comment=Terminal rapide et léger`, `Exec=$DIR/shelling-unicorns`, `Icon=shellingUnicorns`, `Categories=System;TerminalEmulator;`. Sous macOS, une ligne sur la quarantaine (`xattr -d com.apple.quarantine`) si Gatekeeper bloque. Sans la phrase du modèle.
 
 - [ ] **Étape 1 :** écrire les scripts.
 - [ ] **Étape 2 : signature avec la clé d'essai.** Re-signer la fixture (tâche 5, étape 5) avec **notre** `scripts/sign-manifest.py`, puis vérifier que le test passe toujours : `RUSTC_WRAPPER= rtk cargo test -p infrastructure un_manifeste_signe_par_le_script`. Vérifier aussi que le script refuse le bouche-trou :
@@ -897,18 +971,18 @@ UPDATE_SIGNING_KEY="$(cat $F/test-signing-key.pem)" python scripts/sign-manifest
 # attendu : ::error:: … bouche-trou …, code ≠ 0
 ```
 
-- [ ] **Étape 3 : site local**, dans le scratchpad : faux artefacts (cinq petits fichiers aux noms des assets), clé d'essai :
+- [ ] **Étape 3 : site local**, dans le scratchpad : faux artefacts (quatre petits fichiers aux noms des assets), clé d'essai :
 
 ```bash
 cd /c/Users/alexa/dev/perso/tools/shellingUnicorns
 A="$SCRATCH/artefacts"; mkdir -p "$A"
 for n in shellingUnicorns-setup.msi shellingUnicorns-windows-x64.exe shellingUnicorns-linux-x64 \
-         shellingUnicorns-macos-arm64 shellingUnicorns-macos-x64; do echo "$n" > "$A/$n"; done
+         shellingUnicorns-macos-arm64; do echo "$n" > "$A/$n"; done
 UPDATE_PUBLIC_KEY_FILE=crates/infrastructure/tests/fixtures/test-signing-key.pub \
 UPDATE_SIGNING_KEY="$(cat crates/infrastructure/tests/fixtures/test-signing-key.pem)" \
   bash scripts/build-site.sh v0.1.0 https://ajustor.github.io/shellingUnicorns "$A"
 ls site site/download/v0.1.0 && jq '.version, (.assets | length), (.signature | length)' site/latest.json
-# "0.1.0", 5, 128
+# "0.1.0", 4, 128
 ```
 
 Puis **supprimer `site/`**, et l'ajouter à `.gitignore`. Le `latest.json` produit se vérifie avec un test jetable (non commité) qui appelle `manifest::verify` avec la clé d'essai, ou par la relecture de la signature avec `openssl pkeyutl -verify -rawin`. Noter la commande utilisée.
@@ -924,7 +998,7 @@ Puis **supprimer `site/`**, et l'ajouter à `.gitignore`. Le `latest.json` produ
   - titre, description, `og:title` : shellingUnicorns, « le terminal rapide et léger de la suite Unicorns » ;
   - `--micro` → `--invite`, et l'onde du micro sous le logo devient un curseur `_` qui clignote (CSS seul ; `prefers-reduced-motion` respecté comme l'animation d'origine) ;
   - les arguments : rendu GPU, 24 bits et emoji, configuration TOML relue à chaud, mises à jour signées, menu contextuel de l'explorateur ;
-  - les commandes d'installation `irm https://ajustor.github.io/shellingUnicorns/install.ps1 | iex` et `curl -fsSL https://ajustor.github.io/shellingUnicorns/install.sh | sh`, sans runtime Visual C++, ALSA, micro ni modèle ;
+  - les commandes d'installation `irm https://ajustor.github.io/shellingUnicorns/install.ps1 | iex` et `curl -fsSL https://ajustor.github.io/shellingUnicorns/install.sh | sh`, sans ALSA, micro ni modèle (le runtime Visual C++ reste mentionné, question 5) ;
   - pied de page « Construit en Rust avec wgpu, egui et alacritty_terminal · Licence MIT » et lien vers `https://github.com/Ajustor/shellingUnicorns` ;
   - plateformes : « Windows 10 et 11 · Linux et macOS en essai ».
 - Créer : `.github/workflows/release.yml`, repris de dictatingUnicorns (mêmes actions épinglées par SHA). Changements :
@@ -939,14 +1013,14 @@ Puis **supprimer `site/`**, et l'ajouter à `.gitignore`. Le `latest.json` produ
           fi
 ```
 
-  - matrice `build` : `binary: shelling-unicorns` (`.exe` sous Windows), artefacts `shellingUnicorns-linux-x64` (conteneur `ubuntu:22.04`), `shellingUnicorns-macos-arm64` (`macos-latest`), **`shellingUnicorns-macos-x64`** (`macos-latest`, `target: x86_64-apple-darwin`, `rustup target add` avec `targets:` de `dtolnay/rust-toolchain`, chemin `target/x86_64-apple-darwin/release/`), `shellingUnicorns-windows-x64.exe` ;
+  - matrice `build` : `binary: shelling-unicorns` (`.exe` sous Windows), artefacts `shellingUnicorns-linux-x64` (conteneur `ubuntu:22.04`), `shellingUnicorns-macos-arm64` (`macos-latest`), `shellingUnicorns-windows-x64.exe`, comme dictatingUnicorns (macOS x64 : question 4) ;
   - paquets du conteneur Linux : **pas** la liste de whisper/cpal. Partir de `git curl ca-certificates build-essential pkg-config file cmake clang perl` et n'ajouter que ce que la compilation demande (aws-lc-sys, winit et arboard chargent X11 et Wayland à l'exécution). Contrôle glibc ≤ 2.35 tel quel ;
   - MSI : installer `wix` 5.0.2 **et** `wix extension add -g WixToolset.UI.wixext/5.0.2`, puis `./scripts/build-msi.ps1 -Version $version -Out shellingUnicorns-setup.msi`, artefact `shellingUnicorns-setup-msi` ;
   - `release` : `name: shellingUnicorns ${{ github.ref_name }}`. `pages` à l'identique.
 - Créer : `.github/workflows/pages.yml`, tel quel (chemins surveillés identiques).
 - Modifier : `.github/workflows/ci.yml`. Nouveau job `site` (ubuntu) qui, **sans secret**, lance l'essai de la tâche 11, étape 3 : faux artefacts, clé d'essai, `build-site.sh`. Il vérifie aussi `python3 scripts/changelog.py CHANGELOG.md "v$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"`. Les scripts de publication sont ainsi essayés à chaque poussée.
 
-- [ ] **Étape 1 :** écrire la page, puis rendre le site local (tâche 11, étape 3) et regarder `site/index.html`. Ouvrir le fichier local dans le navigateur intégré est permis ; ne pas mettre de fenêtre au premier plan. Vérifier les cartes (5), les notes, la détection de l'OS et les commandes.
+- [ ] **Étape 1 :** écrire la page, puis rendre le site local (tâche 11, étape 3) et regarder `site/index.html`. Ouvrir le fichier local dans le navigateur intégré est permis ; ne pas mettre de fenêtre au premier plan. Vérifier les cartes (4), les notes, la détection de l'OS et les commandes.
 - [ ] **Étape 2 :** écrire les workflows ; les valider avec `actionlint` s'il est installé (sinon, relecture attentive : YAML, `if:`, chemins des artefacts).
 - [ ] **Étape 3 : portes, commit** `feat(ci): release.yml, pages.yml, essai du site en CI, page de téléchargement`.
 
@@ -986,7 +1060,7 @@ Après le commit de la clé publique, les tests restent verts sans autre changem
 ### Tâche 14 : vérifications du jalon
 
 - [ ] **Portes** sur l'arbre complet, plus `cargo llvm-cov -p domain --fail-under-lines 90 --summary-only` si `cargo-llvm-cov` est installé (sinon, la CI le fait).
-- [ ] **Release locale** : `RUSTC_WRAPPER= cargo build --release -p app`. Démarrage et mémoire, 3 essais chacun (`scripts/mesure-demarrage.ps1`), comparés au jalon 4e : pas d'écart notable. Le fil des mises à jour attend 10 s et ne tourne pas avec le bouche-trou.
+- [ ] **Release locale** : `RUSTC_WRAPPER= cargo build --release -p app`. Démarrage et mémoire, 3 essais chacun (`scripts/mesure-demarrage.ps1`), comparés au jalon 4e : pas d'écart notable. Avec le bouche-trou, le fil des mises à jour ne démarre pas (journal).
 - [ ] **`docs/verifications-v0.1.md`** : nouvelle section « Publication (jalon 5) », à faire par l'utilisateur sous Windows :
   - installation du MSI (UAC), arbre des fonctionnalités avec « Ouvrir shellingUnicorns ici » coché ;
   - clic droit sur un dossier → le shell s'ouvre dedans ; clic droit dans le fond d'un dossier → idem ; **à la racine `C:\`** (fond de `C:\`) → le shell est en `C:\` ;
@@ -1008,22 +1082,23 @@ Rien ici n'est fait par l'agent. Ordre :
 1. **Liste macOS et Linux** de `docs/verifications-v0.1.md` (décidé le 23/12/2026 : l'utilisateur, avant la release).
 2. **Tâche 13** faite (clé publique commitée, secret, Pages).
 3. Fusionner `jalon-5-publication` dans `master` et pousser. La CI doit être verte sur les trois OS et le job `site` aussi. `pages.yml` se lance et s'arrête proprement (« No stable release yet »).
-4. **Dry run** : Actions → Release → Run workflow (branche `master`). Il ne publie rien. Vérifier : `verify-version` passe (bouche-trou refusé, signature sondée), les cinq binaires et le MSI sont construits, le binaire Linux demande glibc ≤ 2.35. Télécharger le MSI produit et l'installer pour la section « Publication » de la liste.
-5. Mettre la date du jour dans `## [0.1.0] - AAAA-MM-JJ` du CHANGELOG, commit, puis `git tag v0.1.0 && git push origin v0.1.0`. Vérifier la release GitHub (6 fichiers), `https://ajustor.github.io/shellingUnicorns/` et `https://ajustor.github.io/shellingUnicorns/latest.json` (champ `signature` présent).
+4. **Dry run** : Actions → Release → Run workflow (branche `master`). Il ne publie rien. Vérifier : `verify-version` passe (bouche-trou refusé, signature sondée), les trois binaires et le MSI sont construits, le binaire Linux demande glibc ≤ 2.35. Télécharger le MSI produit et l'installer pour la section « Publication » de la liste.
+5. Mettre la date du jour dans `## [0.1.0] - AAAA-MM-JJ` du CHANGELOG, commit, puis `git tag v0.1.0 && git push origin v0.1.0`. Vérifier la release GitHub (4 fichiers : trois binaires et le MSI), `https://ajustor.github.io/shellingUnicorns/` et `https://ajustor.github.io/shellingUnicorns/latest.json` (champ `signature` présent).
 6. **Critère de sortie du brief : la v0.1.1 s'installe toute seule sur une machine en v0.1.0.**
    - a. Installer la v0.1.0 de deux façons : le MSI (Program Files) et `irm …/install.ps1 | iex` (copie portable dans `%LOCALAPPDATA%\Programs\shellingUnicorns`). Laisser `updates` à `automatic`.
    - b. Sur `master` : version `0.1.1` dans `Cargo.toml`, entrée `## [0.1.1] - …` dans le CHANGELOG (par exemple « Essai de la mise à jour automatique »), commit, tag `v0.1.1`, push. Attendre la fin de `release.yml` (le site sert alors `latest.json` en 0.1.1).
-   - c. Lancer chaque copie v0.1.0 et attendre une quinzaine de secondes (premier contrôle à 10 s, plus le téléchargement).
-     - **Copie portable** : la pastille dit « v0.1.1 prête ». `shelling-unicorns.exe.old` est à côté de l'exe, et `%APPDATA%\shellingUnicorns\update-state` contient `pending 0.1.1`.
+   - c. Lancer chaque copie v0.1.0 et attendre (premier contrôle à 20 s, plus le téléchargement) : compter une trentaine de secondes.
+     - **Copie portable** : la pastille dit « v0.1.1 prête ». `shelling-unicorns.exe.old` est à côté de l'exe, et `shelling-unicorns.exe.update-state`, à côté aussi, contient `pending 0.1.1`.
      - **MSI** : la pastille dit « v0.1.1 prête », info-bulle « … s'installera à la fermeture ».
    - d. **Le terminal ne redémarre pas seul** : rien ne se ferme, les shells continuent.
-   - e. Copie portable : cliquer la pastille ; le dialogue demande confirmation (un shell tourne). « Annuler » ne fait rien. « Redémarrer » relance : `--version` (ou l'info-bulle) dit 0.1.1, puis `update-state` et `.old` disparaissent après la première image.
+   - d′. **Plusieurs fenêtres** (à préparer avant l'étape b : deux fenêtres de la copie portable ouvertes à quelques secondes d'écart). Une seule remplace l'exe : un seul `.old`, et le journal de l'autre dit qu'elle est déjà installée. Les deux montrent « v0.1.1 prête ». Côté MSI, avec deux fenêtres ouvertes : en fermer une ne lance pas `msiexec`, qui attend la fermeture de la dernière, et aucune fenêtre ni aucun shell n'est fermé par l'installeur.
+   - e. Copie portable : cliquer la pastille ; le dialogue demande confirmation (un shell tourne). « Annuler » ne fait rien. « Redémarrer » relance : `--version` (ou l'info-bulle) dit 0.1.1, puis `.update-state` et `.old` disparaissent après la première image.
    - f. MSI : fermer la fenêtre normalement. `msiexec` affiche la demande UAC et une barre de progression, **l'app ne se rouvre pas**, et le prochain lancement est en 0.1.1. Une autre fois (si l'on refait l'essai avec une 0.1.2), passer par « Redémarrer maintenant » : l'app se rouvre après l'installation. Le choix du menu contextuel est conservé.
    - g. **Retour au `.old`** (copie portable, facultatif mais recommandé). Le binaire n'a aucun moyen de planter exprès, et c'est voulu. On simule donc l'état laissé par un plantage :
      1. une fois en 0.1.1, copier la **v0.1.0** (téléchargée depuis la release) en `shelling-unicorns.exe.old` à côté de l'exe ;
-     2. écrire `started 0.1.1` dans `%APPDATA%\shellingUnicorns\update-state` ;
+     2. écrire `started 0.1.1 1` dans `shelling-unicorns.exe.update-state`, à côté de l'exe (une heure ancienne : plus de 20 s) ;
      3. lancer la v0.1.1 avec `RUST_LOG=info` et la sortie d'erreur redirigée.
      
-     Attendu : le journal dit « la version 0.1.1 a planté avant sa première image : retour à la précédente », la v0.1.0 se relance, `update-state` contient `rolled-back 0.1.1`, et la pastille dit « v0.1.1 disponible » (politique forcée à `notify`) au lieu de la réinstaller. Remettre ensuite la 0.1.1 à la main (`install.ps1`) : `update-state` disparaît au lancement suivant.
+     Attendu : le journal dit « la version 0.1.1 a planté avant sa première image : retour à la précédente », la v0.1.0 se relance, `.update-state` contient `rolled-back 0.1.1`, et la pastille dit « v0.1.1 disponible » (politique forcée à `notify`) au lieu de la réinstaller. Remettre ensuite la 0.1.1 à la main (`install.ps1`) : `.update-state` disparaît au lancement suivant.
    - h. Avec `updates = "off"` dans `config.toml` : aucune requête. Le journal ne montre aucun contrôle, et un pare-feu ou Resource Monitor ne montre aucune connexion.
 7. Rapporter le résultat. Le jalon 5 est fini quand 5 et 6 passent.
