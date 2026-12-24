@@ -194,6 +194,8 @@ dependencies = [
  "infrastructure",
  "log",
  "presentation",
+ "rstest",
+ "tempfile",
 ]
 
 [[package]]

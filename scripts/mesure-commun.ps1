@@ -12,6 +12,26 @@ function Resolve-TestDir([string] $Dir) {
     $full
 }
 
+# Les mesures ne contactent jamais le site des mises à jour : `config` (un
+# config.toml des essais) porte `updates = "off"`. Créé s'il manque ; la
+# ligne est mise en tête (hors de toute table) si la clé n'y est pas ;
+# refusé si la clé y a une autre valeur.
+function Set-UpdatesOff([string] $Config) {
+    $line = 'updates = "off"'
+    if (-not (Test-Path $Config)) {
+        Set-Content -Encoding utf8 $Config $line
+        return
+    }
+    $text = Get-Content -Raw -Encoding utf8 $Config
+    if ($null -eq $text) { $text = '' }
+    $current = [regex]::Match($text, '(?m)^\s*updates\s*=.*$')
+    if (-not $current.Success) {
+        Set-Content -Path $Config -Value ("$line`n" + $text) -NoNewline -Encoding utf8
+    } elseif ($current.Value.Trim() -notmatch '^updates\s*=\s*"off"$') {
+        throw "Refusé : $Config règle déjà « $($current.Value.Trim()) » (les mesures veulent $line)."
+    }
+}
+
 # Un argument pour une ligne de commande Windows (règles de
 # CommandLineToArgvW) : vide → "", guillemets échappés, barres obliques
 # inverses doublées devant un guillemet et en fin d'argument entre

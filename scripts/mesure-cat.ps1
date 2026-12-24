@@ -85,13 +85,17 @@ $size = (Get-Item $file).Length
 $config = Join-Path $Dir 'config.toml'
 $wanted = 'close_on_exit = "always"'
 if (Test-Path $config) {
-    # Un config.toml d'un autre usage n'est jamais écrasé.
-    if ((Get-Content -Raw -Encoding utf8 $config).Trim() -ne $wanted) {
+    # Un config.toml d'un autre usage n'est jamais écrasé (la ligne
+    # `updates` mise à part).
+    $body = (Get-Content -Encoding utf8 $config) -notmatch '^\s*updates\s*='
+    if (($body -join "`n").Trim() -ne $wanted) {
         throw "Refusé : $config existe déjà avec un autre contenu (choisir un autre -Dir)."
     }
 } else {
     Set-Content -Encoding utf8 $config $wanted
 }
+# Pas d'appel au site des mises à jour pendant la mesure.
+Set-UpdatesOff $config
 
 $saved = @{ RUST_LOG = $env:RUST_LOG; DIR = $env:SHELLING_UNICORNS_CONFIG_DIR }
 $env:RUST_LOG = 'info'

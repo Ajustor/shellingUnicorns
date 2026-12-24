@@ -1,0 +1,201 @@
+//! La garde du lancement : l'essai d'une version installée par
+//! remplacement de l'exécutable (étape 6 du brief). Avant d'ouvrir la
+//! fenêtre, l'état `<exe>.update-state` dit s'il faut marquer le
+//! lancement, oublier l'état ou revenir au `.old` (la version précédente a
+//! planté avant sa première image). Seul le chemin qui ouvre une fenêtre
+//! passe par ici : `--help`, `--version` et une erreur d'usage n'y
+//! touchent pas.
+
+use std::path::{Path, PathBuf};
+
+use application::errors::UpdateError;
+use domain::update::{first_frame_ends_trial, on_launch, LaunchStep, Trial, Version};
+use infrastructure::update::install::old_path;
+use infrastructure::update::state::UpdateState;
+
+/// Ce que `main` fait après la garde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guarded {
+    /// Ouvrir la fenêtre.
+    Continue,
+    /// L'ancienne version est remise : la relancer et sortir.
+    Relaunch,
+}
+
+/// Remet `old` à la place de `exe` (`install::restore_previous` dans l'app).
+pub type Restore<'a> = &'a dyn Fn(&Path, &Path) -> Result<(), UpdateError>;
+
+/// La garde, pour `exe` en version `current`, à l'heure `now` (secondes
+/// Unix).
+pub fn launch_guard(exe: &Path, current: Version, now: u64, restore: Restore<'_>) -> Guarded {
+    let state = UpdateState::for_exe(exe);
+    let old = old_path(exe);
+    match on_launch(state.read(), current, old.is_file(), now) {
+        LaunchStep::Nothing => Guarded::Continue,
+        LaunchStep::MarkStarted(v) => {
+            if let Err(e) = state.write(Trial::Started(v, now)) {
+                log::warn!("mises à jour : essai de {v} non noté : {e}");
+            }
+            Guarded::Continue
+        }
+        LaunchStep::Forget => {
+            state.clear();
+            Guarded::Continue
+        }
+        LaunchStep::RollBack(v) => {
+            log::error!("la version {v} a planté avant sa première image : retour à la précédente");
+            match restore(&old, exe) {
+                Ok(()) => {
+                    if let Err(e) = state.write(Trial::RolledBack(v)) {
+                        log::warn!("mises à jour : retour non noté : {e}");
+                    }
+                    Guarded::Relaunch
+                }
+                Err(e) => {
+                    log::error!("mises à jour : retour impossible : {e}");
+                    state.clear();
+                    Guarded::Continue
+                }
+            }
+        }
+    }
+}
+
+/// À la première image présentée : l'essai de `current` est réussi,
+/// l'état effacé et `.old` retiré.
+pub fn first_frame(exe: &Path, current: Version) {
+    let state = UpdateState::for_exe(exe);
+    if !first_frame_ends_trial(state.read(), current) {
+        return;
+    }
+    state.clear();
+    let old: PathBuf = old_path(exe);
+    match std::fs::remove_file(&old) {
+        Ok(()) => log::info!("mises à jour : la version {current} a démarré, essai réussi"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log::warn!("mises à jour : {} non retiré : {e}", old.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domain::update::STARTUP_GRACE_SECS;
+    use infrastructure::update::install::state_path;
+    use std::cell::Cell;
+
+    const V: Version = Version {
+        major: 0,
+        minor: 1,
+        patch: 1,
+    };
+    const T: u64 = 1_767_000_000;
+
+    struct Copy {
+        _dir: tempfile::TempDir,
+        exe: PathBuf,
+    }
+
+    /// Un faux exe dans un dossier temporaire, l'état `state` et un `.old`
+    /// si `old`.
+    fn copy(state: Option<&str>, old: bool) -> Copy {
+        let dir = tempfile::tempdir().expect("dossier");
+        let exe = dir.path().join("shelling-unicorns.exe");
+        std::fs::write(&exe, b"nouvelle").expect("exe");
+        if let Some(state) = state {
+            std::fs::write(state_path(&exe), state).expect("état");
+        }
+        if old {
+            std::fs::write(old_path(&exe), b"ancienne").expect("old");
+        }
+        Copy { _dir: dir, exe }
+    }
+
+    fn state_of(exe: &Path) -> Option<String> {
+        std::fs::read_to_string(state_path(exe)).ok()
+    }
+
+    fn never(_: &Path, _: &Path) -> Result<(), UpdateError> {
+        panic!("rien ne doit être remis");
+    }
+
+    #[test]
+    fn premier_lancement_d_une_version_installee() {
+        let c = copy(Some("pending 0.1.1\n"), true);
+        assert_eq!(launch_guard(&c.exe, V, T, &never), Guarded::Continue);
+        assert_eq!(
+            state_of(&c.exe).as_deref(),
+            Some("started 0.1.1 1767000000\n")
+        );
+        first_frame(&c.exe, V);
+        assert_eq!(state_of(&c.exe), None);
+        assert!(!old_path(&c.exe).exists());
+    }
+
+    #[test]
+    fn un_plantage_avant_la_premiere_image_remet_l_ancienne() {
+        let c = copy(Some("started 0.1.1 1767000000"), true);
+        let restored = Cell::new(false);
+        let restore = |old: &Path, exe: &Path| {
+            std::fs::rename(old, exe).expect("remis");
+            restored.set(true);
+            Ok(())
+        };
+        let later = T + STARTUP_GRACE_SECS + 1;
+        assert_eq!(launch_guard(&c.exe, V, later, &restore), Guarded::Relaunch);
+        assert!(restored.get());
+        assert_eq!(std::fs::read(&c.exe).expect("exe"), b"ancienne");
+        assert_eq!(state_of(&c.exe).as_deref(), Some("rolled-back 0.1.1\n"));
+    }
+
+    #[test]
+    fn un_retour_rate_oublie_l_etat_et_continue() {
+        let c = copy(Some("started 0.1.1 1767000000"), true);
+        let restore = |_: &Path, _: &Path| Err(UpdateError::Install("refusé".into()));
+        let later = T + STARTUP_GRACE_SECS + 1;
+        assert_eq!(launch_guard(&c.exe, V, later, &restore), Guarded::Continue);
+        assert_eq!(state_of(&c.exe), None);
+        assert_eq!(std::fs::read(&c.exe).expect("exe"), b"nouvelle");
+    }
+
+    #[test]
+    fn une_autre_fenetre_qui_demarre_n_est_pas_un_plantage() {
+        let c = copy(Some("started 0.1.1 1767000000"), true);
+        assert_eq!(launch_guard(&c.exe, V, T + 5, &never), Guarded::Continue);
+        assert_eq!(
+            state_of(&c.exe).as_deref(),
+            Some("started 0.1.1 1767000000")
+        );
+        assert!(old_path(&c.exe).exists());
+    }
+
+    #[test]
+    fn sans_old_un_plantage_oublie_l_etat() {
+        let c = copy(Some("started 0.1.1 1"), false);
+        assert_eq!(launch_guard(&c.exe, V, T, &never), Guarded::Continue);
+        assert_eq!(state_of(&c.exe), None);
+    }
+
+    #[test]
+    fn apres_un_retour_l_etat_reste_pour_l_ancienne() {
+        let c = copy(Some("rolled-back 0.2.0"), false);
+        assert_eq!(launch_guard(&c.exe, V, T, &never), Guarded::Continue);
+        assert_eq!(state_of(&c.exe).as_deref(), Some("rolled-back 0.2.0"));
+        // La première image d'une version qui n'est pas en essai ne
+        // touche à rien.
+        first_frame(&c.exe, V);
+        assert_eq!(state_of(&c.exe).as_deref(), Some("rolled-back 0.2.0"));
+    }
+
+    #[test]
+    fn sans_etat_rien_ne_change() {
+        let c = copy(None, true);
+        assert_eq!(launch_guard(&c.exe, V, T, &never), Guarded::Continue);
+        first_frame(&c.exe, V);
+        assert_eq!(state_of(&c.exe), None);
+        assert!(
+            old_path(&c.exe).exists(),
+            "un .old sans essai n'est pas retiré"
+        );
+    }
+}

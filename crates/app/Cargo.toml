@@ -22,6 +22,10 @@ env_logger.workspace = true
 # Compte le tas Rust (feature `memstats`).
 cap = { version = "0.1", optional = true }
 
+[dev-dependencies]
+rstest.workspace = true
+tempfile.workspace = true
+
 [features]
 # Journalise le tas Rust après la première image et l'invite (mesure).
 memstats = ["dep:cap"]
