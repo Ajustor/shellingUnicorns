@@ -5,6 +5,8 @@ fichier suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-29
+
 ### Corrigé
 
 - `shell = "pwsh"` ou `"powershell"` introuvable sous Windows quand le PATH
