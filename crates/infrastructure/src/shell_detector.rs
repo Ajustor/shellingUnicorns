@@ -19,10 +19,32 @@ impl ShellDetector for SystemShellDetector {
     }
 }
 
+#[cfg(not(windows))]
 fn path_dirs() -> Vec<PathBuf> {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).collect())
         .unwrap_or_default()
+}
+
+/// Sous Windows, le `PATH` se découpe comme Windows le lit : sur `;`, les
+/// guillemets de chaque dossier retirés. `std::env::split_paths` traite un
+/// passage entre guillemets comme un seul dossier : un PATH abîmé par un
+/// installateur (`"%SystemRoot%;…\WindowsPowerShell\v1.0\"`) cachait
+/// alors PowerShell.
+#[cfg(windows)]
+fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|paths| windows_path_entries(&paths.to_string_lossy()))
+        .unwrap_or_default()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_path_entries(path: &str) -> Vec<PathBuf> {
+    path.split(';')
+        .map(|entry| entry.trim().replace('"', ""))
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// Le premier `dirs/<file>` qui existe. Les dossiers vides ou relatifs
@@ -46,6 +68,33 @@ fn comspec() -> Option<PathBuf> {
         .filter(|path| path.is_absolute() && path.is_file())
 }
 
+/// Où le shell s'installe, quand il n'est pas dans le `PATH` (une app
+/// lancée par l'Explorateur peut en avoir un autre que la console) : cmd
+/// par `%ComSpec%`, Windows PowerShell dans le dossier du système, pwsh
+/// dans Program Files ou par son alias du Microsoft Store.
+#[cfg(windows)]
+fn known_location(name: &str) -> Option<PathBuf> {
+    let var = |key: &str| std::env::var_os(key).map(PathBuf::from);
+    let candidates: Vec<PathBuf> = match name {
+        "cmd" => return comspec(),
+        "powershell" => var("SystemRoot")
+            .map(|root| root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .into_iter()
+            .collect(),
+        "pwsh" => [
+            var("ProgramFiles").map(|dir| dir.join(r"PowerShell\7\pwsh.exe")),
+            var("LOCALAPPDATA").map(|dir| dir.join(r"Microsoft\WindowsApps\pwsh.exe")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        _ => Vec::new(),
+    };
+    candidates
+        .into_iter()
+        .find(|path| path.is_absolute() && path.is_file())
+}
+
 #[cfg(windows)]
 fn detect() -> Vec<Profile> {
     let dirs = path_dirs();
@@ -55,10 +104,7 @@ fn detect() -> Vec<Profile> {
         ("powershell", "powershell.exe"),
         ("cmd", "cmd.exe"),
     ] {
-        let found_path = match find_in(&dirs, file) {
-            None if name == "cmd" => comspec(),
-            other => other,
-        };
+        let found_path = find_in(&dirs, file).or_else(|| known_location(name));
         if let Some(path) = found_path {
             let mut p = profile(name, &path);
             if name != "cmd" {
@@ -133,6 +179,29 @@ mod tests {
         assert!(reachable);
         assert_eq!(from_relative, None);
         assert_eq!(from_absolute, Some(absolute.join("outil.exe")));
+    }
+
+    #[test]
+    fn un_path_windows_se_decoupe_sur_les_points_virgules_sans_guillemets() {
+        let path = r#"C:\a;"C:\WINDOWS;C:\WINDOWS\System32\WindowsPowerShell\v1.0\";;"C:\Program Files\b";"#;
+        assert_eq!(
+            windows_path_entries(path),
+            [
+                r"C:\a",
+                r"C:\WINDOWS",
+                r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\",
+                r"C:\Program Files\b",
+            ]
+            .map(PathBuf::from)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_se_trouve_meme_hors_du_path() {
+        let found = known_location("powershell").expect("powershell.exe du système");
+        assert!(found.ends_with(r"WindowsPowerShell\v1.0\powershell.exe"));
+        assert!(known_location("inconnu").is_none());
     }
 
     #[test]
