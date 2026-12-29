@@ -282,6 +282,33 @@ fn un_dossier_de_depart_absent_est_nomme_dans_l_erreur() {
     );
 }
 
+#[test]
+fn un_fichier_comme_dossier_de_depart_est_nomme_dans_l_erreur() {
+    let dir = tempfile::tempdir().expect("dossier temporaire");
+    let file = dir.path().join("pas-un-dossier.txt");
+    std::fs::write(&file, b"x").expect("fichier");
+    let mut profile = interactive();
+    profile.cwd = Some(file);
+    let error = LocalSessionFactory::new(10)
+        .open(&profile, SIZE, Arc::new(CountingNotify::default()))
+        .err()
+        .expect("le lancement échoue");
+    let text = error.to_string();
+    assert!(text.contains("pas-un-dossier.txt"), "{text}");
+    assert!(text.contains("n'est pas un dossier"), "{text}");
+}
+
+#[test]
+fn un_dossier_de_depart_absent_se_dit_absent() {
+    let mut profile = interactive();
+    profile.cwd = Some(std::env::temp_dir().join("su-dossier-qui-n-existe-pas-43"));
+    let error = LocalSessionFactory::new(10)
+        .open(&profile, SIZE, Arc::new(CountingNotify::default()))
+        .err()
+        .expect("le lancement échoue");
+    assert!(error.to_string().contains("n'existe pas"), "{error}");
+}
+
 /// Un code NTSTATUS (ici STATUS_CONTROL_C_EXIT) dépasse `i32::MAX` en
 /// non signé : il est gardé tel quel, bit à bit.
 #[cfg(windows)]

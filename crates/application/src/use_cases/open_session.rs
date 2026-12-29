@@ -1,6 +1,7 @@
 //! Ouvrir une session : choisir le profil, lancer le shell.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use domain::grid::GridSize;
@@ -46,6 +47,10 @@ pub enum OpenError {
 pub struct OpenSession<'a> {
     pub factory: &'a mut dyn SessionFactory,
     pub detector: &'a dyn ShellDetector,
+    /// Le dossier de départ demandé (`-d`) : il remplace celui du profil
+    /// choisi par [`OpenSession::execute`]. Sans effet sur
+    /// [`OpenSession::launch`], dont le profil porte déjà son dossier.
+    pub start_dir: Option<PathBuf>,
 }
 
 impl OpenSession<'_> {
@@ -61,7 +66,9 @@ impl OpenSession<'_> {
         let profiles = self.detector.profiles();
         let pick = pick_profile(&profiles, preferred).ok_or(OpenError::NoShell)?;
         let missing_preferred = pick.missing_preferred;
-        let mut opened = self.launch(pick.profile.clone(), size, notify)?;
+        let mut profile = pick.profile.clone();
+        profile.cwd = self.start_dir.clone().or(profile.cwd);
+        let mut opened = self.launch(profile, size, notify)?;
         opened.missing_preferred = missing_preferred;
         Ok(opened)
     }
@@ -93,6 +100,7 @@ impl OpenSession<'_> {
 mod tests {
     use super::*;
     use crate::fakes::{CountingNotify, FakeSessionFactory, FakeShellDetector};
+    use std::path::PathBuf;
 
     const SIZE: GridSize = GridSize { cols: 80, rows: 24 };
 
@@ -108,11 +116,12 @@ mod tests {
         detector: &FakeShellDetector,
         preferred: Option<&str>,
     ) -> Result<OpenedSession, OpenError> {
-        OpenSession { factory, detector }.execute(
-            preferred,
-            SIZE,
-            Arc::new(CountingNotify::default()),
-        )
+        OpenSession {
+            factory,
+            detector,
+            start_dir: None,
+        }
+        .execute(preferred, SIZE, Arc::new(CountingNotify::default()))
     }
 
     #[test]
@@ -165,12 +174,63 @@ mod tests {
         let opened = OpenSession {
             factory: &mut factory,
             detector: &detector,
+            start_dir: None,
         }
         .launch(command.clone(), SIZE, Arc::new(CountingNotify::default()))
         .expect("une session ouverte");
         assert_eq!(opened.profile, command);
         assert_eq!(opened.missing_preferred, None);
         assert_eq!(factory.opened(), &[("htop".to_string(), SIZE)]);
+    }
+
+    #[test]
+    fn le_dossier_de_depart_remplace_celui_du_profil() {
+        let mut factory = FakeSessionFactory::default();
+        let mut detector = detector();
+        detector.0[0].cwd = Some(PathBuf::from("/profil"));
+        OpenSession {
+            factory: &mut factory,
+            detector: &detector,
+            start_dir: Some(PathBuf::from("/explorateur")),
+        }
+        .execute(None, SIZE, Arc::new(CountingNotify::default()))
+        .expect("une session ouverte");
+        assert_eq!(
+            factory.opened_profiles()[0].cwd,
+            Some(PathBuf::from("/explorateur"))
+        );
+    }
+
+    #[test]
+    fn sans_dossier_de_depart_le_profil_garde_le_sien() {
+        let mut factory = FakeSessionFactory::default();
+        let mut detector = detector();
+        detector.0[0].cwd = Some(PathBuf::from("/profil"));
+        open(&mut factory, &detector, None).expect("une session ouverte");
+        assert_eq!(
+            factory.opened_profiles()[0].cwd,
+            Some(PathBuf::from("/profil"))
+        );
+    }
+
+    #[test]
+    fn le_dossier_de_depart_ne_touche_pas_une_commande() {
+        // `-e` porte déjà son dossier (celui de `-d`, ou le dossier courant).
+        let mut factory = FakeSessionFactory::default();
+        let detector = FakeShellDetector::default();
+        let mut command = Profile::new("htop", "/usr/bin/htop");
+        command.cwd = Some(PathBuf::from("/commande"));
+        OpenSession {
+            factory: &mut factory,
+            detector: &detector,
+            start_dir: Some(PathBuf::from("/explorateur")),
+        }
+        .launch(command, SIZE, Arc::new(CountingNotify::default()))
+        .expect("une session ouverte");
+        assert_eq!(
+            factory.opened_profiles()[0].cwd,
+            Some(PathBuf::from("/commande"))
+        );
     }
 
     #[test]

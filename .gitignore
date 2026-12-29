@@ -1,1 +1,5 @@
 /target
+/*.msi
+/*.wixpdb
+/site
+__pycache__/

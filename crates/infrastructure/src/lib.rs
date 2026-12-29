@@ -8,3 +8,4 @@ pub mod opener;
 pub mod shell_detector;
 pub mod system_fonts;
 mod term_grid;
+pub mod update;

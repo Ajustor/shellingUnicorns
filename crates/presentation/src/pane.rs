@@ -2,6 +2,7 @@
 //! son redimensionnement, la fin de son processus et sa relance.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -119,6 +120,8 @@ pub struct Pane {
     /// Le programme de `-e` : lancé à la place du shell (ni détection, ni
     /// shell préféré).
     command: Option<Profile>,
+    /// Le dossier de départ du shell (`-d`), relances comprises.
+    start_dir: Option<PathBuf>,
     close_on_exit: CloseOnExit,
     notify: Arc<dyn Notify>,
     /// Gardée après la fin du processus : sa dernière sortie peut arriver
@@ -159,6 +162,7 @@ impl Pane {
             shells: Arc::from(shells),
             preferred,
             command: None,
+            start_dir: None,
             close_on_exit,
             notify,
             session: None,
@@ -209,6 +213,13 @@ impl Pane {
     /// sessions ouvertes ensuite (relances comprises).
     pub fn set_command(&mut self, command: Option<Profile>) {
         self.command = command;
+    }
+
+    /// Le dossier de départ du shell (`-d`), pour les sessions ouvertes
+    /// ensuite (relances comprises). Sans effet sur une commande (`-e`),
+    /// qui porte déjà le sien.
+    pub fn set_start_dir(&mut self, start_dir: Option<PathBuf>) {
+        self.start_dir = start_dir;
     }
 
     /// L'historique des sessions ouvertes ensuite.
@@ -286,6 +297,7 @@ impl Pane {
         let shells = Arc::clone(&self.shells);
         let preferred = self.preferred.clone();
         let command = self.command.clone();
+        let start_dir = self.start_dir.clone();
         let scrollback = self.scrollback;
         let cursor = self.cursor;
         // Les réponses de la session neuve partent du thème et de la
@@ -334,6 +346,7 @@ impl Pane {
                     let mut open = OpenSession {
                         factory: factory.as_mut(),
                         detector: shells.as_ref(),
+                        start_dir,
                     };
                     let first = Arc::new(FirstNotify {
                         inner: Arc::clone(&notify),
@@ -355,9 +368,10 @@ impl Pane {
                 if let Ok(opened) = &opened {
                     timing::milestone(Milestone::ProcessSpawned, Some(&opened.profile.name));
                     log::debug!(
-                        "session « {} » ouverte en {:?}",
+                        "session « {} » ouverte en {:?} (dossier : {:?})",
                         opened.profile.name,
-                        start.elapsed()
+                        start.elapsed(),
+                        opened.profile.cwd
                     );
                 }
                 // Le panneau a pu disparaître pendant l'ouverture : la
@@ -846,6 +860,32 @@ mod tests {
             .opened_profiles()
             .to_vec();
         assert_eq!(profiles, vec![htop.clone(), htop]);
+    }
+
+    #[test]
+    fn le_dossier_de_depart_va_au_shell_et_aux_relances() {
+        let mut s = setup(CloseOnExit::OnSuccess);
+        let dir = PathBuf::from("/explorateur");
+        s.pane.set_start_dir(Some(dir.clone()));
+        s.pane.set_size(SIZE);
+        s.settle();
+        assert_eq!(s.pane.profile(), Some("pwsh"));
+
+        // Fin en erreur, Entrée : le shell relancé part du même dossier.
+        let mut grid = GridBuffer::new(GridSize::MIN);
+        s.handle().exit(1);
+        assert_eq!(s.pane.refresh(&mut grid), PaneEvent::None);
+        s.pane.key(&enter());
+        s.settle();
+        let cwds: Vec<_> = s
+            .factory
+            .lock()
+            .expect("fabrique")
+            .opened_profiles()
+            .iter()
+            .map(|profile| profile.cwd.clone())
+            .collect();
+        assert_eq!(cwds, vec![Some(dir.clone()), Some(dir)]);
     }
 
     #[test]

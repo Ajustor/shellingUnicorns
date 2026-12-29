@@ -53,6 +53,8 @@ if (-not (Test-Path $Binary)) {
     throw "Binaire introuvable : $Binary (cargo build --release -p app)"
 }
 New-Item -ItemType Directory -Force $ConfigDir | Out-Null
+# Le démarrage mesuré ne compte aucun appel au site des mises à jour.
+Set-UpdatesOff (Join-Path $ConfigDir 'config.toml')
 $logs = Join-Path $ConfigDir 'journaux'
 New-Item -ItemType Directory -Force $logs | Out-Null
 

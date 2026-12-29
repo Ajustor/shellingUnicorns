@@ -23,9 +23,12 @@ use super::store::{CONFIG_FILE, THEMES_DIR};
 const DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// L'événement compte : `config.toml` à la racine, un `themes/*.toml`
-/// juste sous `themes/`, ou ce dossier créé, supprimé ou renommé (pas
-/// seulement modifié : Windows le dit modifié dès qu'un fichier y change,
-/// `notes.txt` compris). Le chemin est pris relativement à l'une des
+/// juste sous `themes/`, ou ce dossier supprimé ou renommé. Ni modifié
+/// (Windows le dit modifié dès qu'un fichier y change, `notes.txt`
+/// compris) ni créé : vide, il ne change aucun thème, les `.toml` qu'on y
+/// pose ont leurs propres événements, et macOS (FSEvents) garde le drapeau
+/// « créé » sur le chemin, si bien qu'un `notes.txt` écrit peu après la
+/// création ressortirait comme une création du dossier. Le chemin est pris relativement à l'une des
 /// `roots` : le dossier tel que donné, absolu, et tel que le système le
 /// résout (un lien, `/var` → `/private/var` sous macOS) ; hors d'elles,
 /// rien ne compte.
@@ -39,9 +42,9 @@ fn relevant(roots: &[PathBuf], kind: &EventKind, path: &Path) -> bool {
     let names: Option<Vec<&str>> = inside.iter().map(|name| name.to_str()).collect();
     match names.as_deref() {
         Some([CONFIG_FILE]) => true,
-        Some([THEMES_DIR]) => !matches!(
+        Some([THEMES_DIR]) => matches!(
             kind,
-            EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Any)
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
         ),
         Some([THEMES_DIR, _]) => inside.extension().is_some_and(|ext| ext == "toml"),
         _ => false,
@@ -137,7 +140,8 @@ mod tests {
     #[case(RENAME, "/c/shellingUnicorns/config.toml", true)]
     #[case(REMOVE, "/c/shellingUnicorns/config.toml", true)]
     #[case(READ, "/c/shellingUnicorns/config.toml", false)]
-    #[case(CREATE, "/c/shellingUnicorns/themes", true)]
+    #[case(CREATE, "/c/shellingUnicorns/themes", false)]
+    #[case(RENAME, "/c/shellingUnicorns/themes", true)]
     #[case(REMOVE, "/c/shellingUnicorns/themes", true)]
     #[case(MODIFIED, "/c/shellingUnicorns/themes", false)]
     #[case(WRITE, "/c/shellingUnicorns/themes/nuit.toml", true)]

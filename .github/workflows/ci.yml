@@ -73,3 +73,51 @@ jobs:
       # baisser ce seuil pour faire passer un changement.
       - name: Coverage
         run: cargo llvm-cov -p domain --fail-under-lines 90 --summary-only
+
+  # Les scripts de publication, essayés à chaque poussée et sans secret :
+  # faux artefacts, clé d'essai (jamais une clé de release).
+  site:
+    name: Site (clé d'essai)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Notes de la version de Cargo.toml
+        run: python3 scripts/changelog.py CHANGELOG.md "v$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+
+      - name: Site avec de faux artefacts et la clé d'essai
+        env:
+          UPDATE_PUBLIC_KEY_FILE: crates/infrastructure/tests/fixtures/test-signing-key.pub
+        run: |
+          set -euo pipefail
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          artefacts="$RUNNER_TEMP/artefacts"
+          mkdir -p "$artefacts"
+          for n in shellingUnicorns-setup.msi shellingUnicorns-windows-x64.exe \
+                   shellingUnicorns-linux-x64 shellingUnicorns-macos-arm64; do
+            echo "$n" > "$artefacts/$n"
+          done
+          UPDATE_SIGNING_KEY="$(cat crates/infrastructure/tests/fixtures/test-signing-key.pem)" \
+            bash scripts/build-site.sh "v$version" https://ajustor.github.io/shellingUnicorns "$artefacts" > /dev/null
+          test "$(jq -r .version site/latest.json)" = "$version"
+          test "$(jq '.assets | length' site/latest.json)" = 4
+          test "$(jq -r '.signature | length' site/latest.json)" = 128
+          test "$(grep -c 'class="carte"' site/index.html)" = 4
+          if grep -n '{{' site/index.html; then
+            echo "::error::marqueur du gabarit non rempli"
+            exit 1
+          fi
+          for f in index.html latest.json SHA256SUMS icon.png install.ps1 install.sh; do
+            test -f "site/$f"
+          done
+
+      # La clé d'essai ne correspond pas à la clé du dépôt (bouche-trou ou
+      # clé de release) : le script de signature doit refuser.
+      - name: La signature refuse une clé qui ne correspond pas
+        run: |
+          echo '{"version":"0.0.0","notes":"","page_url":"https://example.test/","assets":[]}' > "$RUNNER_TEMP/probe.json"
+          if UPDATE_SIGNING_KEY="$(cat crates/infrastructure/tests/fixtures/test-signing-key.pem)" \
+              python3 scripts/sign-manifest.py "$RUNNER_TEMP/probe.json" crates/infrastructure/update-signing-key.pub; then
+            echo "::error::sign-manifest.py a accepté la clé d'essai pour la clé du dépôt"
+            exit 1
+          fi

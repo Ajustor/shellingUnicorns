@@ -7,13 +7,19 @@ use application::grid::ScrollState;
 use domain::grid::{CellSize, GridSize};
 use domain::session::ExitStatus;
 use egui::RichText;
+use unicorns_ui::dialog::{buttons, Dialog};
 use unicorns_ui::title_bar::TitleBar;
 use unicorns_ui::Palette;
 
 use crate::pane::PaneState;
+use crate::update_news::UpdateNews;
 
 /// Hauteur de la barre de titre, en points.
 const TITLE_BAR_HEIGHT: f32 = 36.0;
+
+/// La place gardée à droite du titre pour la pastille de mise à jour, en
+/// points : un long titre est coupé avant elle.
+const BADGE_ROOM: f32 = 150.0;
 
 /// Le titre quand le programme n'en demande pas.
 const APP_TITLE: &str = "shellingUnicorns";
@@ -32,6 +38,10 @@ pub struct ChromeState {
     /// Bande de la configuration (problèmes, ouverture ratée), avec le
     /// bouton « Ouvrir ».
     pub config: Option<String>,
+    /// La dernière nouvelle des mises à jour (pastille de la barre de titre).
+    pub update: Option<UpdateNews>,
+    /// Le dialogue « Redémarrer maintenant ? » est ouvert pour cette nouvelle.
+    pub restart_dialog: Option<UpdateNews>,
 }
 
 /// Ce que l'interface rend à la fenêtre.
@@ -41,6 +51,11 @@ pub struct ChromeOutput {
     pub grid: egui::Rect,
     /// Le bouton « Ouvrir » de la bande de la configuration a été cliqué.
     pub open_settings: bool,
+    /// La pastille de mise à jour a été cliquée.
+    pub update_clicked: bool,
+    /// Le dialogue de redémarrage : `Some(true)` confirmé, `Some(false)`
+    /// annulé (Annuler, Échap, clic à côté), `None` sinon.
+    pub restart: Option<bool>,
 }
 
 impl ChromeState {
@@ -58,7 +73,20 @@ impl ChromeState {
             info: missing_preferred.map(|missing| missing_text(missing, profile)),
             scroll: None,
             config: None,
+            update: None,
+            restart_dialog: None,
         }
+    }
+
+    /// Avec la pastille de mise à jour, et le dialogue s'il est ouvert.
+    pub fn with_update(
+        mut self,
+        update: Option<UpdateNews>,
+        restart_dialog: Option<UpdateNews>,
+    ) -> Self {
+        self.update = update;
+        self.restart_dialog = restart_dialog;
+        self
     }
 
     /// Avec la bande de la configuration.
@@ -235,19 +263,87 @@ fn config_band(ui: &mut egui::Ui, text: &str) -> bool {
         .inner
 }
 
+/// La pastille de mise à jour, à droite du titre : discrète, son texte en
+/// info-bulle. Rend `true` si elle est cliquée.
+fn update_badge(ui: &mut egui::Ui, p: &Palette, news: UpdateNews) -> bool {
+    ui.add_space(8.0);
+    ui.add(
+        egui::Button::new(RichText::new(news.label()).small().color(p.text_weak))
+            .fill(p.panel)
+            .corner_radius(4),
+    )
+    .on_hover_text(news.text())
+    .clicked()
+}
+
+/// « Redémarrer maintenant ? » : `Some(true)` confirmé, `Some(false)`
+/// annulé, `None` tant qu'il est ouvert. Annuler a le focus : Entrée ne
+/// tue rien par mégarde.
+fn restart_dialog(ctx: &egui::Context, news: UpdateNews) -> Option<bool> {
+    let message = news.restart_message();
+    let response = Dialog::new("redémarrer", "Redémarrer maintenant ?").show(ctx, |ui| {
+        ui.label(RichText::new(&message).color(Palette::of(ui).text));
+        buttons(ui, |ui| {
+            let confirm = unicorns_ui::kit::danger_button(ui, "Redémarrer", true);
+            let cancel = ui.button("Annuler");
+            if !cancel.has_focus() && !confirm.has_focus() {
+                cancel.request_focus();
+            }
+            if cancel.clicked() {
+                Some(false)
+            } else if confirm.clicked() {
+                Some(true)
+            } else {
+                None
+            }
+        })
+    });
+    match response.inner {
+        None if response.dismissed => Some(false),
+        choice => choice,
+    }
+}
+
 /// Dessine une image de l'interface et rend la zone de la grille (en
-/// points) et ce que l'utilisateur a demandé.
-pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> ChromeOutput {
+/// points) et ce que l'utilisateur a demandé. `icon` est l'icône de l'app,
+/// à gauche de la barre de titre.
+pub fn ui(
+    ui: &mut egui::Ui,
+    state: &ChromeState,
+    icon: Option<&egui::TextureHandle>,
+) -> ChromeOutput {
     let p = Palette::of(ui);
-    egui::Panel::top("title bar")
+    let update_clicked = egui::Panel::top("title bar")
         .frame(egui::Frame::NONE)
         .exact_size(TITLE_BAR_HEIGHT)
         .show_separator_line(false)
         .show(ui, |ui| {
-            TitleBar::new(&p).height(TITLE_BAR_HEIGHT).show(ui, |ui| {
-                ui.label(RichText::new(state.window_title()).strong())
-            });
-        });
+            TitleBar::new(&p)
+                .height(TITLE_BAR_HEIGHT)
+                .icon(icon)
+                .show(ui, |ui| {
+                    let room = if state.update.is_some() {
+                        BADGE_ROOM
+                    } else {
+                        0.0
+                    };
+                    let width = (ui.available_width() - room).max(0.0);
+                    // Un long titre (chemin, commande) est coupé : la pastille
+                    // reste visible.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, ui.available_height()),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(state.window_title()).strong())
+                                    .truncate(),
+                            )
+                        },
+                    );
+                    state.update.is_some_and(|news| update_badge(ui, &p, news))
+                })
+        })
+        .inner;
     if let Some(warning) = &state.warning {
         band(ui, "exit band", warning, p.warning);
     }
@@ -280,11 +376,16 @@ pub fn ui(ui: &mut egui::Ui, state: &ChromeState) -> ChromeOutput {
                     });
             });
     }
+    let restart = state
+        .restart_dialog
+        .and_then(|news| restart_dialog(ui.ctx(), news));
     // En dernier : les bords passent au-dessus du reste de l'interface.
     unicorns_ui::window::resize_edges(ui.ctx());
     ChromeOutput {
         grid,
         open_settings,
+        update_clicked,
+        restart,
     }
 }
 
@@ -507,7 +608,7 @@ mod tests {
             ..Default::default()
         };
         let mut grid = egui::Rect::NOTHING;
-        let mut output = ctx.run_ui(input, |ui| grid = super::ui(ui, &state).grid);
+        let mut output = ctx.run_ui(input, |ui| grid = super::ui(ui, &state, None).grid);
         output.textures_delta.clear();
         let band = output
             .shapes
@@ -538,5 +639,122 @@ mod tests {
         let (drawn, elided) = band.expect("la bande");
         assert!(elided, "texte coupé");
         assert!(drawn < 500.0, "dessiné sur {drawn}");
+    }
+
+    /// Une image sans GPU de `width` points de large : la zone de la
+    /// grille, et le rectangle de l'étiquette de la pastille s'il est dessiné.
+    fn frame_with_update(
+        width: f32,
+        title: Option<&str>,
+        update: Option<UpdateNews>,
+    ) -> (egui::Rect, Option<egui::Rect>) {
+        let ctx = egui::Context::default();
+        let state = ChromeState::new(title.map(Into::into), &PaneState::Running, None, None)
+            .with_update(update, None);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut grid = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| grid = super::ui(ui, &state, None).grid);
+        output.textures_delta.clear();
+        let badge = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "v0.1.1 prête" => {
+                    Some(text.visual_bounding_rect().intersect(clipped.clip_rect))
+                }
+                _ => None,
+            });
+        (grid, badge)
+    }
+
+    const V011: domain::update::Version = domain::update::Version {
+        major: 0,
+        minor: 1,
+        patch: 1,
+    };
+
+    #[test]
+    fn la_pastille_ne_change_ni_la_barre_ni_la_grille() {
+        let (without, badge) = frame_with_update(800.0, None, None);
+        assert!(badge.is_none());
+        let (with, badge) = frame_with_update(800.0, None, Some(UpdateNews::NextLaunch(V011)));
+        assert!(badge.is_some(), "la pastille est dessinée");
+        assert_eq!(with, without);
+    }
+
+    #[test]
+    fn un_long_titre_ne_cache_pas_la_pastille() {
+        let title = "C:\\un\\chemin\\très\\long ".repeat(20);
+        let (_, badge) = frame_with_update(400.0, Some(&title), Some(UpdateNews::NextLaunch(V011)));
+        let badge = badge.expect("la pastille est dessinée");
+        // Entière, dans la barre, avant les boutons de la fenêtre.
+        assert!(badge.width() > 20.0, "{badge:?}");
+        assert!(
+            badge.max.x <= 400.0 && badge.max.y <= TITLE_BAR_HEIGHT,
+            "{badge:?}"
+        );
+    }
+
+    /// Le dialogue de redémarrage, image après image : `events` à la
+    /// dernière. Rend ce que la dernière image a décidé.
+    fn restart_frames(events: Vec<egui::Event>) -> Option<bool> {
+        use domain::update::Version;
+        let news = UpdateNews::NextLaunch(Version {
+            major: 0,
+            minor: 1,
+            patch: 1,
+        });
+        let ctx = egui::Context::default();
+        let state = ChromeState::new(None, &PaneState::Running, None, None)
+            .with_update(Some(news), Some(news));
+        let mut restart = None;
+        for events in [Vec::new(), Vec::new(), events] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| restart = super::ui(ui, &state, None).restart);
+            output.textures_delta.clear();
+        }
+        restart
+    }
+
+    #[test]
+    fn le_dialogue_reste_ouvert_sans_reponse() {
+        assert_eq!(restart_frames(Vec::new()), None);
+    }
+
+    #[test]
+    fn echap_annule_le_redemarrage() {
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(restart_frames(vec![escape]), Some(false));
+    }
+
+    #[test]
+    fn entree_ne_redemarre_pas_par_megarde() {
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_ne!(restart_frames(vec![enter]), Some(true));
     }
 }

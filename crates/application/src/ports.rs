@@ -195,6 +195,8 @@ pub trait ConfigStore: Send + Sync {
 pub trait Opener: Send + Sync {
     /// Ne bloque pas : l'éditeur vit sa vie.
     fn open(&self, path: &Path) -> Result<(), OpenerError>;
+    /// Ouvre une page dans le navigateur du système (le site des versions).
+    fn open_url(&self, url: &str) -> Result<(), OpenerError>;
 }
 
 /// Le presse-papiers du système.
