@@ -432,10 +432,17 @@ pub(crate) fn detached(cmd: &mut std::process::Command) {
 pub fn msi_script(job: &MsiJob<'_>) -> String {
     let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
     let literal = |p: &Path| quote(&p.display().to_string());
-    let process = job
-        .exe
-        .file_stem()
-        .map_or_else(|| "shelling-unicorns".into(), |s| s.to_string_lossy());
+    // Découpé à la main : le chemin est un chemin Windows, et `Path` ne
+    // reconnaît pas `\` comme séparateur ailleurs (les tests tournent sur
+    // les trois systèmes).
+    let exe_text = job.exe.display().to_string();
+    let file = exe_text.rsplit(['\\', '/']).next().unwrap_or_default();
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    let process = if stem.is_empty() {
+        "shelling-unicorns"
+    } else {
+        stem
+    };
     let relaunch = if job.relaunch {
         "Start-Process -FilePath $exe\n"
     } else {
@@ -470,7 +477,7 @@ pub fn msi_script(job: &MsiJob<'_>) -> String {
         exe = literal(job.exe),
         msi = literal(job.msi),
         temp = literal(job.temp),
-        process = quote(&process),
+        process = quote(process),
         mutex = quote(&format!("Local\\{STAGING_PREFIX}-{}", job.version)),
         tried = quote(&format!("{STAGING_PREFIX}-{}.tried", job.version)),
         sha256 = quote(job.sha256.trim()),
