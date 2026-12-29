@@ -5,6 +5,15 @@ fichier suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-29
+
+### Corrigé
+
+- `shell = "pwsh"` ou `"powershell"` introuvable sous Windows quand le PATH
+  contient des guillemets (laissés par certains installateurs) ou quand
+  l'app est lancée par l'Explorateur : le PATH se lit comme Windows le lit, et
+  les emplacements habituels de PowerShell sont essayés.
+
 ## [0.1.0] - 2026-12-29
 
 Première version publiée.
