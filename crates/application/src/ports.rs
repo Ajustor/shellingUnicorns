@@ -84,6 +84,10 @@ pub trait TerminalSession: Send {
     /// Le titre demandé par le programme (OSC 0/2), s'il y en a un. Lu
     /// après un [`Notify`].
     fn title(&self) -> Option<String>;
+    /// Le dernier dossier courant annoncé par le shell (OSC 7, adresse
+    /// `file://` de cette machine), `None` s'il n'en a jamais annoncé.
+    /// Son existence n'est pas vérifiée.
+    fn current_dir(&self) -> Option<PathBuf>;
     /// Le compteur des octets reçus du programme et analysés depuis
     /// l'ouverture (mesures du flot et du démarrage), lisible depuis
     /// n'importe quel fil sans la session.

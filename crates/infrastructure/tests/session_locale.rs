@@ -571,3 +571,43 @@ fn le_curseur_regle_vaut_a_l_ouverture_et_a_chaud() {
     assert_eq!((c.shape, c.blinking), (CursorShape::Underline, false));
     session.close();
 }
+
+/// Un shell qui annonce son dossier (OSC 7) : la session le retient, même
+/// après la fin du processus.
+#[test]
+fn le_dossier_annonce_par_le_shell_est_retenu() {
+    use std::path::PathBuf;
+
+    let (mut profile, expected) = if cfg!(windows) {
+        (
+            Profile::new("cmd", "cmd.exe"),
+            PathBuf::from(r"C:\Windows\System32"),
+        )
+    } else {
+        (Profile::new("sh", "/bin/sh"), PathBuf::from("/tmp/dépôt"))
+    };
+    profile.args = if cfg!(windows) {
+        vec![
+            "/c".into(),
+            "echo \u{1b}]7;file://localhost/C:/Windows/System32\u{1b}\\& echo annonce".into(),
+        ]
+    } else {
+        vec![
+            "-c".into(),
+            "printf '\\033]7;file://localhost/tmp/d%%C3%%A9p%%C3%%B4t\\007annonce\\n'".into(),
+        ]
+    };
+    let session = open(&profile, Arc::new(CountingNotify::default()));
+    assert_eq!(session.current_dir(), None);
+    let started = Instant::now();
+    wait_for("dossier annoncé", || {
+        session.current_dir().as_ref() == Some(&expected)
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "annonce vue en {:?}",
+        started.elapsed()
+    );
+    wait_for("fin du processus", || session.exit_status().is_some());
+    assert_eq!(session.current_dir(), Some(expected));
+}

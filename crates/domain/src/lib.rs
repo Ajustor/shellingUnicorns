@@ -13,3 +13,4 @@ pub mod unicode;
 pub mod update;
 pub mod view;
 pub mod vt;
+pub mod working_dir;
