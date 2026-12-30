@@ -960,6 +960,49 @@ mod tests {
         );
     }
 
+    /// AltGr + chiffre en AZERTY sous Windows (Ctrl+Alt) : aucune action
+    /// d'onglet, même quand la touche physique sert de repli (é, è, ç, à
+    /// deviennent 2, 7, 9, 0 avec Ctrl ou Alt). Toutes les actions comptent
+    /// comme implémentées, pour que le test ne dépende pas de ce filtre.
+    #[rstest]
+    #[case::tilde("~", "é", KeyCode::Digit2)]
+    #[case::diese("#", "\"", KeyCode::Digit3)]
+    #[case::accolade("{", "'", KeyCode::Digit4)]
+    #[case::crochet("[", "(", KeyCode::Digit5)]
+    #[case::barre("|", "-", KeyCode::Digit6)]
+    #[case::grave("`", "è", KeyCode::Digit7)]
+    #[case::antislash("\\", "_", KeyCode::Digit8)]
+    #[case::circonflexe("^", "ç", KeyCode::Digit9)]
+    #[case::arobase("@", "à", KeyCode::Digit0)]
+    fn altgr_chiffre_va_au_shell(
+        #[case] text: &str,
+        #[case] base: &str,
+        #[case] physical: KeyCode,
+    ) {
+        let bindings = KeyBindings::defaults(Platform::Windows);
+        let (logical, without) = (ch(text), ch(base));
+        let input =
+            convert(&logical, &without, physical, Some(text), true, CTRL_ALT).expect("une saisie");
+        assert_eq!(route(&bindings, &input, |_| true, || false), Route::Shell);
+        assert_eq!(
+            encode_key(&input, TermModes::default()),
+            Some(text.as_bytes().to_vec())
+        );
+    }
+
+    /// Alt + é (la touche 2 en AZERTY) va à l'onglet 2 par le repli sur la
+    /// touche physique.
+    #[test]
+    fn alt_e_aigu_va_a_l_onglet_2() {
+        let bindings = KeyBindings::defaults(Platform::Windows);
+        let e = ch("é");
+        let input = convert(&e, &e, KeyCode::Digit2, Some("é"), true, ALT).expect("une saisie");
+        assert_eq!(
+            route(&bindings, &input, |_| true, || false),
+            Route::Action(Action::GoToTab2)
+        );
+    }
+
     /// Alt + lettre accentuée de la rangée des chiffres (AZERTY) : ESC et
     /// le caractère de la disposition.
     #[test]

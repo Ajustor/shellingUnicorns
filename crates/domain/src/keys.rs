@@ -464,9 +464,16 @@ impl KeyBindings {
             shift: true,
             ..primary
         };
-        let primary_alt = Mods {
-            alt: true,
-            ..primary
+        // Aller à l'onglet n : Alt+n hors macOS, jamais Ctrl+Alt+n (sous
+        // Windows, AltGr arrive comme Ctrl+Alt : en AZERTY, AltGr+chiffre
+        // donne ~ # { [ | ` \ ^ @). Cmd+n sur macOS.
+        let go_to = if platform == Platform::MacOs {
+            Mods::LOGO
+        } else {
+            Mods {
+                alt: true,
+                ..Mods::NONE
+            }
         };
         let clipboard = if platform == Platform::MacOs {
             Mods::LOGO
@@ -494,12 +501,13 @@ impl KeyBindings {
             // Les onglets, comme Windows Terminal (Cmd au lieu de Ctrl sur macOS).
             (ch(primary_shift, 't'), Action::NewTab),
             (ch(primary_shift, 'w'), Action::ClosePane),
-            (named(primary, NamedKey::Tab), Action::NextTab),
-            (named(primary_shift, NamedKey::Tab), Action::PreviousTab),
+            // Ctrl+Tab partout : sur macOS, Cmd+Tab est au sélecteur d'apps.
+            (named(Mods::CTRL, NamedKey::Tab), Action::NextTab),
+            (named(Mods::CTRL_SHIFT, NamedKey::Tab), Action::PreviousTab),
         ];
         let go_to_tab = ('1'..='9')
             .zip(GO_TO_TAB)
-            .map(|(digit, action)| (ch(primary_alt, digit), action));
+            .map(|(digit, action)| (ch(go_to, digit), action));
         Self {
             by_chord: entries.into_iter().chain(go_to_tab).collect(),
         }
@@ -811,19 +819,28 @@ mod tests {
     #[case(Platform::Linux, "Ctrl+Shift+W", Some(Action::ClosePane))]
     #[case(Platform::Windows, "Ctrl+Tab", Some(Action::NextTab))]
     #[case(Platform::Windows, "Ctrl+Shift+Tab", Some(Action::PreviousTab))]
-    #[case(Platform::Windows, "Ctrl+Alt+1", Some(Action::GoToTab1))]
-    #[case(Platform::Linux, "Ctrl+Alt+9", Some(Action::GoToTab9))]
+    #[case(Platform::Windows, "Alt+1", Some(Action::GoToTab1))]
+    #[case(Platform::Linux, "Alt+9", Some(Action::GoToTab9))]
+    #[case(Platform::Linux, "Ctrl+Alt+1", None)]
+    #[case(Platform::Windows, "Alt+0", None)]
     #[case(Platform::Windows, "Ctrl+T", None)]
     #[case(Platform::Windows, "Ctrl+1", None)]
     #[case(Platform::MacOs, "Shift+Cmd+T", Some(Action::NewTab))]
     #[case(Platform::MacOs, "Shift+Cmd+W", Some(Action::ClosePane))]
-    #[case(Platform::MacOs, "Cmd+Tab", Some(Action::NextTab))]
-    #[case(Platform::MacOs, "Shift+Cmd+Tab", Some(Action::PreviousTab))]
-    #[case(Platform::MacOs, "Alt+Cmd+5", Some(Action::GoToTab5))]
+    // Cmd+Tab est au sélecteur d'apps de macOS : Ctrl+Tab partout.
+    #[case(Platform::MacOs, "Ctrl+Tab", Some(Action::NextTab))]
+    #[case(Platform::MacOs, "Ctrl+Shift+Tab", Some(Action::PreviousTab))]
+    #[case(Platform::MacOs, "Cmd+Tab", None)]
+    #[case(Platform::MacOs, "Shift+Cmd+Tab", None)]
+    #[case(Platform::Linux, "Ctrl+Shift+Tab", Some(Action::PreviousTab))]
+    #[case(Platform::MacOs, "Cmd+5", Some(Action::GoToTab5))]
+    #[case(Platform::MacOs, "Cmd+9", Some(Action::GoToTab9))]
+    #[case(Platform::MacOs, "Alt+Cmd+5", None)]
+    #[case(Platform::MacOs, "Alt+5", None)]
     #[case(Platform::MacOs, "Ctrl+Shift+T", None)]
-    #[case(Platform::MacOs, "Ctrl+Tab", None)]
     // Sur AZERTY, les chiffres demandent Maj : recherchés aussi sans.
-    #[case(Platform::Windows, "Ctrl+Shift+Alt+3", Some(Action::GoToTab3))]
+    #[case(Platform::Windows, "Shift+Alt+3", Some(Action::GoToTab3))]
+    #[case(Platform::MacOs, "Shift+Cmd+3", Some(Action::GoToTab3))]
     fn les_raccourcis_par_defaut(
         #[case] platform: Platform,
         #[case] text: &str,
@@ -857,6 +874,20 @@ mod tests {
         assert_eq!(KeyBindings::defaults(platform).by_chord.len(), 25);
     }
 
+    /// Sous Windows, AltGr arrive comme Ctrl+Alt : AltGr+chiffre (avec ou
+    /// sans Maj) ne doit déclencher aucune action, sinon en AZERTY les
+    /// caractères ~ # { [ | ` \ ^ @ ne seraient plus saisissables.
+    #[test]
+    fn altgr_chiffre_ne_declenche_aucune_action_sous_windows() {
+        let bindings = KeyBindings::defaults(Platform::Windows);
+        for digit in '0'..='9' {
+            for prefix in ["Ctrl+Alt+", "Ctrl+Shift+Alt+"] {
+                let text = format!("{prefix}{digit}");
+                assert_eq!(bindings.lookup(&chord(&text)), None, "{text}");
+            }
+        }
+    }
+
     #[test]
     fn une_touche_reaffectee_a_un_onglet_libere_l_ancienne() {
         let (bindings, issues) = KeyBindings::with_overrides(
@@ -879,9 +910,9 @@ mod tests {
     #[test]
     fn un_raccourci_d_onglet_repris_par_une_autre_action_est_libere() {
         let (bindings, issues) =
-            KeyBindings::with_overrides(Platform::Linux, &overrides(&[("copy", &["Ctrl+Alt+1"])]));
+            KeyBindings::with_overrides(Platform::Linux, &overrides(&[("copy", &["Alt+1"])]));
         assert!(issues.is_empty());
-        assert_eq!(bindings.lookup(&chord("Ctrl+Alt+1")), Some(Action::Copy));
+        assert_eq!(bindings.lookup(&chord("Alt+1")), Some(Action::Copy));
         assert!(bindings.chords_for(Action::GoToTab1).is_empty());
     }
 
