@@ -22,6 +22,7 @@ mod palette;
 mod pane;
 mod procedural;
 mod settings;
+mod tab;
 mod timing;
 pub mod update_news;
 mod wake;

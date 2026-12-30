@@ -6,7 +6,6 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use application::grid::GridBuffer;
 use application::ports::{Clipboard, ConfigStore, Notify, Opener, SystemFonts, Watch};
 use application::use_cases::load_config::LoadConfig;
 use domain::config::{Config, ConfigIssue, FONT_SIZE_RANGE};
@@ -26,7 +25,6 @@ use winit::window::{Window, WindowId};
 use crate::atlas::{Atlases, GlyphAtlas};
 use crate::blink::{self, BlinkClock, LoopWake};
 use crate::chrome::ChromeState;
-use crate::flow::FlowStats;
 use crate::font::{
     choose_primary, missing_font_text, PrimaryChoice, Rasterizer, Variants, EMBEDDED,
 };
@@ -35,14 +33,14 @@ use crate::grid_renderer::{AtlasFrame, GridRenderer};
 use crate::ime::{ImeOutcome, ImeState};
 use crate::instances::{Frame, Quads};
 use crate::keymap::{self, KeyParts, Route};
-use crate::latency::Latency;
 use crate::mouse::{
-    on_resize_edge, route_wheel, Command, GridGeometry, NotchAccumulator, Pointer, PointerSettings,
-    WheelAccumulator, WheelDelta, WheelOutcome,
+    on_resize_edge, route_wheel, Command, GridGeometry, NotchAccumulator, PointerSettings,
+    WheelDelta, WheelOutcome,
 };
 use crate::palette::TermPalette;
 use crate::pane::{Pane, PaneEvent, PaneState};
 use crate::settings::{self, Effect};
+use crate::tab::{Tab, TabSet};
 use crate::timing::{self, Milestone, Steps};
 use crate::update_news::{restart_flow, BadgeAction, RestartFlow, UpdateNews};
 use crate::wake::Wake;
@@ -183,21 +181,17 @@ struct Running {
     atlas_max: u32,
     palette: TermPalette,
     grid_renderer: GridRenderer,
-    /// La grille affichée : la copie de la session.
-    grid: GridBuffer,
-    /// Les quads de la dernière image, réutilisés d'une image à l'autre.
+    /// Les quads de la dernière image (l'onglet affiché), réutilisés d'une
+    /// image à l'autre.
     quads: Quads,
-    /// Le terminal : la session, sa taille, sa fin.
-    pane: Pane,
-    /// Le réveil de la boucle par la session (regroupé).
+    /// Les onglets : chacun une session, sa grille et ses mesures.
+    tabs: TabSet,
+    /// Le réveil de la boucle par les sessions (regroupé).
     wake: Arc<Wake>,
     /// Les raccourcis de l'app.
     keys: KeyBindings,
     /// Le presse-papiers du système.
     clipboard: Box<dyn Clipboard>,
-    /// L'aiguillage de la souris sur la grille.
-    pointer: Pointer,
-    wheel: WheelAccumulator,
     /// Les crans de Ctrl+molette (taille de la police).
     font_notches: NotchAccumulator,
     /// La dernière position du pointeur (pixels physiques).
@@ -216,30 +210,15 @@ struct Running {
     /// Le curseur tel qu'il est dans le tampon du GPU (allumé ou éteint
     /// par le clignotement).
     cursor_lit: bool,
-    /// La session est à relire (sortie, fin, ouverture finie, touche hors
-    /// session, première image).
-    session_stale: bool,
     /// Les quads sont à reconstruire (grille relue, zone déplacée, atlas
     /// reconstruit).
     quads_stale: bool,
-    /// L'origine (pixels) de la zone de la dernière construction des quads.
-    grid_origin: [f32; 2],
-    /// La taille demandée au panneau à la dernière image.
-    grid_size: Option<GridSize>,
     /// La zone IME donnée à la fenêtre (position et taille du curseur).
     ime_area: Option<([i32; 2], [u32; 2])>,
     /// Le titre donné à la fenêtre.
     title: String,
     /// Les étapes du démarrage (journal `debug`).
     steps: Steps,
-    /// Le flot de sortie (octets, écart entre images), journalisé à la
-    /// fermeture.
-    flow: FlowStats,
-    /// La latence touche → image, journalisée à la fermeture.
-    latency: Latency,
-    /// Les octets reçus de la session à la dernière copie de sa grille :
-    /// ceux que l'image montre (flot et latence).
-    shown_bytes: u64,
     /// Le compteur du tas Rust (feature `memstats` de l'app).
     heap: Option<fn() -> usize>,
     /// Une image avec du texte du shell a été dessinée (fin de la mesure
@@ -373,20 +352,23 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if event == UserEvent::ConfigChanged {
             running.reload_config();
-            if running.pane.poll_exit() == PaneEvent::Close {
+            if running.tabs.poll_exit() == PaneEvent::Close {
                 event_loop.exit();
                 return;
             }
             running.request_repaint(&mut self.next_repaint);
             return;
         }
-        running.session_stale = true;
+        // Le réveil ne dit pas quelle session a changé : seul l'onglet
+        // affiché est relu (les autres le seront en devenant actifs).
+        let tab = running.tabs.active_mut();
+        tab.mark_stale();
         let minimized = running.window.is_minimized() == Some(true);
         // Réduite, la fenêtre ne dessine pas : pas un gel.
         if minimized {
-            running.flow.suspend();
+            tab.suspend_flow();
         } else {
-            running.flow.woken(Instant::now());
+            tab.woken(Instant::now());
         }
         if rearm_on_event(
             minimized,
@@ -396,7 +378,7 @@ impl ApplicationHandler<UserEvent> for App {
         ) {
             running.wake.consumed();
         }
-        if running.pane.poll_exit() == PaneEvent::Close {
+        if running.tabs.poll_exit() == PaneEvent::Close {
             event_loop.exit();
             return;
         }
@@ -434,16 +416,17 @@ impl ApplicationHandler<UserEvent> for App {
                 match running.ime.on_event(ime) {
                     ImeOutcome::Nothing => {}
                     ImeOutcome::Redraw => {
-                        if running.ime.reveals_cursor(running.grid.scroll.offset) {
-                            running.pane.scroll(Scroll::Bottom);
-                            running.session_stale = true;
+                        let tab = running.tabs.active_mut();
+                        if running.ime.reveals_cursor(tab.grid().scroll.offset) {
+                            tab.pane_mut().scroll(Scroll::Bottom);
+                            tab.mark_stale();
                         }
                         running.quads_stale = true;
                         running.request_repaint(&mut self.next_repaint);
                     }
                     ImeOutcome::Commit(text) => {
                         running.blink.activity(Instant::now());
-                        running.pane.text(&text);
+                        running.pane_mut().text(&text);
                         running.quads_stale = true;
                         running.request_repaint(&mut self.next_repaint);
                     }
@@ -474,7 +457,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // Un relâché peut ne jamais arriver une fois le focus perdu
                 // (Alt+Tab pendant un tirer) : rien ne reste tenu.
                 if !focused {
-                    let commands = running.pointer.cancel();
+                    let commands = running.tabs.active_mut().pointer_mut().cancel();
                     running.run_mouse(commands);
                     // La composition est abandonnée (le clavier n'est jamais
                     // laissé avalé).
@@ -482,7 +465,7 @@ impl ApplicationHandler<UserEvent> for App {
                         running.quads_stale = true;
                     }
                 }
-                running.pane.focus_changed(*focused);
+                running.pane_mut().focus_changed(*focused);
                 // Revenu au premier plan : le curseur allumé, phase pleine.
                 running.blink.focus(*focused, Instant::now());
                 log::debug!("focus : {focused}");
@@ -533,11 +516,8 @@ impl ApplicationHandler<UserEvent> for App {
     /// de la fenêtre) : les résumés des mesures.
     fn exiting(&mut self, _: &ActiveEventLoop) {
         if let Some(running) = self.running.as_ref() {
-            let summary = running.flow.summary(running.pane.bytes_received());
-            log::info!("{}", summary.line());
-            match running.latency.summary() {
-                Some(summary) => log::info!("{}", summary.line()),
-                None => log::info!("latence : touche → image, aucune frappe mesurée"),
+            for line in running.tabs.summary_lines() {
+                log::info!("{line}");
             }
         }
     }
@@ -747,8 +727,9 @@ impl Running {
             },
             config.padding,
         );
+        let mut tab = Tab::new(pane, pointer_settings(&config));
         if let Some(size) = grid_size {
-            pane.set_size(size);
+            tab.fit(size);
         }
         steps.mark("police et shell lancé");
 
@@ -825,14 +806,11 @@ impl Running {
             atlas_max,
             palette: TermPalette::new(&config.theme),
             grid_renderer,
-            grid: GridBuffer::new(GridSize::MIN),
             quads: Quads::default(),
-            pane,
+            tabs: TabSet::new(tab),
             wake,
             keys: config.keys.clone(),
             clipboard,
-            pointer: Pointer::new(pointer_settings(&config)),
-            wheel: WheelAccumulator::default(),
             font_notches: NotchAccumulator::default(),
             cursor_px: None,
             pixels_per_point,
@@ -841,16 +819,10 @@ impl Running {
             ime: ImeState::default(),
             blink: BlinkClock::new(Instant::now()),
             cursor_lit: true,
-            session_stale: true,
             quads_stale: true,
-            grid_origin: [0.0; 2],
-            grid_size,
             ime_area: None,
             title: String::new(),
             steps,
-            flow: FlowStats::default(),
-            latency: Latency::default(),
-            shown_bytes: 0,
             heap,
             text_shown: false,
             text_pending: false,
@@ -938,7 +910,9 @@ impl Running {
                         new.theme.name
                     );
                     self.palette = TermPalette::new(&new.theme);
-                    self.pane.set_colors(&new.theme);
+                    for tab in self.tabs.iter_mut() {
+                        tab.pane_mut().set_colors(&new.theme);
+                    }
                     self.quads_stale = true;
                 }
                 Effect::Keys => {
@@ -951,7 +925,9 @@ impl Running {
                         new.copy_on_select,
                         new.right_click_paste
                     );
-                    self.pointer.set_settings(pointer_settings(new));
+                    for tab in self.tabs.iter_mut() {
+                        tab.pointer_mut().set_settings(pointer_settings(new));
+                    }
                 }
                 Effect::CloseOnExit => {
                     log::info!(
@@ -959,7 +935,9 @@ impl Running {
                         old.close_on_exit,
                         new.close_on_exit
                     );
-                    self.pane.set_close_on_exit(new.close_on_exit);
+                    for tab in self.tabs.iter_mut() {
+                        tab.pane_mut().set_close_on_exit(new.close_on_exit);
+                    }
                 }
                 Effect::OptionAsAlt => {
                     log::info!(
@@ -976,10 +954,12 @@ impl Running {
                         new.cursor_style,
                         new.cursor_blink
                     );
-                    self.pane
-                        .set_default_cursor(new.cursor_style, new.cursor_blink);
                     // Le curseur se relit dans la session.
-                    self.session_stale = true;
+                    for tab in self.tabs.iter_mut() {
+                        tab.pane_mut()
+                            .set_default_cursor(new.cursor_style, new.cursor_blink);
+                        tab.mark_stale();
+                    }
                 }
                 Effect::Padding => {
                     log::info!("réglage : window.padding {} → {}", old.padding, new.padding);
@@ -993,8 +973,11 @@ impl Running {
                         new.shell,
                         new.scrollback
                     );
-                    self.pane.set_preferred(new.shell.clone());
-                    self.pane.set_scrollback(new.scrollback);
+                    for tab in self.tabs.iter_mut() {
+                        let pane = tab.pane_mut();
+                        pane.set_preferred(new.shell.clone());
+                        pane.set_scrollback(new.scrollback);
+                    }
                 }
                 Effect::Updates => {
                     log::info!("réglage : updates {:?} → {:?}", old.updates, new.updates);
@@ -1071,19 +1054,13 @@ impl Running {
                 }
                 false
             }
-            BadgeAction::Restart => {
-                let live = usize::from(matches!(
-                    self.pane.state(),
-                    PaneState::Running | PaneState::Opening
-                ));
-                match restart_flow(live) {
-                    RestartFlow::Now => true,
-                    RestartFlow::Ask => {
-                        self.restart_dialog = Some(news);
-                        false
-                    }
+            BadgeAction::Restart => match restart_flow(self.tabs.live()) {
+                RestartFlow::Now => true,
+                RestartFlow::Ask => {
+                    self.restart_dialog = Some(news);
+                    false
                 }
-            }
+            },
         }
     }
 
@@ -1108,7 +1085,9 @@ impl Running {
                 self.rasterizer = rasterizer;
                 let metrics = self.rasterizer.metrics();
                 let (width, height) = cell_pixels(metrics.width, metrics.height);
-                self.pane.set_cell_pixels(width, height);
+                for tab in self.tabs.iter_mut() {
+                    tab.pane_mut().set_cell_pixels(width, height);
+                }
                 // Un nouvel atlas : ni les glyphes, ni les « rien à
                 // dessiner », ni les refus ne valent à la nouvelle taille.
                 self.atlas = new_atlases(self.atlas_max);
@@ -1248,13 +1227,13 @@ impl Running {
     /// pas (allumé, pas de réveil), sinon s'il est allumé et le prochain
     /// basculement.
     fn blink_state(&self) -> Option<(bool, Instant)> {
-        let cursor = self.grid.cursor;
+        let cursor = self.tabs.active().grid().cursor;
         let state = blink::Cursor {
             blinking: cursor.blinking,
             visible: cursor.visible,
             composing: self.ime.preedit().is_some(),
             focused: self.focused,
-            running: *self.pane.state() == PaneState::Running,
+            running: *self.pane().state() == PaneState::Running,
         };
         let minimized = || self.window.is_minimized() == Some(true);
         self.blink.state(state, minimized, Instant::now())
@@ -1291,7 +1270,7 @@ impl Running {
         let Some(input) = keymap::to_input(&parts, state, self.platform) else {
             return false;
         };
-        let pane = &self.pane;
+        let pane = self.pane();
         let has_selection = || pane.has_selection();
         match keymap::route(&self.keys, &input, keymap::implemented, has_selection) {
             Route::Shell => {}
@@ -1302,24 +1281,24 @@ impl Running {
         }
         // En cours ou en ouverture, la session dira elle-même quand
         // redessiner ; sinon (relance, nouvel échec) c'est à nous.
-        let live = matches!(self.pane.state(), PaneState::Running | PaneState::Opening);
+        let live = matches!(self.pane().state(), PaneState::Running | PaneState::Opening);
         self.blink.activity(Instant::now());
         // `^` puis Entrée : l'accent en attente part d'abord.
         if let Some(accent) = keymap::pending_accent(&parts) {
-            self.pane.text(accent);
+            self.pane_mut().text(accent);
         }
         // Seulement une touche qui envoie des octets (pas Maj, Ctrl ou
         // une touche morte seule) : l'écho attendu est le sien.
-        let sends = self.pane.state() == &PaneState::Running
-            && encode_key(&input, self.pane.modes()).is_some_and(|bytes| !bytes.is_empty());
+        let sends = self.pane().state() == &PaneState::Running
+            && encode_key(&input, self.pane().modes()).is_some_and(|bytes| !bytes.is_empty());
         if sends {
-            self.latency.key(Instant::now(), self.pane.bytes_received());
+            self.tabs.active_mut().key_sent(Instant::now());
         }
-        self.pane.key(&input);
+        self.pane_mut().key(&input);
         if live {
             false
         } else {
-            self.session_stale = true;
+            self.tabs.active_mut().mark_stale();
             true
         }
     }
@@ -1327,13 +1306,8 @@ impl Running {
     /// La grille affichée, en pixels physiques (avant la première image :
     /// rien).
     fn geometry(&self) -> Option<GridGeometry> {
-        self.grid_size?;
         let m = self.rasterizer.metrics();
-        Some(GridGeometry {
-            origin: self.grid_origin,
-            cell: [m.width, m.height],
-            size: self.grid.size(),
-        })
+        self.tabs.active().geometry([m.width, m.height])
     }
 
     /// `pos` est sur la grille, hors des bords de redimensionnement
@@ -1363,12 +1337,12 @@ impl Running {
         let (Some(pos), Some(geometry)) = (self.cursor_px, self.geometry()) else {
             return false;
         };
-        let held = self.pointer.is_held();
+        let held = self.tabs.active().pointer().is_held();
         if held || self.over_grid(&geometry, pos) {
             let mods = keymap::mods(self.modifiers.state());
-            let commands = self
-                .pointer
-                .moved(geometry.cell_at(pos), mods, self.pane.modes());
+            let tab = self.tabs.active_mut();
+            let modes = tab.pane().modes();
+            let commands = tab.pointer_mut().moved(geometry.cell_at(pos), mods, modes);
             self.run_mouse(commands);
         }
         held
@@ -1381,24 +1355,29 @@ impl Running {
             winit::event::MouseButton::Left => MouseButton::Left,
             winit::event::MouseButton::Right => MouseButton::Right,
             winit::event::MouseButton::Middle => MouseButton::Middle,
-            _ => return self.pointer.is_held(),
+            _ => return self.tabs.active().pointer().is_held(),
         };
         let (Some(pos), Some(geometry)) = (self.cursor_px, self.geometry()) else {
             return false;
         };
         let at = geometry.cell_at(pos);
         let mods = keymap::mods(self.modifiers.state());
+        let held = self.tabs.active().pointer().is_held();
         let commands = match state {
-            ElementState::Pressed if self.pointer.is_held() || self.over_grid(&geometry, pos) => {
-                self.pointer
-                    .press(button, at, mods, self.pane.modes(), Instant::now())
+            ElementState::Pressed if held || self.over_grid(&geometry, pos) => {
+                let tab = self.tabs.active_mut();
+                let modes = tab.pane().modes();
+                tab.pointer_mut()
+                    .press(button, at, mods, modes, Instant::now())
             }
-            ElementState::Released if self.pointer.is_held() => {
-                let mut commands = self.pointer.release(button, at, mods);
+            ElementState::Released if held => {
+                let over = self.over_grid(&geometry, pos);
+                let pointer = self.tabs.active_mut().pointer_mut();
+                let mut commands = pointer.release(button, at, mods);
                 // Relâché hors de la grille : plus rien ne reste tenu (les
                 // autres boutons rapportés sont relâchés aussi).
-                if !self.over_grid(&geometry, pos) {
-                    commands.extend(self.pointer.cancel());
+                if !over {
+                    commands.extend(pointer.cancel());
                 }
                 commands
             }
@@ -1413,7 +1392,7 @@ impl Running {
         let (Some(pos), Some(geometry)) = (self.cursor_px, self.geometry()) else {
             return false;
         };
-        if !self.pointer.is_held() && !self.over_grid(&geometry, pos) {
+        if !self.tabs.active().pointer().is_held() && !self.over_grid(&geometry, pos) {
             return false;
         }
         let delta = match delta {
@@ -1421,14 +1400,17 @@ impl Running {
             MouseScrollDelta::PixelDelta(p) => WheelDelta::Pixels(p.y as f32),
         };
         let mods = keymap::mods(self.modifiers.state());
+        let tab = self.tabs.active_mut();
+        let modes = tab.pane().modes();
+        let (pointer, wheel) = tab.pointer_and_wheel();
         let outcome = route_wheel(
             delta,
             mods,
             cfg!(target_os = "macos"),
             geometry.cell_at(pos),
-            self.pane.modes(),
+            modes,
             geometry.cell[1],
-            (&mut self.pointer, &mut self.wheel, &mut self.font_notches),
+            (pointer, wheel, &mut self.font_notches),
         );
         match outcome {
             WheelOutcome::Grid(commands) => self.run_mouse(commands),
@@ -1454,19 +1436,19 @@ impl Running {
     fn run_mouse(&mut self, commands: Vec<Command>) {
         for command in commands {
             match command {
-                Command::Report(input) => self.pane.mouse(&input),
-                Command::Select(op) => self.pane.select(op),
+                Command::Report(input) => self.pane_mut().mouse(&input),
+                Command::Select(op) => self.pane_mut().select(op),
                 Command::CopySelection => {
                     self.copy_selection();
                 }
                 Command::RightClick => {
                     if self.copy_selection() {
-                        self.pane.select(SelectOp::Clear);
+                        self.pane_mut().select(SelectOp::Clear);
                     } else {
                         self.paste_clipboard();
                     }
                 }
-                Command::Scroll(lines) => self.pane.scroll(Scroll::Lines(lines)),
+                Command::Scroll(lines) => self.pane_mut().scroll(Scroll::Lines(lines)),
                 Command::Arrows { up, count } => {
                     let arrow = KeyInput {
                         key: Key::Named(if up { NamedKey::Up } else { NamedKey::Down }),
@@ -1475,8 +1457,9 @@ impl Running {
                         altgr: false,
                         keypad: false,
                     };
+                    let pane = self.pane_mut();
                     for _ in 0..count {
-                        self.pane.key(&arrow);
+                        pane.key(&arrow);
                     }
                 }
             }
@@ -1492,10 +1475,10 @@ impl Running {
                 self.copy_selection();
             }
             Action::Paste => self.paste_clipboard(),
-            Action::ScrollPageUp => self.pane.scroll(Scroll::PageUp),
-            Action::ScrollPageDown => self.pane.scroll(Scroll::PageDown),
-            Action::ScrollToTop => self.pane.scroll(Scroll::Top),
-            Action::ScrollToBottom => self.pane.scroll(Scroll::Bottom),
+            Action::ScrollPageUp => self.pane_mut().scroll(Scroll::PageUp),
+            Action::ScrollPageDown => self.pane_mut().scroll(Scroll::PageDown),
+            Action::ScrollToTop => self.pane_mut().scroll(Scroll::Top),
+            Action::ScrollToBottom => self.pane_mut().scroll(Scroll::Bottom),
             Action::FontLarger | Action::FontSmaller | Action::FontReset => {
                 let points = next_font_size(self.font_points, action, self.default_font_points);
                 if self.set_font_points(points) {
@@ -1509,7 +1492,7 @@ impl Running {
     /// Copie la sélection dans le presse-papiers ; rend `true` s'il y en
     /// avait une.
     fn copy_selection(&mut self) -> bool {
-        let Some(text) = self.pane.selection_text() else {
+        let Some(text) = self.pane().selection_text() else {
             return false;
         };
         if let Err(error) = self.clipboard.set_text(&text) {
@@ -1521,7 +1504,7 @@ impl Running {
     /// Colle le texte du presse-papiers (filtré par la session).
     fn paste_clipboard(&mut self) {
         match self.clipboard.text() {
-            Ok(Some(text)) => self.pane.paste(&text),
+            Ok(Some(text)) => self.pane_mut().paste(&text),
             Ok(None) => log::debug!("collage : presse-papiers sans texte"),
             Err(error) => log::debug!("collage : {error}"),
         }
@@ -1549,7 +1532,7 @@ impl Running {
         // La session d'abord : la barre de titre et les bandes de cette
         // image montrent son état à jour (fin du processus, titre).
         let mut close = self.refresh_session() == PaneEvent::Close;
-        let state_before = self.pane.state().clone();
+        let state_before = self.pane().state().clone();
         self.poll_updates();
         let ctx = self.egui.egui_ctx().clone();
         egui_winit::update_viewport_info(&mut self.viewport, &ctx, &self.window, false);
@@ -1558,13 +1541,15 @@ impl Running {
             .viewports
             .insert(ViewportId::ROOT, self.viewport.clone());
 
+        let tab = self.tabs.active();
+        let pane = tab.pane();
         let chrome_state = ChromeState::new(
-            self.pane.title(),
-            self.pane.state(),
-            self.pane.missing_preferred.as_deref(),
-            self.pane.profile(),
+            pane.title(),
+            pane.state(),
+            pane.missing_preferred.as_deref(),
+            pane.profile(),
         )
-        .with_scroll(self.grid.scroll)
+        .with_scroll(tab.grid().scroll)
         .with_info(self.font_info.as_deref())
         .with_config(settings::banner(
             &self.config_issues,
@@ -1645,7 +1630,7 @@ impl Running {
         // L'état a changé après la mise en page (relu après un
         // redimensionnement) : l'interface de cette image est en retard.
         let mut repaint_delay = repaint_delay;
-        if *self.pane.state() != state_before || repaint_now {
+        if *self.pane().state() != state_before || repaint_now {
             repaint_delay = Duration::ZERO;
         }
         if self.frames == 1 {
@@ -1653,9 +1638,7 @@ impl Running {
         }
         let retry = self.paint(output.textures_delta, &primitives, pixels_per_point);
         if !retry {
-            let (now, bytes) = (Instant::now(), self.shown_bytes);
-            self.flow.frame(now, bytes);
-            if let Some(latency) = self.latency.frame(now, bytes) {
+            if let Some(latency) = self.tabs.active_mut().presented(Instant::now()) {
                 log::debug!(
                     "latence : touche → image {:.1} ms",
                     latency.as_secs_f64() * 1000.0
@@ -1713,16 +1696,10 @@ impl Running {
                     height: metrics.height,
                 },
             );
-            if self.grid_size != Some(size) {
-                self.grid_size = Some(size);
-                self.pane.set_size(size);
-                // Relue tout de suite, à la nouvelle taille.
-                self.session_stale = true;
-            }
+            self.tabs.active_mut().fit(size);
         }
         let event = self.refresh_session();
-        if origin != self.grid_origin {
-            self.grid_origin = origin;
+        if self.tabs.active_mut().set_origin(origin) {
             self.quads_stale = true;
         }
 
@@ -1740,8 +1717,12 @@ impl Running {
             };
             let rasterizer = &mut self.rasterizer;
             let mut raster = |ch, style, span| rasterizer.rasterize(ch, style, span);
-            self.quads
-                .build_with_retry(&self.grid, &frame, &mut self.atlas, &mut raster);
+            self.quads.build_with_retry(
+                self.tabs.active().grid(),
+                &frame,
+                &mut self.atlas,
+                &mut raster,
+            );
         }
         let uploads = self.atlas.mask.take_uploads();
         let color_uploads = self.atlas.color.take_uploads();
@@ -1771,35 +1752,41 @@ impl Running {
         event
     }
 
-    /// Relit la session si elle a changé : la copie de sa grille, sa fin
-    /// (`Close` si le panneau doit se fermer).
+    /// Relit la session de l'onglet affiché si elle a changé : la copie de
+    /// sa grille, sa fin (`Close` si le panneau doit se fermer). Les
+    /// onglets cachés ne sont pas relus.
     fn refresh_session(&mut self) -> PaneEvent {
-        if !self.session_stale {
+        let tab = self.tabs.active_mut();
+        if !tab.is_stale() {
             return PaneEvent::None;
         }
-        self.session_stale = false;
         // Avant la lecture : une sortie arrivée pendant la copie redemandera
         // un réveil.
         self.wake.consumed();
-        // Avant la copie : une sortie arrivée pendant la copie sera
-        // comptée à l'image suivante, jamais à une image qui ne la montre
-        // pas.
-        self.shown_bytes = self.pane.bytes_received();
-        let event = self.pane.refresh(&mut self.grid);
+        let event = tab.refresh();
         self.quads_stale = true;
         // Une sortie rallume le curseur.
         self.blink.activity(Instant::now());
-        if !self.text_shown && self.grid.cells().iter().any(|cell| cell.ch != ' ') {
+        if !self.text_shown && tab.grid().cells().iter().any(|cell| cell.ch != ' ') {
             self.text_pending = true;
         }
         event
+    }
+
+    /// Le panneau de l'onglet affiché.
+    fn pane(&self) -> &Pane {
+        self.tabs.active().pane()
+    }
+
+    fn pane_mut(&mut self) -> &mut Pane {
+        self.tabs.active_mut().pane_mut()
     }
 
     /// Place la fenêtre de composition de l'IME sur le curseur, seulement
     /// quand il a bougé (sous Wayland, chaque appel renvoie un `Preedit`,
     /// donc une image).
     fn place_ime(&mut self, origin: [f32; 2], cell_width: f32, cell_height: f32) {
-        let cursor = self.grid.cursor;
+        let cursor = self.tabs.active().grid().cursor;
         // Hors de la vue : pas de case où placer l'IME (la composition
         // ramène la vue en bas).
         if !cursor.in_view {
