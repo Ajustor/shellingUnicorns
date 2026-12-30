@@ -71,6 +71,21 @@ pub fn implemented(action: Action) -> bool {
         | Action::FontSmaller
         | Action::FontReset
         | Action::OpenSettings => true,
+        // jalon 6a : branché par la tâche des onglets. D'ici là, la touche
+        // va au shell.
+        Action::NewTab
+        | Action::ClosePane
+        | Action::NextTab
+        | Action::PreviousTab
+        | Action::GoToTab1
+        | Action::GoToTab2
+        | Action::GoToTab3
+        | Action::GoToTab4
+        | Action::GoToTab5
+        | Action::GoToTab6
+        | Action::GoToTab7
+        | Action::GoToTab8
+        | Action::GoToTab9 => false,
     }
 }
 
@@ -678,11 +693,19 @@ mod tests {
     }
 
     /// Au jalon 4c, OpenSettings (Ctrl+,) rejoint celles du 4a : toutes
-    /// les actions sont implémentées.
+    /// les actions sont implémentées, sauf celles des onglets.
     #[test]
     fn toutes_les_actions_sont_implementees() {
+        // jalon 6a : branché par la tâche des onglets (retirer ce filtre).
+        let tabs = [
+            Action::NewTab,
+            Action::ClosePane,
+            Action::NextTab,
+            Action::PreviousTab,
+        ];
         for action in Action::ALL {
-            assert!(implemented(action), "{action}");
+            let tab = tabs.contains(&action) || action.tab_number().is_some();
+            assert_eq!(implemented(action), !tab, "{action}");
         }
     }
 

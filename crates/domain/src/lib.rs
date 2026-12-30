@@ -8,6 +8,7 @@ pub mod keys;
 pub mod launch;
 pub mod profile;
 pub mod session;
+pub mod tabs;
 pub mod theme;
 pub mod unicode;
 pub mod update;
