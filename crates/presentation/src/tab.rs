@@ -199,6 +199,12 @@ impl TabSet {
         }
     }
 
+    /// Ajoute un onglet caché (l'actif ne change pas).
+    #[cfg(test)]
+    fn push(&mut self, tab: Tab) {
+        self.tabs.push(tab);
+    }
+
     /// L'onglet affiché.
     pub fn active(&self) -> &Tab {
         &self.tabs[self.active]
@@ -471,5 +477,36 @@ mod tests {
         assert_eq!(tabs.live(), 0);
         // La grille n'a pas été copiée.
         assert_eq!(tabs.active().grid().row_text(0).trim_end(), "");
+    }
+
+    #[test]
+    fn un_onglet_cache_est_surveille_mais_pas_relu() {
+        let shown = running(CloseOnExit::Always);
+        let hidden = running(CloseOnExit::Always);
+        let (shown_handle, hidden_handle) = (shown.handle(), hidden.handle());
+        let mut tabs = TabSet::new(shown.tab);
+        tabs.push(hidden.tab);
+        assert_eq!(tabs.live(), 2);
+
+        shown_handle.print("vu");
+        hidden_handle.print("cache");
+        assert_eq!(tabs.active_mut().refresh(), PaneEvent::None);
+        assert_eq!(tabs.active().grid().row_text(0).trim_end(), "vu");
+        assert!(tabs.tabs[1].grid().row_text(0).trim().is_empty());
+
+        // La fin de l'onglet caché est vue une fois, sans copier sa grille.
+        hidden_handle.exit(0);
+        assert_eq!(tabs.poll_exit(), PaneEvent::Close);
+        assert_eq!(tabs.poll_exit(), PaneEvent::None);
+        assert_eq!(tabs.live(), 1);
+        assert!(tabs.tabs[1].grid().row_text(0).trim().is_empty());
+
+        // Le résumé, onglet par onglet, dans l'ordre.
+        let lines = tabs.summary_lines();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("(2 octets)"), "{}", lines[0]);
+        assert!(lines[1].starts_with("latence : "), "{}", lines[1]);
+        assert!(lines[2].contains("(5 octets)"), "{}", lines[2]);
+        assert!(lines[3].starts_with("latence : "), "{}", lines[3]);
     }
 }
