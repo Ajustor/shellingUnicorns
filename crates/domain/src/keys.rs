@@ -305,10 +305,41 @@ pub enum Action {
     FontSmaller,
     FontReset,
     OpenSettings,
+    /// Un onglet avec le profil par défaut.
+    NewTab,
+    /// Ferme le panneau actif (son onglet s'il est seul).
+    ClosePane,
+    NextTab,
+    PreviousTab,
+    /// Aller à l'onglet 1 à 9 : une variante par numéro, pour que chaque
+    /// action ait un nom de configuration fixe (`tab_1`…`tab_9`) et qu'aucun
+    /// numéro hors de 1 à 9 ne soit représentable. Voir [`Action::tab_number`].
+    GoToTab1,
+    GoToTab2,
+    GoToTab3,
+    GoToTab4,
+    GoToTab5,
+    GoToTab6,
+    GoToTab7,
+    GoToTab8,
+    GoToTab9,
 }
 
+/// Les actions « aller à l'onglet n », rangées par numéro (n = rang + 1).
+const GO_TO_TAB: [Action; 9] = [
+    Action::GoToTab1,
+    Action::GoToTab2,
+    Action::GoToTab3,
+    Action::GoToTab4,
+    Action::GoToTab5,
+    Action::GoToTab6,
+    Action::GoToTab7,
+    Action::GoToTab8,
+    Action::GoToTab9,
+];
+
 impl Action {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 23] = [
         Self::Copy,
         Self::Paste,
         Self::ScrollPageUp,
@@ -319,6 +350,19 @@ impl Action {
         Self::FontSmaller,
         Self::FontReset,
         Self::OpenSettings,
+        Self::NewTab,
+        Self::ClosePane,
+        Self::NextTab,
+        Self::PreviousTab,
+        Self::GoToTab1,
+        Self::GoToTab2,
+        Self::GoToTab3,
+        Self::GoToTab4,
+        Self::GoToTab5,
+        Self::GoToTab6,
+        Self::GoToTab7,
+        Self::GoToTab8,
+        Self::GoToTab9,
     ];
 
     /// Le nom de l'action dans la configuration (`keys.copy = …`).
@@ -334,7 +378,33 @@ impl Action {
             Self::FontSmaller => "font_smaller",
             Self::FontReset => "font_reset",
             Self::OpenSettings => "open_settings",
+            Self::NewTab => "new_tab",
+            Self::ClosePane => "close_pane",
+            Self::NextTab => "next_tab",
+            Self::PreviousTab => "previous_tab",
+            Self::GoToTab1 => "tab_1",
+            Self::GoToTab2 => "tab_2",
+            Self::GoToTab3 => "tab_3",
+            Self::GoToTab4 => "tab_4",
+            Self::GoToTab5 => "tab_5",
+            Self::GoToTab6 => "tab_6",
+            Self::GoToTab7 => "tab_7",
+            Self::GoToTab8 => "tab_8",
+            Self::GoToTab9 => "tab_9",
         }
+    }
+
+    /// Le numéro (1 à 9) d'une action « aller à l'onglet n », sinon `None`.
+    pub fn tab_number(self) -> Option<u8> {
+        GO_TO_TAB
+            .iter()
+            .position(|a| *a == self)
+            .and_then(|rank| u8::try_from(rank + 1).ok())
+    }
+
+    /// L'action « aller à l'onglet `n` », pour `n` de 1 à 9.
+    pub fn go_to_tab(n: u8) -> Option<Self> {
+        GO_TO_TAB.get(usize::from(n).checked_sub(1)?).copied()
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -390,6 +460,21 @@ impl KeyBindings {
         } else {
             Mods::CTRL
         };
+        let primary_shift = Mods {
+            shift: true,
+            ..primary
+        };
+        // Aller à l'onglet n : Alt+n hors macOS, jamais Ctrl+Alt+n (sous
+        // Windows, AltGr arrive comme Ctrl+Alt : en AZERTY, AltGr+chiffre
+        // donne ~ # { [ | ` \ ^ @). Cmd+n sur macOS.
+        let go_to = if platform == Platform::MacOs {
+            Mods::LOGO
+        } else {
+            Mods {
+                alt: true,
+                ..Mods::NONE
+            }
+        };
         let clipboard = if platform == Platform::MacOs {
             Mods::LOGO
         } else {
@@ -413,9 +498,18 @@ impl KeyBindings {
             (ch(primary, '-'), Action::FontSmaller),
             (ch(primary, '0'), Action::FontReset),
             (ch(primary, ','), Action::OpenSettings),
+            // Les onglets, comme Windows Terminal (Cmd au lieu de Ctrl sur macOS).
+            (ch(primary_shift, 't'), Action::NewTab),
+            (ch(primary_shift, 'w'), Action::ClosePane),
+            // Ctrl+Tab partout : sur macOS, Cmd+Tab est au sélecteur d'apps.
+            (named(Mods::CTRL, NamedKey::Tab), Action::NextTab),
+            (named(Mods::CTRL_SHIFT, NamedKey::Tab), Action::PreviousTab),
         ];
+        let go_to_tab = ('1'..='9')
+            .zip(GO_TO_TAB)
+            .map(|(digit, action)| (ch(go_to, digit), action));
         Self {
-            by_chord: entries.into_iter().collect(),
+            by_chord: entries.into_iter().chain(go_to_tab).collect(),
         }
     }
 
@@ -574,6 +668,11 @@ mod tests {
     #[case("Option+Left", Mods { alt: true, ..Mods::NONE }, Key::Named(NamedKey::Left))]
     #[case("Win+E", Mods::LOGO, Key::Char('e'))]
     #[case(" Control + Insert ", Mods::CTRL, Key::Named(NamedKey::Insert))]
+    #[case("Ctrl+Tab", Mods::CTRL, Key::Named(NamedKey::Tab))]
+    #[case("Ctrl+Shift+Tab", Mods::CTRL_SHIFT, Key::Named(NamedKey::Tab))]
+    #[case("Ctrl+Alt+1", Mods { ctrl: true, alt: true, ..Mods::NONE }, Key::Char('1'))]
+    #[case("Alt+Cmd+9", Mods { alt: true, logo: true, ..Mods::NONE }, Key::Char('9'))]
+    #[case("Shift+Cmd+Tab", Mods { shift: true, logo: true, ..Mods::NONE }, Key::Named(NamedKey::Tab))]
     fn un_raccourci_se_lit(#[case] text: &str, #[case] mods: Mods, #[case] key: Key) {
         assert_eq!(text.parse::<KeyChord>(), Ok(KeyChord::new(mods, key)));
     }
@@ -606,6 +705,9 @@ mod tests {
     #[case("Space")]
     #[case("Shift+Up")]
     #[case("Ctrl+Backspace")]
+    #[case("Ctrl+Shift+Tab")]
+    #[case("Ctrl+Alt+1")]
+    #[case("Shift+Alt+Super+9")]
     fn un_raccourci_s_ecrit_comme_il_se_lit(#[case] text: &str) {
         assert_eq!(chord(text).to_string(), text);
     }
@@ -626,9 +728,22 @@ mod tests {
                 Action::FontSmaller => 7,
                 Action::FontReset => 8,
                 Action::OpenSettings => 9,
+                Action::NewTab => 10,
+                Action::ClosePane => 11,
+                Action::NextTab => 12,
+                Action::PreviousTab => 13,
+                Action::GoToTab1 => 14,
+                Action::GoToTab2 => 15,
+                Action::GoToTab3 => 16,
+                Action::GoToTab4 => 17,
+                Action::GoToTab5 => 18,
+                Action::GoToTab6 => 19,
+                Action::GoToTab7 => 20,
+                Action::GoToTab8 => 21,
+                Action::GoToTab9 => 22,
             }
         }
-        assert_eq!(Action::ALL.len(), 10);
+        assert_eq!(Action::ALL.len(), 23);
         for (index, action) in Action::ALL.into_iter().enumerate() {
             assert_eq!(rang(action), index, "{action}");
         }
@@ -641,6 +756,42 @@ mod tests {
             assert_eq!(action.to_string(), action.name());
         }
         assert_eq!(Action::from_name("copier"), None);
+    }
+
+    #[rstest]
+    #[case(Action::NewTab, "new_tab")]
+    #[case(Action::ClosePane, "close_pane")]
+    #[case(Action::NextTab, "next_tab")]
+    #[case(Action::PreviousTab, "previous_tab")]
+    #[case(Action::GoToTab1, "tab_1")]
+    #[case(Action::GoToTab5, "tab_5")]
+    #[case(Action::GoToTab9, "tab_9")]
+    fn les_noms_des_actions_des_onglets(#[case] action: Action, #[case] name: &str) {
+        assert_eq!(action.name(), name);
+        assert_eq!(Action::from_name(name), Some(action));
+    }
+
+    #[test]
+    fn tab_0_et_tab_10_n_existent_pas() {
+        assert_eq!(Action::from_name("tab_0"), None);
+        assert_eq!(Action::from_name("tab_10"), None);
+    }
+
+    #[test]
+    fn le_numero_d_onglet_des_actions_aller_a() {
+        let numbers: Vec<(Action, u8)> = Action::ALL
+            .into_iter()
+            .filter_map(|a| a.tab_number().map(|n| (a, n)))
+            .collect();
+        assert_eq!(numbers.len(), 9);
+        for (n, (action, number)) in (1..=9).zip(numbers) {
+            assert_eq!(number, n);
+            assert_eq!(action.name(), format!("tab_{n}"));
+            assert_eq!(Action::go_to_tab(n), Some(action));
+        }
+        assert_eq!(Action::go_to_tab(0), None);
+        assert_eq!(Action::go_to_tab(10), None);
+        assert_eq!(Action::NewTab.tab_number(), None);
     }
 
     #[rstest]
@@ -664,6 +815,32 @@ mod tests {
     #[case(Platform::Linux, "Ctrl+Shift+X", None)]
     #[case(Platform::MacOs, "Cmd+Shift+C", None)]
     #[case(Platform::MacOs, "Shift+Cmd+V", None)]
+    #[case(Platform::Windows, "Ctrl+Shift+T", Some(Action::NewTab))]
+    #[case(Platform::Linux, "Ctrl+Shift+W", Some(Action::ClosePane))]
+    #[case(Platform::Windows, "Ctrl+Tab", Some(Action::NextTab))]
+    #[case(Platform::Windows, "Ctrl+Shift+Tab", Some(Action::PreviousTab))]
+    #[case(Platform::Windows, "Alt+1", Some(Action::GoToTab1))]
+    #[case(Platform::Linux, "Alt+9", Some(Action::GoToTab9))]
+    #[case(Platform::Linux, "Ctrl+Alt+1", None)]
+    #[case(Platform::Windows, "Alt+0", None)]
+    #[case(Platform::Windows, "Ctrl+T", None)]
+    #[case(Platform::Windows, "Ctrl+1", None)]
+    #[case(Platform::MacOs, "Shift+Cmd+T", Some(Action::NewTab))]
+    #[case(Platform::MacOs, "Shift+Cmd+W", Some(Action::ClosePane))]
+    // Cmd+Tab est au sélecteur d'apps de macOS : Ctrl+Tab partout.
+    #[case(Platform::MacOs, "Ctrl+Tab", Some(Action::NextTab))]
+    #[case(Platform::MacOs, "Ctrl+Shift+Tab", Some(Action::PreviousTab))]
+    #[case(Platform::MacOs, "Cmd+Tab", None)]
+    #[case(Platform::MacOs, "Shift+Cmd+Tab", None)]
+    #[case(Platform::Linux, "Ctrl+Shift+Tab", Some(Action::PreviousTab))]
+    #[case(Platform::MacOs, "Cmd+5", Some(Action::GoToTab5))]
+    #[case(Platform::MacOs, "Cmd+9", Some(Action::GoToTab9))]
+    #[case(Platform::MacOs, "Alt+Cmd+5", None)]
+    #[case(Platform::MacOs, "Alt+5", None)]
+    #[case(Platform::MacOs, "Ctrl+Shift+T", None)]
+    // Sur AZERTY, les chiffres demandent Maj : recherchés aussi sans.
+    #[case(Platform::Windows, "Shift+Alt+3", Some(Action::GoToTab3))]
+    #[case(Platform::MacOs, "Shift+Cmd+3", Some(Action::GoToTab3))]
     fn les_raccourcis_par_defaut(
         #[case] platform: Platform,
         #[case] text: &str,
@@ -684,6 +861,59 @@ mod tests {
         for action in Action::ALL {
             assert!(!bindings.chords_for(action).is_empty(), "{action}");
         }
+    }
+
+    #[rstest]
+    #[case(Platform::Windows)]
+    #[case(Platform::MacOs)]
+    #[case(Platform::Linux)]
+    fn aucun_raccourci_par_defaut_n_en_ecrase_un_autre(#[case] platform: Platform) {
+        // `defaults` range ses entrées dans une table : un doublon y
+        // disparaîtrait sans bruit. 12 entrées d'avant le jalon 6 et 13 pour
+        // les onglets.
+        assert_eq!(KeyBindings::defaults(platform).by_chord.len(), 25);
+    }
+
+    /// Sous Windows, AltGr arrive comme Ctrl+Alt : AltGr+chiffre (avec ou
+    /// sans Maj) ne doit déclencher aucune action, sinon en AZERTY les
+    /// caractères ~ # { [ | ` \ ^ @ ne seraient plus saisissables.
+    #[test]
+    fn altgr_chiffre_ne_declenche_aucune_action_sous_windows() {
+        let bindings = KeyBindings::defaults(Platform::Windows);
+        for digit in '0'..='9' {
+            for prefix in ["Ctrl+Alt+", "Ctrl+Shift+Alt+"] {
+                let text = format!("{prefix}{digit}");
+                assert_eq!(bindings.lookup(&chord(&text)), None, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn une_touche_reaffectee_a_un_onglet_libere_l_ancienne() {
+        let (bindings, issues) = KeyBindings::with_overrides(
+            Platform::Windows,
+            &overrides(&[("next_tab", &["Ctrl+PageDown"]), ("new_tab", &["Ctrl+Tab"])]),
+        );
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(bindings.lookup(&chord("Ctrl+Tab")), Some(Action::NewTab));
+        assert_eq!(bindings.lookup(&chord("Ctrl+Shift+T")), None);
+        assert_eq!(
+            bindings.lookup(&chord("Ctrl+PageDown")),
+            Some(Action::NextTab)
+        );
+        assert_eq!(
+            bindings.chords_for(Action::NextTab),
+            vec![chord("Ctrl+PageDown")]
+        );
+    }
+
+    #[test]
+    fn un_raccourci_d_onglet_repris_par_une_autre_action_est_libere() {
+        let (bindings, issues) =
+            KeyBindings::with_overrides(Platform::Linux, &overrides(&[("copy", &["Alt+1"])]));
+        assert!(issues.is_empty());
+        assert_eq!(bindings.lookup(&chord("Alt+1")), Some(Action::Copy));
+        assert!(bindings.chords_for(Action::GoToTab1).is_empty());
     }
 
     #[test]

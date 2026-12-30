@@ -1486,6 +1486,20 @@ impl Running {
                 }
             }
             Action::OpenSettings => self.open_settings(),
+            // jalon 6a : branché par la tâche des onglets
+            Action::NewTab
+            | Action::ClosePane
+            | Action::NextTab
+            | Action::PreviousTab
+            | Action::GoToTab1
+            | Action::GoToTab2
+            | Action::GoToTab3
+            | Action::GoToTab4
+            | Action::GoToTab5
+            | Action::GoToTab6
+            | Action::GoToTab7
+            | Action::GoToTab8
+            | Action::GoToTab9 => {}
         }
     }
 
