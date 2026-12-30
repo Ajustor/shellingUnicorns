@@ -1,13 +1,16 @@
-//! L'interface egui de la fenêtre : barre de titre unicorns-ui, bandes de
-//! fin du processus et de shell introuvable, zone centrale (transparente :
-//! la grille du terminal est dessinée dessous par notre pipeline) et bords
-//! de redimensionnement.
+//! L'interface egui de la fenêtre : barre de titre unicorns-ui avec les
+//! onglets, bandes de fin du processus et de shell introuvable, zone
+//! centrale (transparente : la grille du terminal est dessinée dessous par
+//! notre pipeline) et bords de redimensionnement.
+
+use std::path::Path;
 
 use application::grid::ScrollState;
 use domain::grid::{CellSize, GridSize};
 use domain::session::ExitStatus;
-use egui::RichText;
+use egui::{Color32, RichText};
 use unicorns_ui::dialog::{buttons, Dialog};
+use unicorns_ui::tabs::{TabEvent, TabStrip, TabView};
 use unicorns_ui::title_bar::TitleBar;
 use unicorns_ui::Palette;
 
@@ -23,6 +26,44 @@ const BADGE_ROOM: f32 = 150.0;
 
 /// Le titre quand le programme n'en demande pas.
 const APP_TITLE: &str = "shellingUnicorns";
+
+/// Un onglet tel que la barre le montre.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabInfo {
+    /// La clé rendue par la barre (l'identifiant de l'onglet).
+    pub key: u64,
+    pub active: bool,
+    pub label: String,
+    pub tooltip: Option<String>,
+}
+
+/// L'onglet `key` : son étiquette est le titre demandé par le programme
+/// (OSC 0/2), sinon le nom du profil ; son info-bulle, le profil et le
+/// dossier annoncé par le shell, s'il est connu.
+pub fn tab_info(
+    key: u64,
+    active: bool,
+    title: Option<String>,
+    profile: Option<&str>,
+    dir: Option<&Path>,
+) -> TabInfo {
+    let label = title
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| profile.map(str::to_string))
+        .unwrap_or_else(|| APP_TITLE.to_string());
+    let dir = dir.map(|dir| dir.display().to_string());
+    let tooltip = match (profile, dir) {
+        (Some(profile), Some(dir)) => Some(format!("{profile} — {dir}")),
+        (Some(profile), None) => Some(profile.to_string()),
+        (None, dir) => dir,
+    };
+    TabInfo {
+        key,
+        active,
+        label,
+        tooltip,
+    }
+}
 
 /// Ce que l'interface montre du panneau.
 #[derive(Debug, Clone, Default)]
@@ -42,10 +83,14 @@ pub struct ChromeState {
     pub update: Option<UpdateNews>,
     /// Le dialogue « Redémarrer maintenant ? » est ouvert pour cette nouvelle.
     pub restart_dialog: Option<UpdateNews>,
+    /// Les onglets, dans l'ordre de la barre.
+    pub tabs: Vec<TabInfo>,
+    /// La confirmation « Fermer N onglets ? » est ouverte, pour N onglets.
+    pub close_dialog: Option<usize>,
 }
 
 /// Ce que l'interface rend à la fenêtre.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ChromeOutput {
     /// La zone de la grille, en points.
     pub grid: egui::Rect,
@@ -56,6 +101,12 @@ pub struct ChromeOutput {
     /// Le dialogue de redémarrage : `Some(true)` confirmé, `Some(false)`
     /// annulé (Annuler, Échap, clic à côté), `None` sinon.
     pub restart: Option<bool>,
+    /// Ce qui a été fait aux onglets dans la barre.
+    pub tab_events: Vec<TabEvent>,
+    /// Le bouton `+` a été cliqué.
+    pub new_tab: bool,
+    /// La confirmation de fermeture : comme `restart`.
+    pub close: Option<bool>,
 }
 
 impl ChromeState {
@@ -75,7 +126,21 @@ impl ChromeState {
             config: None,
             update: None,
             restart_dialog: None,
+            tabs: Vec::new(),
+            close_dialog: None,
         }
+    }
+
+    /// Avec les onglets de la barre.
+    pub fn with_tabs(mut self, tabs: Vec<TabInfo>) -> Self {
+        self.tabs = tabs;
+        self
+    }
+
+    /// Avec la confirmation de fermeture, ouverte pour `tabs` onglets.
+    pub fn with_close_dialog(mut self, tabs: Option<usize>) -> Self {
+        self.close_dialog = tabs;
+        self
     }
 
     /// Avec la pastille de mise à jour, et le dialogue s'il est ouvert.
@@ -281,10 +346,46 @@ fn update_badge(ui: &mut egui::Ui, p: &Palette, news: UpdateNews) -> bool {
 /// tue rien par mégarde.
 fn restart_dialog(ctx: &egui::Context, news: UpdateNews) -> Option<bool> {
     let message = news.restart_message();
-    let response = Dialog::new("redémarrer", "Redémarrer maintenant ?").show(ctx, |ui| {
-        ui.label(RichText::new(&message).color(Palette::of(ui).text));
+    confirm_dialog(
+        ctx,
+        "redémarrer",
+        "Redémarrer maintenant ?",
+        Some(&message),
+        "Redémarrer",
+    )
+}
+
+/// « Fermer N onglets ? » : comme le redémarrage, Annuler par défaut.
+fn close_dialog(ctx: &egui::Context, tabs: usize) -> Option<bool> {
+    confirm_dialog(ctx, "fermer", &close_title(tabs), None, "Fermer")
+}
+
+/// Le titre de la confirmation de fermeture.
+fn close_title(tabs: usize) -> String {
+    if tabs > 1 {
+        format!("Fermer {tabs} onglets ?")
+    } else {
+        format!("Fermer {tabs} onglet ?")
+    }
+}
+
+/// Une confirmation : `Some(true)` confirmée (`confirm`, en rouge),
+/// `Some(false)` annulée (Annuler, Échap, clic à côté), `None` tant
+/// qu'elle est ouverte. Annuler a le focus : Entrée ne détruit rien par
+/// mégarde.
+fn confirm_dialog(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    message: Option<&str>,
+    confirm: &str,
+) -> Option<bool> {
+    let response = Dialog::new(id, title).show(ctx, |ui| {
+        if let Some(message) = message {
+            ui.label(RichText::new(message).color(Palette::of(ui).text));
+        }
         buttons(ui, |ui| {
-            let confirm = unicorns_ui::kit::danger_button(ui, "Redémarrer", true);
+            let confirm = unicorns_ui::kit::danger_button(ui, confirm, true);
             let cancel = ui.button("Annuler");
             if !cancel.has_focus() && !confirm.has_focus() {
                 cancel.request_focus();
@@ -313,7 +414,7 @@ pub fn ui(
     icon: Option<&egui::TextureHandle>,
 ) -> ChromeOutput {
     let p = Palette::of(ui);
-    let update_clicked = egui::Panel::top("title bar")
+    let (tab_events, new_tab, update_clicked) = egui::Panel::top("title bar")
         .frame(egui::Frame::NONE)
         .exact_size(TITLE_BAR_HEIGHT)
         .show_separator_line(false)
@@ -328,19 +429,17 @@ pub fn ui(
                         0.0
                     };
                     let width = (ui.available_width() - room).max(0.0);
-                    // Un long titre (chemin, commande) est coupé : la pastille
+                    // Les onglets rétrécissent (puis défilent) : la pastille
                     // reste visible.
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, ui.available_height()),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(state.window_title()).strong())
-                                    .truncate(),
-                            )
-                        },
-                    );
-                    state.update.is_some_and(|news| update_badge(ui, &p, news))
+                    let (events, new_tab) = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(width, ui.available_height()),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| tab_strip(ui, &p, &state.tabs),
+                        )
+                        .inner;
+                    let update = state.update.is_some_and(|news| update_badge(ui, &p, news));
+                    (events, new_tab, update)
                 })
         })
         .inner;
@@ -379,6 +478,9 @@ pub fn ui(
     let restart = state
         .restart_dialog
         .and_then(|news| restart_dialog(ui.ctx(), news));
+    let close = state
+        .close_dialog
+        .and_then(|tabs| close_dialog(ui.ctx(), tabs));
     // En dernier : les bords passent au-dessus du reste de l'interface.
     unicorns_ui::window::resize_edges(ui.ctx());
     ChromeOutput {
@@ -386,7 +488,51 @@ pub fn ui(
         open_settings,
         update_clicked,
         restart,
+        tab_events,
+        new_tab,
+        close,
     }
+}
+
+/// Les onglets sur le dégradé de la barre de titre, puis le bouton `+`
+/// (comme ceux de browsingUnicorns : glyphe Phosphor blanc de 16 points).
+/// Rend ce qui a été fait aux onglets et si `+` a été cliqué.
+fn tab_strip(ui: &mut egui::Ui, p: &Palette, tabs: &[TabInfo]) -> (Vec<TabEvent>, bool) {
+    let views: Vec<TabView> = tabs
+        .iter()
+        .map(|tab| TabView {
+            key: tab.key,
+            active: tab.active,
+            label: &tab.label,
+            icon: None,
+            icon_color: None,
+            modified: false,
+            tooltip: tab.tooltip.as_deref(),
+        })
+        .collect();
+    let strip = TabStrip {
+        on_gradient: true,
+        shrink: true,
+        ..TabStrip::new(egui::Id::unique("onglets"))
+    };
+    let mut new_tab = false;
+    let out = strip.show(
+        ui,
+        &views,
+        p,
+        |_, _| {},
+        |ui| {
+            new_tab = unicorns_ui::kit::icon_button(
+                ui,
+                RichText::new(egui_phosphor::regular::PLUS)
+                    .color(Color32::WHITE)
+                    .size(16.0),
+                "Nouvel onglet",
+            )
+            .clicked();
+        },
+    );
+    (out.events, new_tab)
 }
 
 #[cfg(test)]
@@ -649,8 +795,10 @@ mod tests {
         update: Option<UpdateNews>,
     ) -> (egui::Rect, Option<egui::Rect>) {
         let ctx = egui::Context::default();
+        let tabs = vec![tab_info(0, true, title.map(Into::into), Some("pwsh"), None)];
         let state = ChromeState::new(title.map(Into::into), &PaneState::Running, None, None)
-            .with_update(update, None);
+            .with_update(update, None)
+            .with_tabs(tabs);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -688,6 +836,8 @@ mod tests {
         assert_eq!(with, without);
     }
 
+    /// Un long titre d'onglet (chemin, commande) : l'onglet rétrécit, la
+    /// pastille reste visible.
     #[test]
     fn un_long_titre_ne_cache_pas_la_pastille() {
         let title = "C:\\un\\chemin\\très\\long ".repeat(20);
@@ -699,6 +849,143 @@ mod tests {
             badge.max.x <= 400.0 && badge.max.y <= TITLE_BAR_HEIGHT,
             "{badge:?}"
         );
+    }
+
+    #[test]
+    fn l_etiquette_et_l_info_bulle_d_un_onglet() {
+        let dir = std::path::PathBuf::from("projet");
+        let tab = tab_info(3, true, Some("vim".into()), Some("pwsh"), Some(&dir));
+        assert_eq!(tab.key, 3);
+        assert!(tab.active);
+        assert_eq!(tab.label, "vim");
+        assert_eq!(tab.tooltip.as_deref(), Some("pwsh — projet"));
+        // Sans titre (ou blanc) : le nom du profil.
+        let tab = tab_info(0, false, Some("  ".into()), Some("pwsh"), None);
+        assert_eq!(tab.label, "pwsh");
+        assert_eq!(tab.tooltip.as_deref(), Some("pwsh"));
+        // Ni titre ni profil (le shell se lance) : le nom de l'app.
+        let tab = tab_info(0, false, None, None, None);
+        assert_eq!(tab.label, "shellingUnicorns");
+        assert_eq!(tab.tooltip, None);
+    }
+
+    #[test]
+    fn le_titre_de_la_confirmation_de_fermeture() {
+        assert_eq!(close_title(2), "Fermer 2 onglets ?");
+        assert_eq!(close_title(12), "Fermer 12 onglets ?");
+        assert_eq!(close_title(1), "Fermer 1 onglet ?");
+    }
+
+    /// Une image de 800 × 600 points avec `tabs` onglets (le premier actif)
+    /// et `events` : ce que l'interface rend, et le rectangle de chaque
+    /// onglet dessiné.
+    fn frame_with_tabs(
+        ctx: &egui::Context,
+        labels: &[&str],
+        events: Vec<egui::Event>,
+    ) -> (ChromeOutput, Vec<egui::Rect>) {
+        let tabs = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| tab_info(i as u64 + 10, i == 0, Some((*label).into()), None, None))
+            .collect();
+        let state = ChromeState::new(None, &PaneState::Running, None, None).with_tabs(tabs);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = None;
+        let mut output = ctx.run_ui(input, |ui| out = Some(super::ui(ui, &state, None)));
+        output.textures_delta.clear();
+        let rects = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if labels.contains(&text.galley.text()) => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .collect();
+        (out.expect("une image"), rects)
+    }
+
+    #[test]
+    fn les_onglets_sont_dans_la_barre_de_titre() {
+        let ctx = egui::Context::default();
+        let (out, rects) = frame_with_tabs(&ctx, &["pwsh", "bash"], Vec::new());
+        assert_eq!(rects.len(), 2, "{rects:?}");
+        for rect in &rects {
+            assert!(rect.bottom() <= TITLE_BAR_HEIGHT, "{rect:?}");
+        }
+        // La grille commence sous la barre, comme sans onglets.
+        assert_eq!(out.grid.top(), TITLE_BAR_HEIGHT);
+        assert!(out.tab_events.is_empty());
+        assert!(!out.new_tab);
+    }
+
+    #[test]
+    fn un_clic_sur_un_onglet_l_active() {
+        let ctx = egui::Context::default();
+        let (_, rects) = frame_with_tabs(&ctx, &["pwsh", "bash"], Vec::new());
+        let at = rects[1].center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_with_tabs(
+            &ctx,
+            &["pwsh", "bash"],
+            vec![egui::Event::PointerMoved(at), press(true)],
+        );
+        let (out, _) = frame_with_tabs(&ctx, &["pwsh", "bash"], vec![press(false)]);
+        assert_eq!(out.tab_events, vec![TabEvent::Activate(11)]);
+    }
+
+    /// La confirmation de fermeture, image après image : `events` à la
+    /// dernière. Rend ce que la dernière image a décidé.
+    fn close_frames(events: Vec<egui::Event>) -> Option<bool> {
+        let ctx = egui::Context::default();
+        let state =
+            ChromeState::new(None, &PaneState::Running, None, None).with_close_dialog(Some(3));
+        let mut close = None;
+        for events in [Vec::new(), Vec::new(), events] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| close = super::ui(ui, &state, None).close);
+            output.textures_delta.clear();
+        }
+        close
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn la_confirmation_de_fermeture_attend_et_annule() {
+        assert_eq!(close_frames(Vec::new()), None);
+        assert_eq!(close_frames(vec![key(egui::Key::Escape)]), Some(false));
+        // Annuler a le focus : Entrée ne ferme rien.
+        assert_ne!(close_frames(vec![key(egui::Key::Enter)]), Some(true));
     }
 
     /// Le dialogue de redémarrage, image après image : `events` à la

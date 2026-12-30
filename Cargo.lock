@@ -2686,6 +2686,7 @@ dependencies = [
  "bytemuck",
  "domain",
  "egui",
+ "egui-phosphor",
  "egui-wgpu",
  "egui-winit",
  "etagere",

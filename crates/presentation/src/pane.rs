@@ -107,7 +107,10 @@ struct Opening {
     result: Receiver<Result<OpenedSession, OpenError>>,
 }
 
-type SharedFactory = Arc<Mutex<Box<dyn SessionFactory>>>;
+/// La fabrique des sessions, partagée par les panneaux de la fenêtre (un
+/// par onglet) : ses réglages (historique, curseur, réponses) sont ceux de
+/// la dernière ouverture.
+pub type SharedFactory = Arc<Mutex<Box<dyn SessionFactory>>>;
 
 /// Un panneau : la session et ce qu'il faut pour la (re)lancer. Le shell
 /// est lancé sur un autre fil (la détection et `SessionFactory::open`
@@ -150,6 +153,8 @@ pub struct Pane {
 }
 
 impl Pane {
+    /// Un panneau qui a sa propre fabrique et son propre détecteur (tests).
+    #[cfg(test)]
     pub fn new(
         sessions: Box<dyn SessionFactory>,
         shells: Box<dyn ShellDetector>,
@@ -157,9 +162,27 @@ impl Pane {
         close_on_exit: CloseOnExit,
         notify: Arc<dyn Notify>,
     ) -> Self {
+        Self::shared(
+            Arc::new(Mutex::new(sessions)),
+            Arc::from(shells),
+            preferred,
+            close_on_exit,
+            notify,
+        )
+    }
+
+    /// Un panneau sur la fabrique et le détecteur partagés avec les autres
+    /// panneaux de la fenêtre.
+    pub fn shared(
+        sessions: SharedFactory,
+        shells: Arc<dyn ShellDetector>,
+        preferred: Option<String>,
+        close_on_exit: CloseOnExit,
+        notify: Arc<dyn Notify>,
+    ) -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(sessions)),
-            shells: Arc::from(shells),
+            sessions,
+            shells,
             preferred,
             command: None,
             start_dir: None,
@@ -613,6 +636,14 @@ impl Pane {
     /// Le titre demandé par le programme, s'il y en a un.
     pub fn title(&self) -> Option<String> {
         self.session.as_ref().and_then(|session| session.title())
+    }
+
+    /// Le dossier courant annoncé par le shell (OSC 7), s'il en a annoncé
+    /// un. Son existence n'est pas vérifiée.
+    pub fn current_dir(&self) -> Option<PathBuf> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.current_dir())
     }
 
     /// Ferme l'ancienne session et en lance une nouvelle.

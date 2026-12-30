@@ -6,14 +6,16 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use application::ports::{Clipboard, ConfigStore, Notify, Opener, SystemFonts, Watch};
+use application::ports::{Clipboard, ConfigStore, Opener, SystemFonts, Watch};
 use application::use_cases::load_config::LoadConfig;
 use domain::config::{Config, ConfigIssue, FONT_SIZE_RANGE};
 use domain::grid::{CellSize, GridSize};
 use domain::keys::{Action, Key, KeyBindings, Mods, NamedKey, Platform};
+use domain::tabs::{Closed, TabId};
 use domain::view::{Scroll, SelectOp};
 use domain::vt::{encode_key, KeyInput, MouseButton};
 use egui::{ViewportEvent, ViewportId, ViewportInfo};
+use unicorns_ui::tabs::TabEvent;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, Modifiers, MouseScrollDelta, WindowEvent};
@@ -24,7 +26,7 @@ use winit::window::{Window, WindowId};
 
 use crate::atlas::{Atlases, GlyphAtlas};
 use crate::blink::{self, BlinkClock, LoopWake};
-use crate::chrome::ChromeState;
+use crate::chrome::{self, ChromeState};
 use crate::font::{
     choose_primary, missing_font_text, PrimaryChoice, Rasterizer, Variants, EMBEDDED,
 };
@@ -34,17 +36,15 @@ use crate::ime::{ImeOutcome, ImeState};
 use crate::instances::{Frame, Quads};
 use crate::keymap::{self, KeyParts, Route};
 use crate::mouse::{
-    on_resize_edge, route_wheel, Command, GridGeometry, NotchAccumulator, PointerSettings,
-    WheelDelta, WheelOutcome,
+    on_resize_edge, route_wheel, Command, GridGeometry, NotchAccumulator, WheelDelta, WheelOutcome,
 };
 use crate::palette::TermPalette;
-use crate::pane::{Pane, PaneEvent, PaneState};
+use crate::pane::{Pane, PaneEvent, PaneState, SharedFactory};
 use crate::settings::{self, Effect};
-use crate::tab::{Tab, TabSet};
+use crate::tab::{new_tab_dir, pointer_settings, TabMaker, TabSet, WakeRoute};
 use crate::timing::{self, Milestone, Steps};
 use crate::update_news::{restart_flow, BadgeAction, RestartFlow, UpdateNews};
-use crate::wake::Wake;
-use crate::{chrome, fonts_loader, PresentationError, Services};
+use crate::{fonts_loader, PresentationError, Services};
 
 /// Délai au-delà duquel egui ne demande en fait pas de nouvelle image.
 const NO_REPAINT: Duration = Duration::from_secs(60 * 60);
@@ -88,11 +88,17 @@ fn next_font_size(current: f32, action: Action, default: f32) -> f32 {
     }
 }
 
+/// Le délai avant de réarmer le réveil des onglets cachés : un `cat`
+/// caché réveille la boucle au plus deux fois par délai (pas à chaque
+/// paquet), et sa fin est vue au plus ce délai après.
+const HIDDEN_REARM: Duration = Duration::from_millis(100);
+
 /// Ce que les sessions envoient à la boucle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserEvent {
-    /// Une session a changé (sortie, titre, fin du processus).
-    SessionChanged,
+    /// La session de cette clé (celle de son onglet) a changé (sortie,
+    /// titre, fin du processus, ouverture finie).
+    SessionChanged(u64),
     /// Les polices du système sont chargées.
     FontsLoaded,
     /// config.toml ou un thème a changé sur le disque.
@@ -184,10 +190,18 @@ struct Running {
     /// Les quads de la dernière image (l'onglet affiché), réutilisés d'une
     /// image à l'autre.
     quads: Quads,
-    /// Les onglets : chacun une session, sa grille et ses mesures.
+    /// Les onglets : chacun une session, sa grille, son réveil et ses
+    /// mesures.
     tabs: TabSet,
-    /// Le réveil de la boucle par les sessions (regroupé).
-    wake: Arc<Wake>,
+    /// Fabrique les onglets (fabrique des sessions et shells partagés).
+    maker: TabMaker,
+    /// Quand réarmer le réveil des onglets cachés (voir `HIDDEN_REARM`).
+    hidden_rearm: Option<Instant>,
+    /// La confirmation « Fermer N onglets ? » est ouverte.
+    close_dialog: bool,
+    /// Le dernier onglet s'est fermé, ou la fermeture est confirmée : la
+    /// boucle doit s'arrêter.
+    close_window: bool,
     /// Les raccourcis de l'app.
     keys: KeyBindings,
     /// Le presse-papiers du système.
@@ -252,10 +266,19 @@ fn cell_pixels(width: f32, height: f32) -> (u16, u16) {
     (width.round() as u16, height.round() as u16)
 }
 
-fn pointer_settings(config: &Config) -> PointerSettings {
-    PointerSettings {
-        copy_on_select: config.copy_on_select,
-        right_click_paste: config.right_click_paste,
+/// Fermer la fenêtre demande-t-il confirmation ? Oui à partir de deux
+/// onglets ; un seul se ferme sans rien demander (comme en v0.1).
+fn close_needs_confirmation(tabs: usize) -> bool {
+    tabs > 1
+}
+
+/// `wake` (images et clignotement), avec en plus le réarmement des onglets
+/// cachés à `deadline`.
+fn with_deadline(wake: LoopWake, deadline: Option<Instant>) -> LoopWake {
+    match (wake, deadline) {
+        (LoopWake::Redraw, _) | (_, None) => wake,
+        (LoopWake::Until(at), Some(deadline)) => LoopWake::Until(at.min(deadline)),
+        (LoopWake::Wait, Some(deadline)) => LoopWake::Until(deadline),
     }
 }
 
@@ -352,38 +375,61 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if event == UserEvent::ConfigChanged {
             running.reload_config();
-            if running.tabs.poll_exit() == PaneEvent::Close {
+            let closing = running.tabs.poll_exit();
+            running.close_tabs(closing);
+            if running.close_window {
                 event_loop.exit();
                 return;
             }
             running.request_repaint(&mut self.next_repaint);
             return;
         }
-        // Le réveil ne dit pas quelle session a changé : seul l'onglet
-        // affiché est relu (les autres le seront en devenant actifs).
-        let tab = running.tabs.active_mut();
-        tab.mark_stale();
-        let minimized = running.window.is_minimized() == Some(true);
-        // Réduite, la fenêtre ne dessine pas : pas un gel.
-        if minimized {
-            tab.suspend_flow();
-        } else {
-            tab.woken(Instant::now());
-        }
-        if rearm_on_event(
-            minimized,
-            running.last_frame,
-            Instant::now(),
-            running.frame_interval,
-        ) {
-            running.wake.consumed();
-        }
-        if running.tabs.poll_exit() == PaneEvent::Close {
-            event_loop.exit();
+        let UserEvent::SessionChanged(key) = event else {
             return;
-        }
-        if !minimized {
-            running.request_repaint(&mut self.next_repaint);
+        };
+        let minimized = running.window.is_minimized() == Some(true);
+        match running.tabs.route(key) {
+            // L'onglet est fermé (réveil de fin d'un fil d'ouverture).
+            WakeRoute::Gone => {}
+            // Un onglet caché : ni instantané ni image (un `cat` caché ne
+            // ralentit pas l'onglet affiché), seulement sa fin.
+            WakeRoute::Hidden => {
+                if let Some(id) = running.tabs.hidden_woken(key) {
+                    // Jamais le dernier : l'onglet affiché reste.
+                    running.close_tab(id);
+                    if !minimized {
+                        running.request_repaint(&mut self.next_repaint);
+                    }
+                }
+                running.schedule_hidden_rearm(Instant::now());
+            }
+            WakeRoute::Active => {
+                let tab = running.tabs.active_mut();
+                tab.mark_stale();
+                // Réduite, la fenêtre ne dessine pas : pas un gel.
+                if minimized {
+                    tab.suspend_flow();
+                } else {
+                    tab.woken(Instant::now());
+                }
+                if rearm_on_event(
+                    minimized,
+                    running.last_frame,
+                    Instant::now(),
+                    running.frame_interval,
+                ) {
+                    running.tabs.active().wake().consumed();
+                }
+                let closing = running.tabs.poll_exit();
+                running.close_tabs(closing);
+                if running.close_window {
+                    event_loop.exit();
+                    return;
+                }
+                if !minimized {
+                    running.request_repaint(&mut self.next_repaint);
+                }
+            }
         }
     }
 
@@ -395,10 +441,9 @@ impl ApplicationHandler<UserEvent> for App {
         // navigation au clavier, Tab puis Entrée actionneraient un bouton
         // de la barre de titre (réduire, fermer) pendant qu'on tape.
         match &event {
-            // Le dialogue de redémarrage ouvert : le clavier est à lui
-            // (Échap, Tab, Entrée), rien ne part au shell.
-            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
-                if running.restart_dialog.is_some() => {}
+            // Un dialogue ouvert (redémarrage, fermeture) : le clavier est
+            // à lui (Échap, Tab, Entrée), rien ne part au shell.
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) if running.dialog_open() => {}
             WindowEvent::KeyboardInput {
                 event: key,
                 is_synthetic,
@@ -409,6 +454,10 @@ impl ApplicationHandler<UserEvent> for App {
                 // Pendant une composition, les touches sont à l'IME.
                 if !is_synthetic && running.ime.passes_keys() && running.key(key) {
                     running.request_repaint(&mut self.next_repaint);
+                }
+                // Ctrl+Maj+W sur le dernier onglet.
+                if running.close_window {
+                    event_loop.exit();
                 }
                 return;
             }
@@ -438,18 +487,18 @@ impl ApplicationHandler<UserEvent> for App {
             // titre, bords, bandes), à egui.
             WindowEvent::CursorMoved { position, .. } => {
                 running.cursor_px = Some([position.x as f32, position.y as f32]);
-                if running.restart_dialog.is_none() && running.pointer_moved() {
+                if !running.dialog_open() && running.pointer_moved() {
                     return;
                 }
             }
-            // Le dialogue ouvert : la souris est à lui, pas à la grille.
+            // Un dialogue ouvert : la souris est à lui, pas à la grille.
             WindowEvent::MouseInput { state, button, .. } => {
-                if running.restart_dialog.is_none() && running.mouse_button(*state, *button) {
+                if !running.dialog_open() && running.mouse_button(*state, *button) {
                     return;
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if running.restart_dialog.is_none() && running.mouse_wheel(*delta) {
+                if !running.dialog_open() && running.mouse_wheel(*delta) {
                     return;
                 }
             }
@@ -487,9 +536,13 @@ impl ApplicationHandler<UserEvent> for App {
 
         let response = running.egui.on_window_event(&running.window, &event);
         match event {
+            // Alt+F4, la fermeture par le système : confirmée à partir de
+            // deux onglets.
             WindowEvent::CloseRequested => {
-                event_loop.exit();
-                return;
+                if running.request_close() {
+                    event_loop.exit();
+                    return;
+                }
             }
             WindowEvent::Resized(_) => {
                 // La taille actuelle, pas celle de l'événement : il peut être
@@ -525,14 +578,29 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // Le clignotement du curseur : un réveil à son prochain
         // basculement, seulement s'il clignote (focus, pas réduite).
-        let Some(running) = self.running.as_ref() else {
+        let Some(running) = self.running.as_mut() else {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         };
+        // Le réveil des onglets cachés, réarmé à son échéance : leur fin
+        // n'est jamais perdue.
+        if running.hidden_rearm.is_some_and(|at| Instant::now() >= at) {
+            running.hidden_rearm = None;
+            let closing = running.tabs.rearm_hidden();
+            if !closing.is_empty() {
+                running.close_tabs(closing);
+                if running.close_window {
+                    event_loop.exit();
+                    return;
+                }
+                running.request_repaint(&mut self.next_repaint);
+            }
+        }
         let blink = running
             .blink_state()
             .map(|(lit, at)| (lit != running.cursor_lit, at));
-        match blink::wake(self.next_repaint, blink, Instant::now()) {
+        let wake = blink::wake(self.next_repaint, blink, Instant::now());
+        match with_deadline(wake, running.hidden_rearm) {
             LoopWake::Redraw => {
                 self.next_repaint = None;
                 running.window.request_redraw();
@@ -699,24 +767,21 @@ impl Running {
                 log::warn!("polices du système : fil non lancé ({error}), pas de repli");
             }
         }
-        let wake = Arc::new(Wake::new(move || {
+        // La fabrique des sessions et les shells, partagés par les onglets ;
+        // chaque session réveille la boucle avec la clé de son onglet.
+        let sessions: SharedFactory = Arc::new(Mutex::new(sessions));
+        let mut maker = TabMaker::new(sessions, Arc::from(shells), move |key| {
             // La boucle est fermée : plus personne à réveiller.
-            let _ = proxy.send_event(UserEvent::SessionChanged);
-        }));
-        let mut pane = Pane::new(
-            sessions,
-            shells,
-            config.shell.clone(),
-            config.close_on_exit,
-            Arc::clone(&wake) as Arc<dyn Notify>,
-        );
-        pane.set_command(command);
-        pane.set_start_dir(start_dir);
+            let _ = proxy.send_event(UserEvent::SessionChanged(key));
+        });
         let metrics = rasterizer.metrics();
-        pane.set_colors(&config.theme);
-        pane.set_default_cursor(config.cursor_style, config.cursor_blink);
-        let (cell_w, cell_h) = cell_pixels(metrics.width, metrics.height);
-        pane.set_cell_pixels(cell_w, cell_h);
+        // `-e` et `-d` ne valent que pour le premier onglet.
+        let mut tab = maker.make(
+            &config,
+            cell_pixels(metrics.width, metrics.height),
+            command,
+            start_dir,
+        );
         let inner = window.inner_size();
         let grid_size = chrome::grid_size_estimate(
             [inner.width, inner.height],
@@ -727,7 +792,6 @@ impl Running {
             },
             config.padding,
         );
-        let mut tab = Tab::new(pane, pointer_settings(&config));
         if let Some(size) = grid_size {
             tab.fit(size);
         }
@@ -808,7 +872,10 @@ impl Running {
             grid_renderer,
             quads: Quads::default(),
             tabs: TabSet::new(tab),
-            wake,
+            maker,
+            hidden_rearm: None,
+            close_dialog: false,
+            close_window: false,
             keys: config.keys.clone(),
             clipboard,
             font_notches: NotchAccumulator::default(),
@@ -1494,12 +1561,15 @@ impl Running {
                 }
             }
             Action::OpenSettings => self.open_settings(),
-            // jalon 6a : branché par la tâche des onglets
-            Action::NewTab
-            | Action::ClosePane
-            | Action::NextTab
-            | Action::PreviousTab
-            | Action::GoToTab1
+            Action::NewTab => self.new_tab(),
+            // Un panneau par onglet au jalon 6a : l'onglet affiché.
+            Action::ClosePane => {
+                let id = self.tabs.active_id();
+                self.close_tab(id);
+            }
+            Action::NextTab => self.switch_tab(TabSet::next),
+            Action::PreviousTab => self.switch_tab(TabSet::previous),
+            Action::GoToTab1
             | Action::GoToTab2
             | Action::GoToTab3
             | Action::GoToTab4
@@ -1507,7 +1577,158 @@ impl Running {
             | Action::GoToTab6
             | Action::GoToTab7
             | Action::GoToTab8
-            | Action::GoToTab9 => {}
+            | Action::GoToTab9 => {
+                if let Some(n) = action.tab_number() {
+                    self.switch_tab(|tabs| tabs.go_to(n));
+                }
+            }
+        }
+    }
+
+    /// Un dialogue est ouvert (redémarrage, fermeture) : le clavier et la
+    /// souris sont à lui.
+    fn dialog_open(&self) -> bool {
+        self.restart_dialog.is_some() || self.close_dialog
+    }
+
+    /// La fenêtre est priée de se fermer (✕ de la barre de titre, Alt+F4,
+    /// le système). Rend `true` si elle se ferme tout de suite ; à partir
+    /// de deux onglets, la confirmation s'ouvre.
+    fn request_close(&mut self) -> bool {
+        if !close_needs_confirmation(self.tabs.len()) {
+            return true;
+        }
+        if !self.close_dialog {
+            log::debug!(
+                "fermeture demandée : {} onglets, confirmation",
+                self.tabs.len()
+            );
+            self.close_dialog = true;
+            self.window.request_redraw();
+        }
+        false
+    }
+
+    /// Réarme le réveil des onglets cachés au plus tard dans
+    /// `HIDDEN_REARM` (une échéance déjà prise reste).
+    fn schedule_hidden_rearm(&mut self, now: Instant) {
+        self.hidden_rearm.get_or_insert(now + HIDDEN_REARM);
+    }
+
+    /// Ferme les onglets `ids` (fin de leur processus), en cascade.
+    fn close_tabs(&mut self, ids: Vec<TabId>) {
+        for id in ids {
+            self.close_tab(id);
+        }
+    }
+
+    /// Ferme l'onglet `id` (son shell est arrêté). L'affiché fermé, son
+    /// voisin est affiché ; le dernier ferme la fenêtre (`close_window`).
+    fn close_tab(&mut self, id: TabId) {
+        let shown = self.tabs.active_id();
+        match self.tabs.close(id) {
+            None => {}
+            Some(Closed::Window) => {
+                log::debug!("dernier onglet fermé : la fenêtre se ferme");
+                self.close_window = true;
+            }
+            Some(Closed::Tab(tab)) => {
+                log::info!("onglet fermé ({} ouvert(s))", self.tabs.len());
+                // Le shell est arrêté sans attendre (fil de libération).
+                drop(tab);
+                if id == shown {
+                    self.tab_shown();
+                }
+                self.window.request_redraw();
+            }
+        }
+    }
+
+    /// Change d'onglet par `switch`. L'onglet quitté lâche la souris tenue,
+    /// suspend la mesure de son flot et perd le focus (rapport de focus du
+    /// programme) ; le nouveau est affiché.
+    fn switch_tab(&mut self, switch: impl FnOnce(&mut TabSet)) {
+        let before = self.tabs.active_id();
+        switch(&mut self.tabs);
+        if self.tabs.active_id() == before {
+            return;
+        }
+        let focused = self.focused;
+        if let Some(old) = self.tabs.get_mut(before) {
+            for command in old.pointer_mut().cancel() {
+                if let Command::Report(input) = command {
+                    old.pane_mut().mouse(&input);
+                }
+            }
+            old.suspend_flow();
+            if focused {
+                old.pane_mut().focus_changed(false);
+            }
+        }
+        self.tab_shown();
+    }
+
+    /// Un autre onglet est affiché : les caches de la fenêtre (titre, zone
+    /// de l'IME, quads, curseur et son clignotement) repartent de lui. Sa
+    /// taille est donnée à la prochaine image (`prepare_grid`) : un onglet
+    /// créé ou laissé caché pendant un redimensionnement de la fenêtre
+    /// prend alors la taille actuelle, une seule fois.
+    fn tab_shown(&mut self) {
+        let now = Instant::now();
+        self.title.clear();
+        self.ime_area = None;
+        self.quads_stale = true;
+        self.cursor_lit = true;
+        self.blink.activity(now);
+        let focused = self.focused;
+        let tab = self.tabs.active_mut();
+        tab.mark_stale();
+        if focused {
+            tab.pane_mut().focus_changed(true);
+        }
+        // L'onglet quitté a pu laisser son réveil pris : il est réarmé
+        // avec les autres onglets cachés.
+        self.schedule_hidden_rearm(now);
+        self.window.request_redraw();
+    }
+
+    /// Ctrl+Maj+T, `+` : un onglet du profil par défaut, dans le dossier
+    /// annoncé par le shell affiché (sinon le dossier personnel), à la
+    /// taille de la grille actuelle. Ni `-e` ni `-d`.
+    fn new_tab(&mut self) {
+        let dir = new_tab_dir(self.pane().current_dir());
+        log::debug!("nouvel onglet, dossier : {dir:?}");
+        let size = self.tabs.active().size();
+        let metrics = self.rasterizer.metrics();
+        let mut tab = self.maker.make(
+            &self.config,
+            cell_pixels(metrics.width, metrics.height),
+            None,
+            dir,
+        );
+        if let Some(size) = size {
+            tab.fit(size);
+        }
+        self.switch_tab(|tabs| {
+            tabs.push(tab);
+        });
+        log::info!("nouvel onglet ({} ouverts)", self.tabs.len());
+    }
+
+    /// Un clic dans la barre d'onglets.
+    fn tab_event(&mut self, event: TabEvent) {
+        match event {
+            TabEvent::Activate(key) => {
+                self.switch_tab(|tabs| {
+                    tabs.activate(TabId(key));
+                });
+            }
+            TabEvent::Close(key) => self.close_tab(TabId(key)),
+            TabEvent::Move { from, to } => {
+                if self.tabs.move_tab(from, to) {
+                    self.window.request_redraw();
+                }
+            }
         }
     }
 
@@ -1552,8 +1773,9 @@ impl Running {
         self.frames += 1;
         log::debug!("image {}", self.frames);
         // La session d'abord : la barre de titre et les bandes de cette
-        // image montrent son état à jour (fin du processus, titre).
-        let mut close = self.refresh_session() == PaneEvent::Close;
+        // image montrent son état à jour (fin du processus, titre). Si son
+        // processus la ferme, l'onglet se ferme (le dernier : la fenêtre).
+        let mut close = self.refresh_active();
         let state_before = self.pane().state().clone();
         self.poll_updates();
         let ctx = self.egui.egui_ctx().clone();
@@ -1563,6 +1785,21 @@ impl Running {
             .viewports
             .insert(ViewportId::ROOT, self.viewport.clone());
 
+        let active = self.tabs.active_id();
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|(id, tab)| {
+                let pane = tab.pane();
+                chrome::tab_info(
+                    id.0,
+                    id == active,
+                    pane.title(),
+                    pane.profile(),
+                    pane.current_dir().as_deref(),
+                )
+            })
+            .collect();
         let tab = self.tabs.active();
         let pane = tab.pane();
         let chrome_state = ChromeState::new(
@@ -1577,7 +1814,9 @@ impl Running {
             &self.config_issues,
             self.settings_error.as_deref(),
         ))
-        .with_update(self.update_news, self.restart_dialog);
+        .with_update(self.update_news, self.restart_dialog)
+        .with_tabs(tabs)
+        .with_close_dialog(self.close_dialog.then(|| self.tabs.len()));
         if chrome_state.window_title() != self.title {
             self.title = chrome_state.window_title().to_string();
             self.window.set_title(&self.title);
@@ -1586,6 +1825,9 @@ impl Running {
         let mut open_settings = false;
         let mut update_clicked = false;
         let mut restart_choice = None;
+        let mut tab_events = Vec::new();
+        let mut new_tab = false;
+        let mut close_choice = None;
         let icon = &self.icon;
         let output = ctx.run_ui(input, |ui| {
             let chrome = chrome::ui(ui, &chrome_state, Some(icon));
@@ -1593,12 +1835,33 @@ impl Running {
             open_settings = chrome.open_settings;
             update_clicked = chrome.update_clicked;
             restart_choice = chrome.restart;
+            tab_events = chrome.tab_events;
+            new_tab = chrome.new_tab;
+            close_choice = chrome.close;
         });
         if open_settings {
             self.open_settings();
         }
+        // La barre d'onglets de cette image montre encore l'état d'avant :
+        // la suivante est demandée tout de suite.
+        let tabs_changed = !tab_events.is_empty() || new_tab;
+        for event in tab_events {
+            self.tab_event(event);
+        }
+        if new_tab {
+            self.new_tab();
+        }
+        match close_choice {
+            Some(true) => {
+                log::info!("fermeture de {} onglets confirmée", self.tabs.len());
+                self.close_dialog = false;
+                self.close_window = true;
+            }
+            Some(false) => self.close_dialog = false,
+            None => {}
+        }
         let mut restart = false;
-        let mut repaint_now = false;
+        let mut repaint_now = tabs_changed || close_choice == Some(false);
         if update_clicked {
             restart = self.update_clicked();
             repaint_now = true;
@@ -1634,11 +1897,16 @@ impl Running {
             &self.window,
             &mut actions,
         );
-        close |= self
+        // Le ✕ de la barre de titre : confirmé à partir de deux onglets.
+        if self
             .viewport
             .events
             .iter()
-            .any(|event| matches!(event, ViewportEvent::Close));
+            .any(|event| matches!(event, ViewportEvent::Close))
+            && self.request_close()
+        {
+            close = true;
+        }
         self.viewport.events.clear();
 
         let pixels_per_point = output.pixels_per_point;
@@ -1646,7 +1914,7 @@ impl Running {
         let primitives = ctx.tessellate(output.shapes, pixels_per_point);
         // Même si l'image est sautée ensuite : les masques téléversés ne le
         // sont qu'une fois.
-        if self.prepare_grid(grid_area, pixels_per_point) == PaneEvent::Close {
+        if self.prepare_grid(grid_area, pixels_per_point) {
             close = true;
         }
         // L'état a changé après la mise en page (relu après un
@@ -1684,7 +1952,7 @@ impl Running {
         }
 
         FrameOutcome {
-            close,
+            close: close || self.close_window,
             repaint_delay,
             retry,
             restart,
@@ -1694,9 +1962,10 @@ impl Running {
     /// Remplit la zone `area` (en points) de la grille du panneau : donne
     /// sa taille au panneau, relit la session si elle a changé, et envoie
     /// les quads (s'ils ont changé), les nouveaux glyphes et les uniformes
-    /// au GPU. Rend `Close` si le processus vient de se terminer et que le
-    /// panneau doit se fermer.
-    fn prepare_grid(&mut self, area: egui::Rect, pixels_per_point: f32) -> PaneEvent {
+    /// au GPU. Si le processus vient de se terminer et que le panneau doit
+    /// se fermer, son onglet se ferme ; rend `true` si c'était le dernier
+    /// (la fenêtre se ferme).
+    fn prepare_grid(&mut self, area: egui::Rect, pixels_per_point: f32) -> bool {
         // En pixels physiques entiers, la marge retirée (le fond de
         // l'image la remplit).
         let (origin, [width, height]) = chrome::padded_area(
@@ -1709,18 +1978,32 @@ impl Running {
         // Jamais de taille dégénérée pour la session (fenêtre réduite, zone
         // plus petite qu'une cellule) : elle garde la dernière valide.
         let minimized = self.window.is_minimized() == Some(true);
-        if !minimized && width >= metrics.width && height >= metrics.height {
-            let size = GridSize::fit(
+        let size = (!minimized && width >= metrics.width && height >= metrics.height).then(|| {
+            GridSize::fit(
                 width,
                 height,
                 CellSize {
                     width: metrics.width,
                     height: metrics.height,
                 },
-            );
-            self.tabs.active_mut().fit(size);
+            )
+        });
+        // L'onglet affiché prend la taille de la zone (un onglet resté
+        // caché pendant un redimensionnement la prend en devenant actif).
+        // S'il se ferme, son voisin est affiché à son tour.
+        loop {
+            if let Some(size) = size {
+                self.tabs.active_mut().fit(size);
+            }
+            if self.refresh_session() != PaneEvent::Close {
+                break;
+            }
+            let id = self.tabs.active_id();
+            self.close_tab(id);
+            if self.close_window {
+                return true;
+            }
         }
-        let event = self.refresh_session();
         if self.tabs.active_mut().set_origin(origin) {
             self.quads_stale = true;
         }
@@ -1771,7 +2054,20 @@ impl Running {
         if rebuilt {
             self.place_ime(origin, metrics.width, metrics.height);
         }
-        event
+        false
+    }
+
+    /// Relit l'onglet affiché (voir `refresh_session`) ; s'il se ferme, son
+    /// voisin est relu à son tour. Rend `true` si le dernier s'est fermé.
+    fn refresh_active(&mut self) -> bool {
+        while self.refresh_session() == PaneEvent::Close {
+            let id = self.tabs.active_id();
+            self.close_tab(id);
+            if self.close_window {
+                return true;
+            }
+        }
+        false
     }
 
     /// Relit la session de l'onglet affiché si elle a changé : la copie de
@@ -1784,7 +2080,7 @@ impl Running {
         }
         // Avant la lecture : une sortie arrivée pendant la copie redemandera
         // un réveil.
-        self.wake.consumed();
+        tab.wake().consumed();
         let event = tab.refresh();
         self.quads_stale = true;
         // Une sortie rallume le curseur.
@@ -1938,6 +2234,37 @@ mod tests {
         #[case] expected: f32,
     ) {
         assert_eq!(next_font_size(current, action, 14.0), expected);
+    }
+
+    #[test]
+    fn fermer_la_fenetre_demande_confirmation_a_partir_de_deux_onglets() {
+        assert!(!close_needs_confirmation(1));
+        assert!(close_needs_confirmation(2));
+        assert!(close_needs_confirmation(9));
+    }
+
+    #[test]
+    fn le_reveil_des_onglets_caches_s_ajoute_a_l_attente() {
+        let now = Instant::now();
+        let soon = now + FRAME;
+        let later = now + FRAME * 3;
+        assert_eq!(with_deadline(LoopWake::Wait, None), LoopWake::Wait);
+        assert_eq!(
+            with_deadline(LoopWake::Wait, Some(soon)),
+            LoopWake::Until(soon)
+        );
+        assert_eq!(
+            with_deadline(LoopWake::Until(later), Some(soon)),
+            LoopWake::Until(soon)
+        );
+        assert_eq!(
+            with_deadline(LoopWake::Until(soon), Some(later)),
+            LoopWake::Until(soon)
+        );
+        assert_eq!(
+            with_deadline(LoopWake::Redraw, Some(soon)),
+            LoopWake::Redraw
+        );
     }
 
     #[test]
