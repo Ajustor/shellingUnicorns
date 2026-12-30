@@ -28,6 +28,7 @@ use domain::vt::{
 };
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
+use crate::osc7::{DirTracker, SharedDir};
 use crate::term_grid::{
     has_selection, modes, pack_modes, scroll, select, selection_text, snapshot, term_config,
     unpack_modes, TermDims,
@@ -346,7 +347,12 @@ impl SessionFactory for LocalSessionFactory {
         // Les modes d'un terminal neuf (le défilement alternatif est actif
         // par défaut), avant le premier paquet.
         shared.publish(modes(&term.lock()));
-        spawn_reader(reader, chunks.clone());
+        let current_dir = SharedDir::default();
+        spawn_reader(
+            reader,
+            chunks.clone(),
+            DirTracker::new(Arc::clone(&current_dir)),
+        );
         spawn_parser(
             Arc::clone(&term),
             chunks_rx,
@@ -421,6 +427,7 @@ impl SessionFactory for LocalSessionFactory {
             reported,
             closing,
             title,
+            current_dir,
             size,
             notify,
             view_moved: false,
@@ -455,7 +462,10 @@ fn spawn_writer(mut writer: Box<dyn Write + Send>, input: Receiver<Vec<u8>>) {
 /// fin de fichier : avant Windows 11 24H2, ClosePseudoConsole peut attendre
 /// indéfiniment que sa sortie soit lue (la fin de fichier arrive quand le
 /// fil d'attente libère le master).
-fn spawn_reader(mut reader: Box<dyn Read + Send>, chunks: SyncSender<Chunk>) {
+///
+/// Chaque paquet passe d'abord par `dirs` (annonces OSC 7), sans copie et
+/// hors du verrou du `Term`.
+fn spawn_reader(mut reader: Box<dyn Read + Send>, chunks: SyncSender<Chunk>, mut dirs: DirTracker) {
     let spawned = thread::Builder::new()
         .name("session-lecture".into())
         .spawn(move || {
@@ -469,6 +479,7 @@ fn spawn_reader(mut reader: Box<dyn Read + Send>, chunks: SyncSender<Chunk>) {
                         break;
                     }
                     Ok(n) if parser_alive => {
+                        dirs.feed(&buffer[..n]);
                         parser_alive = chunks.send(Chunk::Bytes(buffer[..n].to_vec())).is_ok();
                         if !parser_alive && cfg!(unix) {
                             break;
@@ -579,6 +590,8 @@ pub struct LocalSession {
     /// Mis par `close` avant de tuer : la fin est alors rapportée « tuée ».
     closing: Arc<AtomicBool>,
     title: Arc<Mutex<Option<String>>>,
+    /// Le dernier dossier annoncé (OSC 7), écrit par le fil de lecture.
+    current_dir: SharedDir,
     size: GridSize,
     notify: Arc<dyn Notify>,
     /// La vue a été remontée ou une sélection posée depuis la dernière
@@ -689,6 +702,10 @@ impl TerminalSession for LocalSession {
 
     fn title(&self) -> Option<String> {
         lock(&self.title).clone()
+    }
+
+    fn current_dir(&self) -> Option<PathBuf> {
+        lock(&self.current_dir).clone()
     }
 
     fn bytes_counter(&self) -> Arc<AtomicU64> {
@@ -966,7 +983,11 @@ mod tests {
             left: 50,
             reads: Arc::clone(&reads),
         };
-        spawn_reader(Box::new(reader), chunks);
+        spawn_reader(
+            Box::new(reader),
+            chunks,
+            DirTracker::new(SharedDir::default()),
+        );
         wait_for("lecture jusqu'à la fin de fichier", || {
             reads.load(Ordering::SeqCst) == 51
         });
@@ -982,7 +1003,11 @@ mod tests {
             left: 50,
             reads: Arc::clone(&reads),
         };
-        spawn_reader(Box::new(reader), chunks);
+        spawn_reader(
+            Box::new(reader),
+            chunks,
+            DirTracker::new(SharedDir::default()),
+        );
         wait_for("une lecture", || reads.load(Ordering::SeqCst) >= 1);
         thread::sleep(Duration::from_millis(50));
         assert_eq!(reads.load(Ordering::SeqCst), 1);

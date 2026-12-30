@@ -35,7 +35,10 @@ rstest = "0.29"
 alacritty_terminal = { version = "0.26", default-features = false }
 portable-pty = "0.9"
 # Déjà tiré par portable-pty sous Unix : killpg sans unsafe.
-nix = { version = "0.28", default-features = false, features = ["signal"] }
+# `hostname` : le nom de la machine, pour reconnaître ses annonces OSC 7.
+nix = { version = "0.28", default-features = false, features = ["signal", "hostname"] }
+# Recherche de l'échappement d'OSC 7 dans les octets lus du PTY.
+memchr = "2"
 # Texte seulement (pas d'images) ; Wayland par le protocole data-control.
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 # Polices du système : découverte (fontdb, fichiers projetés en mémoire par

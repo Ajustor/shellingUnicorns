@@ -77,6 +77,8 @@ struct Screen {
     lines: Vec<String>,
     exit: Option<ExitStatus>,
     title: Option<String>,
+    /// Le dernier dossier annoncé par le programme (OSC 7).
+    current_dir: Option<PathBuf>,
     /// Lignes de l'historique au-dessus de la vue.
     offset: usize,
     selection: Option<FakeSelection>,
@@ -227,6 +229,13 @@ impl FakeSessionHandle {
     /// Le programme demande ce titre, puis prévient (verrou relâché).
     pub fn set_title(&self, title: &str) {
         lock(&self.screen).title = Some(title.to_string());
+        self.notify.notify();
+    }
+
+    /// Le programme annonce ce dossier courant (OSC 7), puis prévient
+    /// (verrou relâché).
+    pub fn set_current_dir(&self, dir: impl Into<PathBuf>) {
+        lock(&self.screen).current_dir = Some(dir.into());
         self.notify.notify();
     }
 
@@ -470,6 +479,10 @@ impl TerminalSession for FakeSession {
         lock(&self.screen).title.clone()
     }
 
+    fn current_dir(&self) -> Option<PathBuf> {
+        lock(&self.screen).current_dir.clone()
+    }
+
     fn bytes_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&lock(&self.screen).received)
     }
@@ -564,6 +577,7 @@ impl SessionFactory for FakeSessionFactory {
             lines: Vec::new(),
             exit: None,
             title: None,
+            current_dir: None,
             offset: 0,
             selection: None,
             selection_text: None,
