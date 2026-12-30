@@ -39,8 +39,8 @@ feuille de route du `BRIEF.md`.
 | --- | --- | --- |
 | Nouvel onglet (profil par défaut) | Ctrl+Shift+T | `new_tab` |
 | Fermer le panneau (l'onglet s'il est seul) | Ctrl+Shift+W | `close_pane` |
-| Onglet suivant / précédent | Ctrl+Tab / Ctrl+Shift+Tab | `next_tab` / `previous_tab` |
-| Aller à l'onglet 1 à 9 | Ctrl+Alt+1…9 | `tab_1`…`tab_9` |
+| Onglet suivant / précédent | Ctrl+Tab / Ctrl+Shift+Tab (aussi sur macOS, où Cmd+Tab est pris) | `next_tab` / `previous_tab` |
+| Aller à l'onglet 1 à 9 | Alt+1…9 (Cmd+1…9 sur macOS) ; pas Ctrl+Alt : sous Windows AltGr arrive comme Ctrl+Alt et volerait `# { [ \| \ @` en AZERTY | `tab_1`…`tab_9` |
 | Diviser à droite / en bas (6b) | Alt+Shift+= / Alt+Shift+- | `split_right` / `split_down` |
 | Changer de panneau (6b) | Alt+flèches | `focus_left`… |
 | Redimensionner le panneau (6b) | Alt+Shift+flèches | `resize_left`… |
