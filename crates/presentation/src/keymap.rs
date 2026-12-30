@@ -37,17 +37,33 @@ pub enum Route {
 }
 
 /// Une touche liée à une action ne quitte le shell que si l'action existe
-/// (`implemented`) ; sinon (Ctrl+0, Ctrl+, …) elle va au shell comme
-/// avant. La copie sans sélection laisse aussi la touche au shell :
-/// Ctrl+Maj+C garde son sens pour les programmes qui l'attendent.
-/// `has_selection` n'est demandé que pour la copie.
+/// (`implemented`) ; sinon elle va au shell comme avant. La copie sans
+/// sélection laisse aussi la touche au shell : Ctrl+Maj+C garde son sens
+/// pour les programmes qui l'attendent. `has_selection` n'est demandé que
+/// pour la copie.
+///
+/// `digit` : le chiffre de la touche physique de la rangée du haut
+/// ([`top_row_digit`]). Les onglets 1 à 9 se choisissent par cette touche,
+/// quelle que soit la disposition : en AZERTY, Alt+& est Alt+1. Ce repli ne
+/// vaut que pour les actions d'onglet numérotées, et jamais pour Ctrl+Alt
+/// sous Windows, qui est AltGr (`~ # { [ | \ @` restent au shell).
 pub fn route(
     bindings: &KeyBindings,
     input: &KeyInput,
+    digit: Option<char>,
     implemented: impl Fn(Action) -> bool,
     has_selection: impl FnOnce() -> bool,
 ) -> Route {
-    match bindings.lookup(&KeyChord::new(input.mods, input.key)) {
+    let altgr = input.altgr && input.mods.ctrl && input.mods.alt;
+    let action = bindings
+        .lookup(&KeyChord::new(input.mods, input.key))
+        .or_else(|| {
+            let digit = digit.filter(|&d| !altgr && input.key != DomainKey::Char(d))?;
+            bindings
+                .lookup(&KeyChord::new(input.mods, DomainKey::Char(digit)))
+                .filter(|action| action.tab_number().is_some())
+        });
+    match action {
         Some(action) if !implemented(action) => {
             log::debug!("raccourci {action} pas encore implémenté : la touche va au shell");
             Route::Shell
@@ -58,7 +74,8 @@ pub fn route(
     }
 }
 
-/// Les actions que l'app sait faire.
+/// Les actions que l'app sait faire (toutes au jalon 6a ; une action
+/// ajoutée doit être classée ici).
 pub fn implemented(action: Action) -> bool {
     match action {
         Action::Copy
@@ -70,10 +87,8 @@ pub fn implemented(action: Action) -> bool {
         | Action::FontLarger
         | Action::FontSmaller
         | Action::FontReset
-        | Action::OpenSettings => true,
-        // jalon 6a : branché par la tâche des onglets. D'ici là, la touche
-        // va au shell.
-        Action::NewTab
+        | Action::OpenSettings
+        | Action::NewTab
         | Action::ClosePane
         | Action::NextTab
         | Action::PreviousTab
@@ -85,8 +100,30 @@ pub fn implemented(action: Action) -> bool {
         | Action::GoToTab6
         | Action::GoToTab7
         | Action::GoToTab8
-        | Action::GoToTab9 => false,
+        | Action::GoToTab9 => true,
     }
+}
+
+/// Le chiffre d'une touche de la rangée du haut (pas du pavé numérique),
+/// quel que soit le caractère que la disposition lui donne.
+pub fn top_row_digit(physical: PhysicalKey) -> Option<char> {
+    let PhysicalKey::Code(code) = physical else {
+        return None;
+    };
+    let digit = match code {
+        KeyCode::Digit0 => '0',
+        KeyCode::Digit1 => '1',
+        KeyCode::Digit2 => '2',
+        KeyCode::Digit3 => '3',
+        KeyCode::Digit4 => '4',
+        KeyCode::Digit5 => '5',
+        KeyCode::Digit6 => '6',
+        KeyCode::Digit7 => '7',
+        KeyCode::Digit8 => '8',
+        KeyCode::Digit9 => '9',
+        _ => return None,
+    };
+    Some(digit)
 }
 
 /// Les modificateurs du domaine.
@@ -655,7 +692,7 @@ mod tests {
     fn sans_action_implementee_la_touche_va_au_shell(#[case] key: DKey, #[case] mods: Mods) {
         let bindings = KeyBindings::defaults(Platform::Windows);
         assert_eq!(
-            route(&bindings, &shell_key(key, mods), |_| false, || true),
+            route(&bindings, &shell_key(key, mods), None, |_| false, || true),
             Route::Shell
         );
     }
@@ -676,7 +713,13 @@ mod tests {
         // La sélection n'est demandée que pour la copie.
         let no_question = || panic!("sélection demandée hors de la copie");
         assert_eq!(
-            route(&bindings, &shell_key(key, mods), |_| true, no_question),
+            route(
+                &bindings,
+                &shell_key(key, mods),
+                None,
+                |_| true,
+                no_question
+            ),
             Route::Action(action)
         );
     }
@@ -685,27 +728,22 @@ mod tests {
     fn copier_sans_selection_laisse_la_touche_au_shell() {
         let bindings = KeyBindings::defaults(Platform::Windows);
         let input = shell_key(DKey::Char('c'), Mods::CTRL_SHIFT);
-        assert_eq!(route(&bindings, &input, |_| true, || false), Route::Shell);
         assert_eq!(
-            route(&bindings, &input, |_| true, || true),
+            route(&bindings, &input, None, |_| true, || false),
+            Route::Shell
+        );
+        assert_eq!(
+            route(&bindings, &input, None, |_| true, || true),
             Route::Action(Action::Copy)
         );
     }
 
-    /// Au jalon 4c, OpenSettings (Ctrl+,) rejoint celles du 4a : toutes
-    /// les actions sont implémentées, sauf celles des onglets.
+    /// Au jalon 6a, les actions des onglets rejoignent les autres : toutes
+    /// les actions sont implémentées.
     #[test]
     fn toutes_les_actions_sont_implementees() {
-        // jalon 6a : branché par la tâche des onglets (retirer ce filtre).
-        let tabs = [
-            Action::NewTab,
-            Action::ClosePane,
-            Action::NextTab,
-            Action::PreviousTab,
-        ];
         for action in Action::ALL {
-            let tab = tabs.contains(&action) || action.tab_number().is_some();
-            assert_eq!(implemented(action), !tab, "{action}");
+            assert!(implemented(action), "{action}");
         }
     }
 
@@ -719,7 +757,7 @@ mod tests {
         let input =
             convert(&comma, &comma, KeyCode::Comma, Some(","), true, state).expect("une saisie");
         assert_eq!(
-            route(&bindings, &input, implemented, || false),
+            route(&bindings, &input, None, implemented, || false),
             Route::Action(Action::OpenSettings)
         );
     }
@@ -739,8 +777,9 @@ mod tests {
     ) {
         let bindings = KeyBindings::defaults(Platform::Windows);
         let input = convert(&key, &key, physical, None, true, CTRL).expect("une saisie");
+        let digit = top_row_digit(PhysicalKey::Code(physical));
         assert_eq!(
-            route(&bindings, &input, implemented, || false),
+            route(&bindings, &input, digit, implemented, || false),
             Route::Action(action)
         );
     }
@@ -962,8 +1001,8 @@ mod tests {
 
     /// AltGr + chiffre en AZERTY sous Windows (Ctrl+Alt) : aucune action
     /// d'onglet, même quand la touche physique sert de repli (é, è, ç, à
-    /// deviennent 2, 7, 9, 0 avec Ctrl ou Alt). Toutes les actions comptent
-    /// comme implémentées, pour que le test ne dépende pas de ce filtre.
+    /// deviennent 2, 7, 9, 0 avec Ctrl ou Alt, et la rangée des chiffres
+    /// choisit les onglets par sa touche physique).
     #[rstest]
     #[case::tilde("~", "é", KeyCode::Digit2)]
     #[case::diese("#", "\"", KeyCode::Digit3)]
@@ -983,7 +1022,11 @@ mod tests {
         let (logical, without) = (ch(text), ch(base));
         let input =
             convert(&logical, &without, physical, Some(text), true, CTRL_ALT).expect("une saisie");
-        assert_eq!(route(&bindings, &input, |_| true, || false), Route::Shell);
+        let digit = top_row_digit(PhysicalKey::Code(physical));
+        assert_eq!(
+            route(&bindings, &input, digit, implemented, || false),
+            Route::Shell
+        );
         assert_eq!(
             encode_key(&input, TermModes::default()),
             Some(text.as_bytes().to_vec())
@@ -997,22 +1040,125 @@ mod tests {
         let bindings = KeyBindings::defaults(Platform::Windows);
         let e = ch("é");
         let input = convert(&e, &e, KeyCode::Digit2, Some("é"), true, ALT).expect("une saisie");
+        let digit = top_row_digit(PhysicalKey::Code(KeyCode::Digit2));
         assert_eq!(
-            route(&bindings, &input, |_| true, || false),
+            route(&bindings, &input, digit, implemented, || false),
             Route::Action(Action::GoToTab2)
         );
     }
 
-    /// Alt + lettre accentuée de la rangée des chiffres (AZERTY) : ESC et
-    /// le caractère de la disposition.
+    /// Jalon 6a : Alt+é est l'onglet 2 et ne part plus au shell (voir
+    /// `alt_e_aigu_va_a_l_onglet_2`). Reste l'encodage, celui d'Alt+é
+    /// quand `tab_2` est réaffecté dans `[keys]` et libère la touche : ESC
+    /// et le caractère de la disposition.
     #[test]
-    fn alt_e_aigu_garde_le_caractere_de_la_disposition() {
+    fn alt_e_aigu_libere_garde_le_caractere_de_la_disposition() {
         let e = ch("é");
         let input = convert(&e, &e, KeyCode::Digit2, Some("é"), true, ALT).expect("une saisie");
+        let (freed, issues) = KeyBindings::with_overrides(
+            Platform::Windows,
+            &[("tab_2".to_string(), vec!["none".to_string()])],
+        );
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(
+            route(&freed, &input, Some('2'), implemented, || false),
+            Route::Shell
+        );
         assert_eq!(
             encode_key(&input, TermModes::default()),
             Some("\x1bé".as_bytes().to_vec())
         );
+    }
+
+    /// Alt + la rangée des chiffres en AZERTY : les onglets 1 à 9 par la
+    /// touche physique, que la disposition y mette un chiffre ou non.
+    #[rstest]
+    #[case::esperluette("&", KeyCode::Digit1, Action::GoToTab1)]
+    #[case::e_aigu("é", KeyCode::Digit2, Action::GoToTab2)]
+    #[case::guillemet("\"", KeyCode::Digit3, Action::GoToTab3)]
+    #[case::apostrophe("'", KeyCode::Digit4, Action::GoToTab4)]
+    #[case::parenthese("(", KeyCode::Digit5, Action::GoToTab5)]
+    #[case::tiret("-", KeyCode::Digit6, Action::GoToTab6)]
+    #[case::e_grave("è", KeyCode::Digit7, Action::GoToTab7)]
+    #[case::souligne("_", KeyCode::Digit8, Action::GoToTab8)]
+    #[case::cedille("ç", KeyCode::Digit9, Action::GoToTab9)]
+    fn azerty_alt_rangee_des_chiffres_choisit_l_onglet(
+        #[case] base: &str,
+        #[case] physical: KeyCode,
+        #[case] action: Action,
+    ) {
+        let bindings = KeyBindings::defaults(Platform::Windows);
+        let key = ch(base);
+        let input = convert(&key, &key, physical, Some(base), true, ALT).expect("une saisie");
+        let digit = top_row_digit(PhysicalKey::Code(physical));
+        assert_eq!(
+            route(&bindings, &input, digit, implemented, || false),
+            Route::Action(action)
+        );
+    }
+
+    /// macOS : Cmd + la rangée des chiffres, en AZERTY aussi.
+    #[test]
+    fn macos_cmd_esperluette_choisit_l_onglet_1() {
+        let bindings = KeyBindings::defaults(Platform::MacOs);
+        let amp = ch("&");
+        let parts = parts_of(&amp, KeyCode::Digit1, Some("&"));
+        let input = to_input(&parts, LOGO, Platform::MacOs).expect("une saisie");
+        assert_eq!(
+            route(&bindings, &input, Some('1'), implemented, || false),
+            Route::Action(Action::GoToTab1)
+        );
+    }
+
+    /// Le repli sur la touche physique ne vaut que pour les onglets : une
+    /// touche 0 qui donne « ) » avec Ctrl ne remet pas la police à sa
+    /// taille (Ctrl+0), et une touche d'action garde son action (Ctrl+- en
+    /// AZERTY est sur la touche 6).
+    #[test]
+    fn le_repli_physique_ne_vaut_que_pour_les_onglets() {
+        let bindings = KeyBindings::defaults(Platform::Windows);
+        let paren = ch(")");
+        let input = convert(&paren, &paren, KeyCode::Digit0, None, true, CTRL).expect("une saisie");
+        assert_eq!(
+            route(&bindings, &input, Some('0'), implemented, || false),
+            Route::Shell
+        );
+        let minus = ch("-");
+        let input = convert(&minus, &minus, KeyCode::Digit6, None, true, ALT).expect("une saisie");
+        // Alt+- n'est lié à rien : la touche physique 6 choisit l'onglet 6.
+        assert_eq!(
+            route(&bindings, &input, Some('6'), implemented, || false),
+            Route::Action(Action::GoToTab6)
+        );
+    }
+
+    #[rstest]
+    #[case::nouvel_onglet(DKey::Char('t'), Mods::CTRL_SHIFT, Action::NewTab)]
+    #[case::fermer(DKey::Char('w'), Mods::CTRL_SHIFT, Action::ClosePane)]
+    #[case::suivant(DKey::Named(DNamed::Tab), Mods::CTRL, Action::NextTab)]
+    #[case::precedent(DKey::Named(DNamed::Tab), Mods::CTRL_SHIFT, Action::PreviousTab)]
+    #[case::alt_1(DKey::Char('1'), Mods { alt: true, ..Mods::NONE }, Action::GoToTab1)]
+    #[case::alt_9(DKey::Char('9'), Mods { alt: true, ..Mods::NONE }, Action::GoToTab9)]
+    fn les_raccourcis_des_onglets_quittent_le_shell(
+        #[case] key: DKey,
+        #[case] mods: Mods,
+        #[case] action: Action,
+    ) {
+        let bindings = KeyBindings::defaults(Platform::Windows);
+        assert_eq!(
+            route(&bindings, &shell_key(key, mods), None, implemented, || {
+                false
+            }),
+            Route::Action(action)
+        );
+    }
+
+    #[test]
+    fn la_rangee_du_haut_seulement() {
+        assert_eq!(top_row_digit(PhysicalKey::Code(KeyCode::Digit1)), Some('1'));
+        assert_eq!(top_row_digit(PhysicalKey::Code(KeyCode::Digit0)), Some('0'));
+        assert_eq!(top_row_digit(PhysicalKey::Code(KeyCode::Numpad1)), None);
+        assert_eq!(top_row_digit(PhysicalKey::Code(KeyCode::KeyA)), None);
     }
 
     #[rstest]

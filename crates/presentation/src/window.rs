@@ -1272,7 +1272,15 @@ impl Running {
         };
         let pane = self.pane();
         let has_selection = || pane.has_selection();
-        match keymap::route(&self.keys, &input, keymap::implemented, has_selection) {
+        // Les onglets 1 à 9 par la touche physique (Alt+& en AZERTY).
+        let digit = keymap::top_row_digit(event.physical_key);
+        match keymap::route(
+            &self.keys,
+            &input,
+            digit,
+            keymap::implemented,
+            has_selection,
+        ) {
             Route::Shell => {}
             Route::Action(action) => {
                 self.action(action);
