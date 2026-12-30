@@ -1,5 +1,6 @@
 //! Bancs d'essai de la grille : l'analyse des octets du programme (texte
-//! seul, couleurs 24 bits) et la copie de l'écran que fait chaque image.
+//! seul, couleurs 24 bits), le repérage d'OSC 7 que fait le fil de lecture
+//! sur les mêmes octets, et la copie de l'écran que fait chaque image.
 //!
 //! `RUSTC_WRAPPER= cargo bench -p infrastructure --bench grille`
 
@@ -9,6 +10,7 @@ use application::grid::GridBuffer;
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use domain::grid::GridSize;
 use infrastructure::headless::HeadlessTerm;
+use infrastructure::osc7::Osc7Scanner;
 
 /// Les octets analysés par itération.
 const VOLUME: usize = 4 * 1024 * 1024;
@@ -72,6 +74,27 @@ fn analyse(c: &mut Criterion) {
     group.finish();
 }
 
+/// Le repérage d'OSC 7, par paquets de la taille d'une lecture du PTY
+/// (16 Kio) : à comparer au débit de `analyse`.
+fn osc7(c: &mut Criterion) {
+    let mut group = c.benchmark_group("osc7");
+    for (name, colors) in [("texte", false), ("couleurs", true)] {
+        let bytes = text(colors);
+        group.throughput(Throughput::Bytes(bytes.len() as u64));
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let mut scanner = Osc7Scanner::new();
+                let mut found = 0_usize;
+                for chunk in black_box(&bytes).chunks(16 * 1024) {
+                    scanner.feed(chunk, |_| found += 1);
+                }
+                found
+            });
+        });
+    }
+    group.finish();
+}
+
 fn instantane(c: &mut Criterion) {
     // Un écran plein, en couleurs, et un historique rempli.
     let mut term = HeadlessTerm::new(SIZE, SCROLLBACK);
@@ -82,5 +105,5 @@ fn instantane(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, analyse, instantane);
+criterion_group!(benches, analyse, osc7, instantane);
 criterion_main!(benches);
